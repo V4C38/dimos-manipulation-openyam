@@ -12,6 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.parametrize("scope", ["all", "webxr"])
 @pytest.mark.parametrize("job,expected", [
     ("backend", ["deps planning", "preflight", "backend", "contract"]),
     ("core", ["preflight", "core"]),
@@ -22,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[3]
              "core", "specs", "webxr"]),
 ])
 def test_job_dispatch_installs_dependencies_before_checks(
-    tmp_path: Path, job: str, expected: list[str],
+    tmp_path: Path, job: str, expected: list[str], scope: str,
 ) -> None:
     # Exercise the actual entrypoint with job bodies replaced by event recording.
     script = (ROOT / "launcher/scripts/run-ci.sh").read_text()
@@ -41,9 +42,12 @@ def test_job_dispatch_installs_dependencies_before_checks(
         stubs.append(f'{function}() {{ echo {event}; }}')
     result = subprocess.run(
         ["bash", "-c", "\n".join(stubs) + "\n" + entrypoint, "ci-fixture", job],
-        env={**os.environ, "ROOT": str(tmp_path), "CI_PLAYWRIGHT_SYSTEM_DEPS": "install"},
+        env={**os.environ, "ROOT": str(tmp_path), "CI_PLAYWRIGHT_SYSTEM_DEPS": "install",
+             "CI_CLIENT_SCOPE": scope},
         capture_output=True, text=True, check=True,
     )
+    if scope == "webxr" and job == "all":
+        expected = [event for event in expected if event != "specs"]
     assert result.stdout.splitlines()[:-2] == expected
 
 
