@@ -1,0 +1,512 @@
+{
+  "model": {
+    "visual_signature": "7828a94a6484a8275b82bb54895f60410caaf0cb03245919aef8730d398bdebc",
+    "revision": "0482195bcb7ff0a2ed5c762fa3bc025cb2579d04f9b71bc84deacd80a9972c95",
+    "root": "base",
+    "links": [
+      {
+        "name": "base",
+        "bounds": {
+          "center": [
+            0.00025999999999999635,
+            -0.0004849999999999993,
+            -0.038035
+          ],
+          "size": [
+            0.07,
+            0.19993,
+            0.07675000000000001
+          ]
+        }
+      },
+      {
+        "name": "arm_link_1",
+        "bounds": {
+          "center": [
+            0.01126,
+            0.0007500000000000007,
+            0.02874
+          ],
+          "size": [
+            0.061,
+            0.08449999999999999,
+            0.0693
+          ]
+        }
+      },
+      {
+        "name": "arm_link_2",
+        "bounds": {
+          "center": [
+            -0.13264,
+            0.004819999999999998,
+            -9.999999999999593e-06
+          ],
+          "size": [
+            0.32080000000000003,
+            0.0747,
+            0.062
+          ]
+        }
+      },
+      {
+        "name": "arm_link_3",
+        "bounds": {
+          "center": [
+            0.12048999999999999,
+            0.0035550000000000026,
+            0.029865000000000003
+          ],
+          "size": [
+            0.30494,
+            0.08925,
+            0.12273
+          ]
+        }
+      },
+      {
+        "name": "arm_link_4",
+        "bounds": {
+          "center": [
+            0.039459999999999995,
+            0.0010450000000000043,
+            0.032775
+          ],
+          "size": [
+            0.125,
+            0.08124999999999999,
+            0.14363
+          ]
+        }
+      },
+      {
+        "name": "arm_link_5",
+        "bounds": {
+          "center": [
+            -0.0021399999999999995,
+            -0.00030000000000000165,
+            -0.030940000000000002
+          ],
+          "size": [
+            0.0558,
+            0.056999999999999995,
+            0.07406
+          ]
+        }
+      },
+      {
+        "name": "arm_link_6",
+        "bounds": {
+          "center": [
+            -0.00519,
+            -0.00030000000000000165,
+            -1.9999999999999185e-05
+          ],
+          "size": [
+            0.010700000000000001,
+            0.0566,
+            0.0566
+          ]
+        }
+      },
+      {
+        "name": "hand",
+        "bounds": {
+          "center": [
+            0.03529,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.06658,
+            0.108,
+            0.057
+          ]
+        }
+      },
+      {
+        "name": "hand_right_finger",
+        "bounds": {
+          "center": [
+            0.037235,
+            0.034275,
+            1.9999999999999185e-05
+          ],
+          "size": [
+            0.09513,
+            0.08460999999999999,
+            0.068
+          ]
+        }
+      },
+      {
+        "name": "hand_left_finger",
+        "bounds": {
+          "center": [
+            0.037235,
+            -0.034874999999999996,
+            3.0000000000002247e-05
+          ],
+          "size": [
+            0.09513,
+            0.08461,
+            0.068
+          ]
+        }
+      },
+      {
+        "name": "arm_tcp",
+        "bounds": null
+      },
+      {
+        "name": "gripper_tip",
+        "bounds": null
+      }
+    ],
+    "joints": [
+      {
+        "name": "arm/yam_joint1",
+        "kind": "revolute",
+        "limits": {
+          "lower": -2.61799,
+          "upper": 3.14159
+        },
+        "parent": "base",
+        "child": "arm_link_1",
+        "origin": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "mimic": null
+      },
+      {
+        "name": "arm/yam_joint2",
+        "kind": "revolute",
+        "limits": {
+          "lower": 0.0,
+          "upper": 3.66519
+        },
+        "parent": "arm_link_1",
+        "child": "arm_link_2",
+        "origin": {
+          "position": [
+            0.02,
+            2.51e-05,
+            0.0409
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          -7e-06,
+          1.0,
+          -4e-06
+        ],
+        "mimic": null
+      },
+      {
+        "name": "arm/yam_joint3",
+        "kind": "revolute",
+        "limits": {
+          "lower": 0.0,
+          "upper": 4.01426
+        },
+        "parent": "arm_link_2",
+        "child": "arm_link_3",
+        "origin": {
+          "position": [
+            -0.264,
+            -2e-06,
+            0.0
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          7e-06,
+          -1.0,
+          6e-06
+        ],
+        "mimic": null
+      },
+      {
+        "name": "arm/yam_joint4",
+        "kind": "revolute",
+        "limits": {
+          "lower": -1.65806,
+          "upper": 1.65806
+        },
+        "parent": "arm_link_3",
+        "child": "arm_link_4",
+        "origin": {
+          "position": [
+            0.245,
+            2.2e-06,
+            0.0600003
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          7e-06,
+          -1.0,
+          6e-06
+        ],
+        "mimic": null
+      },
+      {
+        "name": "arm/yam_joint5",
+        "kind": "revolute",
+        "limits": {
+          "lower": -1.5708,
+          "upper": 1.5708
+        },
+        "parent": "arm_link_4",
+        "child": "arm_link_5",
+        "origin": {
+          "position": [
+            0.0739968,
+            -2.37e-05,
+            0.0395003
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          4e-06,
+          -6e-06,
+          -1.0
+        ],
+        "mimic": null
+      },
+      {
+        "name": "arm/yam_joint6",
+        "kind": "revolute",
+        "limits": {
+          "lower": -2.35619,
+          "upper": 1.8326
+        },
+        "parent": "arm_link_5",
+        "child": "arm_link_6",
+        "origin": {
+          "position": [
+            0.0353001,
+            -1e-07,
+            -0.0394999
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          1.0,
+          4e-06,
+          7e-06
+        ],
+        "mimic": null
+      },
+      {
+        "name": "hand_mount",
+        "kind": "fixed",
+        "limits": null,
+        "parent": "arm_link_6",
+        "child": "hand",
+        "origin": {
+          "position": [
+            -0.0003369,
+            -0.0003015,
+            2.93e-05
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "mimic": null
+      },
+      {
+        "name": "arm/joint7",
+        "kind": "prismatic",
+        "limits": {
+          "lower": 0.01081,
+          "upper": 0.0594641
+        },
+        "parent": "arm_link_6",
+        "child": "hand_right_finger",
+        "origin": {
+          "position": [
+            0.0650002,
+            -0.0534637,
+            6.78392e-07
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          -4e-06,
+          1.0,
+          -3e-06
+        ],
+        "mimic": null
+      },
+      {
+        "name": "arm/joint8",
+        "kind": "prismatic",
+        "limits": {
+          "lower": 0.01081,
+          "upper": 0.0594641
+        },
+        "parent": "arm_link_6",
+        "child": "hand_left_finger",
+        "origin": {
+          "position": [
+            0.0649999,
+            0.0534643,
+            3.21608e-07
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          4e-06,
+          -1.0,
+          3e-06
+        ],
+        "mimic": {
+          "joint": "arm/joint7",
+          "multiplier": 1.0,
+          "offset": 0.0
+        }
+      },
+      {
+        "name": "arm_tcp_joint",
+        "kind": "fixed",
+        "limits": null,
+        "parent": "arm_link_6",
+        "child": "arm_tcp",
+        "origin": {
+          "position": [
+            0.13,
+            5e-07,
+            1e-06
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "mimic": null
+      },
+      {
+        "name": "gripper_tip_joint",
+        "kind": "fixed",
+        "limits": null,
+        "parent": "arm_tcp",
+        "child": "gripper_tip",
+        "origin": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "orientation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "axis": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "mimic": null
+      }
+    ],
+    "asset_url": "/models/openyam.glb",
+    "visual_profile": "openyam",
+    "gripper_joints": {
+      "arm/joint7": {
+        "closed": 0.01081,
+        "open": 0.0594641
+      }
+    }
+  },
+  "joints": {
+    "arm/yam_joint1": 0.0,
+    "arm/yam_joint2": 1.047,
+    "arm/yam_joint3": 1.047,
+    "arm/yam_joint4": 0.0,
+    "arm/yam_joint5": 0.0,
+    "arm/yam_joint6": 0.0
+  },
+  "pose": {
+    "position": [
+      0.3722517363367851,
+      4.616852332123585e-06,
+      0.3295063253566963
+    ],
+    "orientation": [
+      4.998289253351355e-07,
+      7.82844262321293e-12,
+      8.659266112337024e-07,
+      0.9999999999995002
+    ]
+  }
+}

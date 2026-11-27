@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import combinations
+import math
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from dimos.msgs.geometry_msgs.Pose import Pose
+from dimos.utils.transform_utils import (
+    normalize_angle,
+    pose_to_matrix,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from numpy.typing import NDArray
+
+_ODOM_UP = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class PoseFusionResult:
+    transform: NDArray[np.float64]
+    inlier_indices: tuple[int, ...]
+    max_position_residual_m: float
+    max_yaw_residual_rad: float
+
+
+def yaw_from_transform(T: NDArray[np.float64]) -> float:
+    rotation = np.asarray(T, dtype=np.float64)[:3, :3]
+    return math.atan2(float(rotation[1, 0]), float(rotation[0, 0]))
+
+
+def matrix_from_position_and_yaw(
+    position: tuple[float, float, float],
+    yaw: float,
+) -> NDArray[np.float64]:
+    half_yaw = yaw * 0.5
+    orientation = (0.0, 0.0, math.sin(half_yaw), math.cos(half_yaw))
+    return np.asarray(
+        pose_to_matrix(Pose(list(position), list(orientation))),
+        dtype=np.float64,
+    )
+
+
+def normalize_pose_estimate(
+    T: NDArray[np.float64],
+    *,
+    max_tilt_rad: float,
+    anchor: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64] | None:
+    if max_tilt_rad < 0.0:
+        raise ValueError(f"max_tilt_rad must be non-negative, got {max_tilt_rad}")
+
+    transform = np.asarray(T, dtype=np.float64)
+    if transform.shape != (4, 4):
+        raise ValueError(f"pose estimate must be a 4x4 matrix, got {transform.shape}")
+
+    rotation = transform[:3, :3]
+    up_axis = rotation[:, 2]
+    up_norm = float(np.linalg.norm(up_axis))
+    if up_norm < 1e-9:
+        return None
+
+    up_axis = up_axis / up_norm
+    tilt_rad = math.acos(float(np.clip(np.dot(up_axis, _ODOM_UP), -1.0, 1.0)))
+    if not np.isfinite(transform).all() or tilt_rad > max_tilt_rad:
+        return None
+
+    translation = transform[:3, 3]
+    leveled = matrix_from_position_and_yaw(
+        (float(translation[0]), float(translation[1]), float(translation[2])),
+        yaw_from_transform(transform),
+    )
+    if anchor is not None:
+        leveled[:3, 3] += (rotation - leveled[:3, :3]) @ anchor
+    return leveled
+
+
+def fuse_pose_estimates(
+    transforms: Sequence[NDArray[np.float64]],
+    *,
+    max_tilt_rad: float,
+    max_position_residual_m: float,
+    max_yaw_residual_rad: float,
+    anchors: Sequence[NDArray[np.float64]] | None = None,
+) -> PoseFusionResult | None:
+    if not transforms:
+        return None
+
+    if anchors is not None and len(anchors) != len(transforms):
+        raise ValueError("each transform must have one anchor")
+    normalized = []
+    for index, transform in enumerate(transforms):
+        estimate = normalize_pose_estimate(
+            transform, max_tilt_rad=max_tilt_rad, anchor=None if anchors is None else anchors[index]
+        )
+        if estimate is not None:
+            normalized.append((index, estimate))
+    if not normalized:
+        return None
+
+    reference = np.zeros(3) if anchors is None else anchors[normalized[-1][0]]
+    positions = np.stack([T[:3, :3] @ reference + T[:3, 3] for _, T in normalized])
+    yaws = np.array([yaw_from_transform(T) for _, T in normalized], dtype=np.float64)
+
+    median_position = np.median(positions, axis=0)
+    median_yaw = math.atan2(
+        float(np.median(np.sin(yaws))),
+        float(np.median(np.cos(yaws))),
+    )
+
+    keep: list[tuple[int, NDArray[np.float64]]] = []
+    for normalized_index, (source_index, transform) in enumerate(normalized):
+        position = positions[normalized_index]
+        position_residual = float(np.linalg.norm(position - median_position))
+        yaw_residual = abs(normalize_angle(yaws[normalized_index] - median_yaw))
+        if position_residual <= max_position_residual_m and yaw_residual <= max_yaw_residual_rad:
+            keep.append((source_index, transform))
+
+    def agrees(left: int, right: int) -> bool:
+        return (
+            float(np.linalg.norm(positions[left] - positions[right])) <= max_position_residual_m
+            and abs(normalize_angle(yaws[left] - yaws[right])) <= max_yaw_residual_rad
+        )
+
+    if anchors is not None:
+        for size in range(len(normalized), 1, -1):
+            groups = list(combinations(range(len(normalized)), size))
+            group = next(
+                (group for group in reversed(groups)
+                 if all(agrees(a, b) for a, b in combinations(group, 2))),
+                None,
+            )
+            if group is not None:
+                keep = [normalized[index] for index in group]
+                break
+        else:
+            if len(normalized) > 1:
+                return None
+
+    if not keep:
+        return None
+
+    if len(keep) == 1:
+        fused = keep[0][1]
+        max_position_residual = 0.0
+        max_yaw_residual = 0.0
+    else:
+        kept_positions = np.stack([T[:3, :3] @ reference + T[:3, 3] for _, T in keep])
+        kept_yaws = np.array([yaw_from_transform(T) for _, T in keep], dtype=np.float64)
+        fused_position = np.median(kept_positions, axis=0)
+        fused_yaw = math.atan2(
+            float(np.median(np.sin(kept_yaws))),
+            float(np.median(np.cos(kept_yaws))),
+        )
+        fused = matrix_from_position_and_yaw(
+            (float(fused_position[0]), float(fused_position[1]), float(fused_position[2])),
+            fused_yaw,
+        )
+        fused[:3, 3] -= fused[:3, :3] @ reference
+        max_position_residual = max(
+            float(np.linalg.norm(position - fused_position)) for position in kept_positions
+        )
+        max_yaw_residual = max(abs(normalize_angle(float(yaw) - fused_yaw)) for yaw in kept_yaws)
+
+    return PoseFusionResult(
+        transform=fused,
+        inlier_indices=tuple(index for index, _ in keep),
+        max_position_residual_m=max_position_residual,
+        max_yaw_residual_rad=max_yaw_residual,
+    )

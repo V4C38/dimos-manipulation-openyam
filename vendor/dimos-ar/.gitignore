@@ -1,0 +1,88 @@
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+# Cursor IDE local config (MCP tokens, rules cache) — use ~/.cursor/mcp.json
+.cursor/*
+!.cursor/rules/
+!.cursor/rules/**
+
+# Local scratch notes
+Logs.md
+
+# Accidental Lens Studio open at repo root (always use clients/specs/spectacles-dimensional-os.esproj)
+/*.esproj
+/*.esproj.*.lock
+/Cache/
+/Packages/
+/PluginsUserPreferences/
+/Workspaces/
+/assets/*.scene
+/assets/*.scene.meta
+/assets/*.mat
+/assets/*.mat.meta
+/assets/*.deviceCameraTexture
+/assets/*.deviceCameraTexture.meta
+/assets/*.internetModule
+/assets/*.internetModule.meta
+/assets/*.renderTarget
+/assets/*.renderTarget.meta
+/assets/*.imgmarker
+/assets/*.imgmarker.meta
+/assets/Scripts/
+clients/specs/Assets/Assets/
+
+# Python — repo-wide (see github/gitignore Python template)
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+*.so
+.Python
+.env
+.envrc
+.dimos-ar-launcher/
+.venv/
+venv/
+ENV/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# Lens Studio generated / local — primary rules in clients/specs/.gitignore
+# (Snap docs: Cache/, BackUp/, Support/, PluginsUserPreferences/, Workspaces/)
+clients/specs/Cache/
+clients/specs/PluginsUserPreferences/
+clients/specs/Support/
+clients/specs/BackUp/
+clients/specs/Workspaces/
+clients/specs/*.lock
+clients/specs/.vscode/
+clients/specs/jsconfig.json
+clients/specs/tsconfig.json
+
+# JS/TS test toolchain
+node_modules/
+clients/specs/Tests/coverage/
+.vitest/
+
+# Generated test/review evidence, reports, recordings and disposable projects.
+/Review Data/
+/output/
+
+# Legacy output paths: exclude accidental output from older tooling.
+clients/webxr/tests/integration-tests/test-results/
+clients/webxr/playwright-report/
+clients/specs/Tests/integration-tests/test-results/
+
+# Vite bundles its configuration into transient sibling modules during startup.
+clients/webxr/vite.config.ts.timestamp-*.mjs
