@@ -25,6 +25,8 @@ jobs:
           AR_REVISION="$(python3 -c 'import json; print(json.load(open("integration/ar-upstream.json"))["upstream_commit"])')"
           git fetch ar-upstream "$AR_REVISION"
           python3 tools/ar_upstream.py hydrate
+      - name: Install native build prerequisites
+        run: bash vendor/dimos-ar/launcher/scripts/install-ci-system-deps.sh planning
       - name: Install isolated integration environment
         run: bash tools/setup-integration.sh
       - name: Run shared fork gate
