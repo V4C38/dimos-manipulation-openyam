@@ -1,0 +1,5 @@
+OpenYAM_description source: https://github.com/TomCC7/OpenYAM_description
+Pinned commit c24ef66cdcf87b9a767ec6ecd8ac8ae971bab2f7
+The upstream package.xml declares Apache-2.0. Upstream provides no standalone LICENSE.
+DimOS redistribution source gravity URDF SHA256: 96cd6085d9e61cbe77b010e083e0f74c52c9c1af6429e2939c4189ebc727ddbf
+Mass model removes visual/collision only; inertials and joint transforms remain unchanged.

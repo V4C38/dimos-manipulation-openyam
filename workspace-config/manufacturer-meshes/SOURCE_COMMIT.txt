@@ -1,0 +1,38 @@
+OpenYAM_description source
+===========================
+
+Source repository: https://github.com/TomCC7/OpenYAM_description
+Source commit: c24ef66cdcf87b9a767ec6ecd8ac8ae971bab2f7
+
+The yam_description package is redistributed by DimOS for model preparation.
+The upstream package.xml declares the Apache-2.0 license. The upstream
+repository does not provide a standalone LICENSE file, so none is fabricated
+in this redistribution.
+
+DimOS patch: visual and collision mesh orientation correction. The seven
+arm-link visual and collision RPY values in yam.urdf and urdf/yam_arm.xacro
+match the rotations in upstream mujoco/yam.xml. The collision correction
+addresses a user-confirmed mismatch; joints, meshes, and inertials are
+unchanged.
+
+Canonical visualization/planning model
+========================================
+
+Source repository: https://github.com/i2rt-robotics/i2rt
+Source commit: 5d47b358bafb30c65e397f2ece506550a0db4594
+Source path: i2rt/robot_models/arm/yam
+
+The upstream yam.urdf and assets directory are redistributed under i2rt/. Mesh
+references are rewritten from relative paths to package://yam_description URIs for
+DimOS resolution; geometry, transforms, joints, and mesh data are unchanged. DimOS uses this canonical model for visualization and planning while
+retaining the OpenYAM_description gravity model for hardware compensation.
+
+Integration asset verification
+==============================
+
+These manufacturer mesh bytes were copied from the read-only DimOS runtime and
+independently compared to the Git blob IDs in the complete tree for i2rt commit
+5d47b358bafb30c65e397f2ece506550a0db4594. All nine STL files match. The LICENSE
+file is copied verbatim from that same pinned upstream commit. The authored
+finger sweep OBJ files remain separate in ../collision-meshes and are not
+manufacturer originals.

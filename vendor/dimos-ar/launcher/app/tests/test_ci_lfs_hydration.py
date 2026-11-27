@@ -40,6 +40,7 @@ def test_hydration_retries_failed_fetches_and_stops_on_persistent_failure(
     calls = tmp_path / "calls"
     env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}",
            "CALLS": str(calls), "FAILURES": str(failures)}
+    env.pop("INTEGRATION_ROOT", None)
     result = subprocess.run(
         ["/bin/bash", "-c", "set -euo pipefail\n" + function.group()
          + '\nROOT="$1"\nhydrate_existing_lfs "$2"\n', "fixture", str(tmp_path), "assets/**"],
@@ -66,6 +67,8 @@ def test_hydration_fetches_pointers_but_preserves_working_deletions(
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_LFS_SKIP_SMUDGE": "1",
     }
+
+    env.pop("INTEGRATION_ROOT", None)
 
     def git(directory: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -140,3 +143,26 @@ def test_hydration_fetches_pointers_but_preserves_working_deletions(
         (checkout / "fixtures shaders" / name).unlink(missing_ok=True)
     subprocess.run(command, env=env, check=True, capture_output=True, text=True)
     assert not any((checkout / "fixtures shaders").iterdir())
+
+
+def test_subtree_hydration_delegates_with_upstream_relative_pattern(tmp_path: Path) -> None:
+    """Integration jobs delegate prefix/LFS identities to the integration helper."""
+    script = (Path(__file__).resolve().parents[2] / "scripts/run-ci.sh").read_text()
+    function = re.search(r"(?ms)^hydrate_existing_lfs\(\) \{\n.*?^\}\n", script)
+    assert function is not None
+    interpreter = tmp_path / "python fixture"
+    calls = tmp_path / "calls"
+    interpreter.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$CALLS"\n')
+    interpreter.chmod(0o755)
+    env = {**os.environ, "INTEGRATION_ROOT": str(tmp_path / "integration root"),
+           "CI_PYTHON": str(interpreter), "CALLS": str(calls)}
+    subprocess.run(
+        ["/bin/bash", "-c", "set -euo pipefail\n"
+         + 'find_ci_python() { printf "%s\\n" "$CI_PYTHON"; }\n'
+         + function.group() + '\nhydrate_existing_lfs "assets/markers/**"\n'],
+        env=env, check=True, capture_output=True, text=True,
+    )
+    assert calls.read_text().splitlines() == [
+        str(tmp_path / "integration root/tools/ar_upstream.py"),
+        "hydrate", "--include=assets/markers/**",
+    ]

@@ -30,9 +30,9 @@ export function armMaterial(): THREE.ShaderMaterial {
 
 
 export function visualProfile(model: ManipulationModel): { rootMeshRotationY: number } {
-  if (model.visual_profile !== undefined && model.visual_profile !== "openyam")
+  if (model.visual_profile !== undefined && model.visual_profile !== "openyam" && model.visual_profile !== "openyam_legacy")
     throw new Error(`Unsupported manipulation visual profile: ${model.visual_profile}`);
-  return { rootMeshRotationY: Math.PI / 2 };
+  return { rootMeshRotationY: model.visual_profile === "openyam_legacy" ? 0 : Math.PI / 2 };
 }
 
 

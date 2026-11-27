@@ -80,7 +80,7 @@ test("controller-only walkthrough", async ({ page }, info) => {
       async () =>
         runtime.joystickStops > 0 && (await page.evaluate(() => {
           const w = window as any;
-          return w.xb.core.scene.children.find((o: any) => o.constructor.name === "WebXRApp")
+          return w.xb.core.scene.children.find((o: any) => o.client?.manipulation)
             .client.session.collaboration.raw().authority === null;
         })),
       { durationS: 12 },

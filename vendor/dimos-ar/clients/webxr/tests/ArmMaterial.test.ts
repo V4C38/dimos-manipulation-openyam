@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { armMaterial } from "../src/manipulation/ManipulationModelRenderer";
+import { armMaterial, visualProfile } from "../src/manipulation/ManipulationModelRenderer";
 import { AdaptiveDashedLineRenderer } from "../src/presentation/AdaptiveDashedLineRenderer";
 
 it("keeps translucent arm surfaces from writing depth", () => {
@@ -18,4 +18,9 @@ it("applies near-width reduction independently of each stroke variant's width an
     expect(line.object.material.uniforms.uOpacity.value).toBe(0.45);
     line.dispose();
   }
+});
+
+it("preserves the legacy planning mesh axes without managed-model correction", () => {
+  expect(visualProfile({visual_profile: "openyam_legacy"} as never).rootMeshRotationY).toBe(0);
+  expect(visualProfile({visual_profile: "openyam"} as never).rootMeshRotationY).toBe(Math.PI / 2);
 });

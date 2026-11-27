@@ -2,26 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import os
 
-from dimos.agents.mcp.mcp_client import McpClient, McpClientConfig
+from dimos.agents.agent import Agent, AgentConfig
 from dimos.agents.mcp.mcp_server import McpServer
 from dimos.control.coordinator import TaskConfig
+from dimos.control.tasks.trajectory_task.trajectory_task import joint_trajectory_task
 from dimos.core.coordination.blueprints import Blueprint, autoconnect
 from dimos.hardware.sensors.camera.realsense.camera import RealSenseCamera
 from dimos.manipulation.manipulation_skills import ManipulationSkills
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
-from dimos.perception.detection.detectors.yoloe import YoloePromptMode
-from dimos.robot.manipulators.common.blueprints import coordinator, trajectory_task
-from dimos.robot.manipulators.openyam.config import OPENYAM_GRIPPER_JOINT, openyam_hardware
+from dimos.robot.manipulators.damiao.damiao_blueprint import (
+    arm_connection,
+    arm_declaration,
+    arm_remaps,
+)
+from dimos.robot.manipulators.openyam.joints import OPENYAM_GRIPPER_JOINT
 from dimos.web.cockpit import Chat, Row, Video, cockpit
 from openyam_coordinator_agentic.agent_prompts import OPENYAM_GRASP_AGENT_SYSTEM_PROMPT
 from openyam_coordinator_agentic.collision_model import model_config
 from openyam_coordinator_agentic.config import OpenYamWorkspaceConfig, load_workspace_config
 from openyam_coordinator_agentic.dense_scene_registration import DenseObjectSceneRegistrationModule
 from openyam_coordinator_agentic.grasping.grasp_gen_x.module import ConfiguredGraspGenXModule
-from openyam_coordinator_agentic.openyam_adapter import OpenYamDiagnosticCoordinator
+from openyam_coordinator_agentic.model_roles import safe_home
+from openyam_coordinator_agentic.openyam_adapter import (
+    OpenYamDiagnosticCoordinator,
+    configured_connection,
+)
 from openyam_coordinator_agentic.pick_and_place_module import OpenYamPickAndPlaceModule
 from openyam_coordinator_agentic.workspace_geometry import workspace_obstacles
 from openyam_coordinator_agentic.workspace_module import (
@@ -30,28 +37,31 @@ from openyam_coordinator_agentic.workspace_module import (
 )
 
 
-def make_openyam_grasp_graspgenx(config: OpenYamWorkspaceConfig) -> Blueprint:
+def make_openyam_grasp_graspgenx(
+    config: OpenYamWorkspaceConfig,
+    *,
+    coordinator_cls=OpenYamDiagnosticCoordinator,
+    include_skills: bool = True,
+    manipulation_cls=WorkspaceManipulationModule,
+    workflow_cls=OpenYamPickAndPlaceModule,
+    manipulation_options: dict | None = None,
+) -> Blueprint:
     """Assemble the hardware-backed stack without starting any module."""
     mount = config.camera_mount()
-    model = model_config(config.collision_model).model_copy(
+    model = model_config(config.collision_model, robot="arm").model_copy(
         update={
             "base_pose": PoseStamped(frame_id="world"),
-            "home_joints": list(config.home_joints),
+            "home_joints": list(
+                safe_home(
+                    config.collision_model,
+                    config.home_joints,
+                    limits=config.planning_joint_limits_rad,
+                )
+            ),
         }
     )
     model.model = config.planning_model(model.model)
-    hardware = openyam_hardware()
-    if hardware.adapter_type == "openyam_damiao":
-        hardware = replace(hardware, adapter_type="openyam_traced_damiao")
-    if config.arm_control is not None:
-        hardware = replace(
-            hardware,
-            wb_config=replace(
-                hardware.wb_config,
-                kp=config.arm_control.kp,
-                kd=config.arm_control.kd,
-            ),
-        )
+    connection = configured_connection(config)
     perception = config.perception.model_dump(exclude={"color_width", "color_height", "fps"})
     execution = config.grasp_execution.model_dump() | {
         "planning_frame": "world",
@@ -75,26 +85,19 @@ def make_openyam_grasp_graspgenx(config: OpenYamWorkspaceConfig) -> Blueprint:
         ),
         DenseObjectSceneRegistrationModule.blueprint(
             target_frame="world",
-            detector_backend="yoloe",
-            segmentation_backend="yolo",
-            prompt_mode=YoloePromptMode.PROMPT,
-            detect_on_request=True,
-            min_detections_for_permanent=1,
             distance_threshold=0.05,
-            use_aabb=True,
-            max_obstacle_width=0.0,
             support_plane_z_m=config.bench_top_z_m,
             **perception,
         ),
         ConfiguredGraspGenXModule.blueprint(
             gripper=config.gripper,
             grasp_frame_to_tcp=config.grasp_frame_to_tcp,
-            max_candidates=config.graspgenx.num_grasps,
+            max_candidates=config.graspgenx.num_samples,
             extra_env=runtime_env,
             **config.graspgenx.model_dump(),
         ),
         WorkspaceMountModule.blueprint(mount=mount),
-        WorkspaceManipulationModule.blueprint(
+        manipulation_cls.blueprint(
             model=model,
             world_frame="world",
             static_transforms=[mount],
@@ -102,9 +105,11 @@ def make_openyam_grasp_graspgenx(config: OpenYamWorkspaceConfig) -> Blueprint:
             default_speed_scale=1.0,
             linear_speed_scale=1.0,
             obstacles=workspace_obstacles(config),
+            gripper_tasks={"manipulator": "arm_gripper"},
             **config.approach_planning.model_dump(),
+            **(manipulation_options or {}),
         ),
-        OpenYamPickAndPlaceModule.blueprint(
+        workflow_cls.blueprint(
             collision_model=config.collision_model,
             gripper=config.gripper,
             grasp_frame_to_tcp=config.grasp_frame_to_tcp,
@@ -113,22 +118,23 @@ def make_openyam_grasp_graspgenx(config: OpenYamWorkspaceConfig) -> Blueprint:
             quality=config.grasp_quality,
             **execution,
         ),
-        ManipulationSkills.blueprint(),
-        coordinator(
-            hardware=[hardware],
-            cls=OpenYamDiagnosticCoordinator,
+        *([ManipulationSkills.blueprint()] if include_skills else []),
+        coordinator_cls.blueprint(
             instance_name="ControlCoordinator",
+            connections=[arm_declaration(connection)],
             tasks=[
-                trajectory_task(hardware),
+                joint_trajectory_task([*model.joint_names, OPENYAM_GRIPPER_JOINT]),
                 TaskConfig(
-                    name="openyam_gripper",
+                    name="arm_gripper",
                     type="gripper",
                     joint_names=[OPENYAM_GRIPPER_JOINT],
                     priority=20,
+                    params={"open_at": "lower"},
                 ),
             ],
         ),
-    )
+        arm_connection(connection),
+    ).remappings(arm_remaps(connection, coordinator_cls))
 
 
 openyam_grasp_graspgenx = make_openyam_grasp_graspgenx(load_workspace_config())
@@ -136,9 +142,9 @@ openyam_grasp_graspgenx = make_openyam_grasp_graspgenx(load_workspace_config())
 openyam_grasp_graspgenx_agent = autoconnect(
     openyam_grasp_graspgenx,
     McpServer.blueprint(),
-    McpClient.blueprint(
+    Agent.blueprint(
         system_prompt=OPENYAM_GRASP_AGENT_SYSTEM_PROMPT,
-        model=os.environ.get("OPENYAM_LLM_MODEL", McpClientConfig().model),
+        model=os.environ.get("OPENYAM_LLM_MODEL", AgentConfig().model),
     ),
     cockpit(layout=Row(Video("color_image", title="Workspace camera"), Chat(title="Agent chat"))),
 ).global_config(n_workers=8)

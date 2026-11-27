@@ -23,12 +23,15 @@ arm motion, or plate-edge selection is involved.
 When the RGB-D stream is already running, use:
 
 ```bash
-../dimos/.venv/bin/python workspace-config/calibrate_workspace.py
-../dimos/.venv/bin/python workspace-config/calibrate_workspace.py --apply
+../dimos/.venv/bin/python workspace-config/calibrate_workspace.py --source-namespace dimos/RealSenseCamera
+../dimos/.venv/bin/python workspace-config/calibrate_workspace.py --source-namespace dimos/RealSenseCamera --apply
 ```
 
 Run this while the RGB-D camera is streaming. The first command prints the
-measured alignment; `--apply` updates the JSON. Restart the blueprint to load it.
+measured alignment, sample timestamps and pose dispersion; `--apply` updates only camera
+extrinsics and calibration evidence. Select the exact camera publisher namespace. The
+typed bench profile also supplies AR fiducial inputs (36h11, ID 0, 56 mm black
+square); startup never calibrates automatically. Restart the blueprint to load it.
 
 The tag is 70 mm square overall; pose fitting uses its **56 mm black square**.
 The bench footprint, camera wall, and placement point are separate measured site
@@ -291,3 +294,47 @@ contact postures were not tested after the unloaded return missed by about
 disconnected the adapter; a repeated coordinator stop logged a failed
 deactivation after it was already disconnected. Autonomous picking has not met
 the stationary unloaded approach criterion.
+
+### Portable authored planning model
+
+`yam_collision.urdf` uses package-owned relative mesh paths. Its manifest records
+both the original historical URDF checksum and a path-independent structural
+checksum; normalization changes no geometry, joint frames, inertials or limits.
+`manufacturer-meshes/` contains exact i2rt mesh bytes from commit
+`5d47b358bafb30c65e397f2ece506550a0db4594` and its redistribution license.
+The six authored `collision-meshes/` sweeps retain their recorded SHA-256 hashes
+and the preexisting 20 mm distal extension. The historical collision generator
+refuses regeneration because its original algorithm omits that extension.
+
+The planning model retains its fixed jaws, 120 mm TCP and approximately
+166.84 mm collision fingertip extent. Native hardware uses its separate
+movable-jaw motor model; gravity compensation uses the independently pinned
+mass-bearing model. Operational home is clamped with the fork's 3 degree
+command margin, including measured planning limits. Joint names are mapped
+explicitly from legacy `yam_jointN` to native `arm/yam_jointN`; deployment must
+independently verify zero conventions and FK/TCP agreement before hardware use.
+
+`model_assets.export_ar_ghost` exports this selected planning topology and a
+stable visual signature for AR presentation without managed-model jaw fixes.
+
+`gravity-model/source.urdf` freezes the original mass-bearing model, with source
+and derived hashes in `gravity-model/manifest.json`. `mass-model.urdf` removes
+only visual and collision elements; every inertial and joint element remains
+identical. It needs no legacy external mesh cache. The native movable-jaw model
+uses the pinned `dim_description` source in this repository's `.cache/robot-assets`.
+`tools/setup-integration.sh` prepares that source explicitly; its standalone
+`tools/prepare-model-assets.py --source-checkout <pinned-clone>` mode can populate
+a cold cache from committed local Git objects without changing the source clone.
+
+The same preparation produces `ar-assets/openyam-legacy.glb` and a provenance
+record, then copies the served asset into WebXR's public model directory. The
+GLB contains actual visual triangles baked into each URDF link frame and carries
+the native runtime's visual signature. Its `openyam_legacy` profile uses zero
+extra root correction. The AR blueprint regenerates this asset from its selected
+namespaced, bench-limited planning model so descriptor and preview agree.
+
+The operational `safe_home` clamps the historical zero reference through the
+shared 3° command margin. For this committed profile it is
+`[0, 0.05235988, 0.05235988, 0, 0, 0]` radians in joint order 1–6.
+The home, retry-home, reset and parking paths use this command envelope; this
+computed value is configuration evidence, not a hardware arrival measurement.

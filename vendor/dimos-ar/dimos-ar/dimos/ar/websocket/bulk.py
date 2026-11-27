@@ -93,6 +93,14 @@ class BulkAssetStore:
             data = _parts({k: v for k, v in value.items() if k != "trajectory"}, {"points": value["trajectory"]})
         elif kind == "route":
             data = _parts({k: v for k, v in value.items() if k != "path_poses"}, {"points": value["path_poses"]})
+        elif kind == "spatial_objects":
+            from dimos.ar.replication.spatial_objects import validate_objects
+            data = _parts({k: v for k, v in value.items() if k != "objects"},
+                          {"objects": validate_objects(value.get("objects"))})
+        elif kind == "spatial_cloud":
+            from dimos.ar.replication.spatial_objects import validate_cloud
+            data = _parts({k: v for k, v in value.items() if k != "points"},
+                          {"points": validate_cloud(value.get("points"))})
         else:
             raise ValueError("unknown bulk asset kind")
         ref = {"epoch": self.epoch, "id": identity, "revision": revision}
@@ -130,6 +138,18 @@ class BulkAssetStore:
 
     def compact(self, payload: dict[str, Any], *, _slot: str | None = None) -> dict[str, Any]:
         body = dict(payload)
+        if body.get("type") == "spatial_scene":
+            for field, kind, ref_field in (("objects", "spatial_objects", "objects_ref"),
+                                            ("points", "spatial_cloud", "cloud_ref")):
+                if field in body:
+                    value = {field: body.pop(field)}
+                    revision = hashlib.sha256(dumps(value).encode()).hexdigest()
+                    body[ref_field] = self.put(kind, kind, revision, value, pin_slot=kind)
+        if body.get("type") == "motion_preview" and "trajectory" in body:
+            trajectory = {"trajectory": body.pop("trajectory"), "plan_id": body["plan_id"]}
+            revision = hashlib.sha256(dumps(trajectory).encode()).hexdigest()
+            body["trajectory_ref"] = self.put("trajectory", str(body["plan_id"]), revision,
+                                               trajectory, pin_slot="motion_preview")
         model = body.get("model")
         if isinstance(model, dict):
             revision = str(model["revision"])

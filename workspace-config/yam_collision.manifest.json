@@ -42,7 +42,7 @@
       "containment_error_m": 2.5026981306694513e-14
     }
   ],
-  "model_sha256": "2f22288d428d092b9b32fc9204cdfaba166f64f57e72e8a66c08f698ac47e87a",
+  "model_sha256": "75016298d9bb81c9fcfdc0e989c40dd209e765b93adf2a78004d1917328ea10e",
   "collision_geometry_count": 13,
   "finger_extension_m": 0.02,
   "mesh_sha256": {
@@ -52,5 +52,23 @@
     "tip_right_sweep_0.obj": "9feacc4fba0580e9d1c9f0a8259d8e9613132d95d9de754866db198bce5dc2eb",
     "tip_right_sweep_1.obj": "cf9bb9f4dc4f05dbea9841cb642d9b68826194d521b1c2b7f7c282d4c4f978fc",
     "tip_right_sweep_2.obj": "fe1b8c5f8b1afdd4842bd937986aa95c4681220bbe1753af3bd80050127cc2fb"
+  },
+  "original_model_sha256": "2f22288d428d092b9b32fc9204cdfaba166f64f57e72e8a66c08f698ac47e87a",
+  "geometry_structure_sha256": "e0edcb647c643907c8e069d3c32ead670e2ed1cb3db144e53701b433faffb291",
+  "manufacturer_mesh_sha256": {
+    "base.stl": "d95a5aa0c06a5ef6da02788b0df5a14e4202c1ae8eb2771a7f6f8947e3a490c7",
+    "gripper.stl": "e0dad958755f0a9d58e6bea4f16fed2849146ae81c0dbd45487aff308cb49e58",
+    "tip_left.stl": "281354d77e4914ccd994b6c71fecce49a91527701f268d318f801769a6913685",
+    "tip_right.stl": "070925233d4b742c05c4d5508e951deba5947c2fabfa336a4e33db599c70ac3a",
+    "link1.stl": "41f7dfbd0471a0f96884c73782e82927f2bbc6aced9b55c0111da1b52d6e0c50",
+    "link2.stl": "067b51567a95a631d50fc02515bd045a2eb7f2f34489d5aec31d9f3f6ce58b30",
+    "link3.stl": "9650a114393881b54a68822ba3fb48fcd3318023ebecaf251e4f7804e91f801c",
+    "link4.stl": "42740ce2bb8693760a35dc6e9e8fe0981999c02d6bf167a465c9936acf41c557",
+    "link5.stl": "f70eb1191d6a1ccbb748a46fe8ba541f38094c9829fd1859300e70360c5a07c7"
+  },
+  "manufacturer_source": {
+    "repository": "https://github.com/i2rt-robotics/i2rt",
+    "commit": "5d47b358bafb30c65e397f2ece506550a0db4594",
+    "path": "i2rt/robot_models/arm/yam"
   }
 }

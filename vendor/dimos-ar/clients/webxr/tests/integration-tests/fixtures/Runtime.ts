@@ -24,7 +24,7 @@ export const shared = JSON.parse(
 export async function bootstrap(
   page: Page,
   mode: "hand" | "controller" = "hand",
-  options: { manipulation?: boolean; navigationMap?: "live" | "recording" } = {},
+  options: { manipulation?: boolean; navigationMap?: "live" | "recording"; onCommand?: (command: any, send: (value: object) => void) => void } = {},
 ) {
   const commands: any[] = [];
   const bulk = new V2BulkPeer(); await bulk.install(page);
@@ -106,6 +106,7 @@ export async function bootstrap(
       }
       const command = JSON.parse(raw);
       commands.push(command);
+      options.onCommand?.(command, send);
       if (command.type === "localization_tracking") trackingReferenceId = command.tracking_reference_id;
       const available = { available: true, reason: null };
       const unavailable = { available: false, reason: "Unavailable in this fixture" };

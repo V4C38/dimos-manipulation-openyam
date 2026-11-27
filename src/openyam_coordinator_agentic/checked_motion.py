@@ -11,7 +11,6 @@ from typing import Protocol
 import numpy as np
 from pydantic import Field
 
-from dimos.agents.skill_result import SkillResult
 from dimos.core.core import rpc
 from dimos.manipulation.manipulation_module import ManipulationModule, ManipulationModuleConfig
 from dimos.manipulation.manipulation_spec import ManipulationSpec
@@ -26,6 +25,7 @@ from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.protocol.service.spec import BaseConfig
 from dimos.utils.logging_config import setup_logger
+from openyam_coordinator_agentic.outcomes import WorkflowOutcome
 
 logger = setup_logger()
 
@@ -44,9 +44,9 @@ def pose_error(actual: PoseStamped, target: PoseStamped) -> tuple[float, float]:
 class CheckedManipulationSpec(ManipulationSpec, Protocol):
     def check_grasp_path(
         self, pregrasp: PoseStamped, grasp: PoseStamped, planning_group: str
-    ) -> SkillResult: ...
-    def execute_grasp_transit(self, plan_id: str, planning_group: str) -> SkillResult: ...
-    def move_to_contact(self, target: PoseStamped, planning_group: str) -> SkillResult: ...
+    ) -> WorkflowOutcome: ...
+    def execute_grasp_transit(self, plan_id: str, planning_group: str) -> WorkflowOutcome: ...
+    def move_to_contact(self, target: PoseStamped, planning_group: str) -> WorkflowOutcome: ...
     def measured_group_samples(
         self, planning_group: str, after_ts: float
     ) -> list[tuple[JointState, PoseStamped]]: ...
@@ -152,9 +152,12 @@ class CheckedManipulationModule(ManipulationModule):
     def _discard_plan(self, plan_id: str) -> None:
         """Discard only this request's plan, preserving a concurrent replacement."""
         with self._lock:
-            if self._last_plan is None or self._last_plan.plan_id != plan_id:
+            if self._pending_plan is None or self._pending_plan.plan_id != plan_id:
                 return
-            self._last_plan = None
+            self._pending_plan = None
+            from dimos.manipulation.manipulation_spec import OperationStatus
+
+            self._state = OperationStatus.IDLE
         self._dismiss_preview()
 
     def _cartesian_config(self) -> CartesianPathConfig:
@@ -239,94 +242,95 @@ class CheckedManipulationModule(ManipulationModule):
         speed_scale: float | None = None,
     ) -> GeneratedPlan | None:
         if self._world_monitor is None or self._kinematics is None:
-            self._record_error("Planning world unavailable")
+            logger.warning("Planning world unavailable")
             return None
         if not pose_targets:
-            self._record_error("At least one pose target is required")
+            logger.warning("At least one pose target is required")
             return None
-        planning = self._begin_group_planning(speed_scale)
-        if planning is None:
-            return None
-        epoch, speed = planning
         group_ids = tuple(dict.fromkeys((*pose_targets, *auxiliary_groups)))
-        resolved = self._resolve_group_plan_start(group_ids, epoch)
-        if resolved is None:
-            return None
-        _, start = resolved
-        try:
-            groups = self._world_monitor.planning_groups
-            targets = {
-                groups.get(group): PoseStamped(
-                    frame_id=self.config.world_frame,
-                    position=pose.position,
-                    orientation=pose.orientation,
-                )
-                for group, pose in pose_targets.items()
-            }
-            # The upstream call hard-codes 1 mm / 0.57 degrees. Keep IK tighter
-            # than our endpoint gate, without requiring unnecessary precision.
-            ik = self._kinematics.solve_pose_targets(
-                world=self._world_monitor.world,
-                pose_targets=targets,
-                auxiliary_groups=tuple(groups.get(group) for group in auxiliary_groups),
-                seed=start,
-                check_collision=True,
-                max_attempts=self.config.ik_max_attempts,
-                position_tolerance=min(
-                    self.config.ik_position_tolerance_m, self.config.endpoint_position_tolerance_m
-                ),
-                orientation_tolerance=np.radians(
-                    min(
-                        self.config.ik_orientation_tolerance_deg,
-                        self.config.endpoint_orientation_tolerance_deg,
-                    )
-                ),
-            )
-            logger.info(
-                "OpenYAM IK result",
-                status=ik.status.name,
-                iterations=ik.iterations,
-                position_error_m=ik.position_error,
-                orientation_error_deg=float(np.degrees(ik.orientation_error)),
-                reason=ik.message,
-            )
-            if not ik.is_success() or ik.joint_state is None:
-                self._fail_planning_epoch(epoch, f"IK failed: {ik.status.name}: {ik.message}")
+        with self._planning_request(group_ids, speed_scale) as planning:
+            if planning is None:
                 return None
-            plan = self._plan_selected_path(group_ids, start, ik.joint_state, epoch, speed)
-        except (KeyError, RuntimeError, ValueError) as exc:
-            self._fail_planning_epoch(epoch, f"Pose planning failed: {exc}")
-            return None
-        if plan is not None:
-            for group, pose in pose_targets.items():
-                target = PoseStamped(
-                    frame_id=self.config.world_frame,
-                    position=pose.position,
-                    orientation=pose.orientation,
+            epoch, speed = planning
+            resolved = self._resolve_group_plan_start(group_ids, epoch)
+            if resolved is None:
+                return None
+            _, start = resolved
+            try:
+                groups = self._world_monitor.planning_groups
+                targets = {
+                    groups.get(group): PoseStamped(
+                        frame_id=self.config.world_frame,
+                        position=pose.position,
+                        orientation=pose.orientation,
+                    )
+                    for group, pose in pose_targets.items()
+                }
+                # The upstream call hard-codes 1 mm / 0.57 degrees. Keep IK tighter
+                # than our endpoint gate, without requiring unnecessary precision.
+                ik = self._kinematics.solve_pose_targets(
+                    world=self._world_monitor.world,
+                    pose_targets=targets,
+                    auxiliary_groups=tuple(groups.get(group) for group in auxiliary_groups),
+                    seed=start,
+                    check_collision=True,
+                    max_attempts=self.config.ik_max_attempts,
+                    position_tolerance=min(
+                        self.config.ik_position_tolerance_m,
+                        self.config.endpoint_position_tolerance_m,
+                    ),
+                    orientation_tolerance=np.radians(
+                        min(
+                            self.config.ik_orientation_tolerance_deg,
+                            self.config.endpoint_orientation_tolerance_deg,
+                        )
+                    ),
                 )
-                if failure := self._endpoint_failure(self._final_state(plan), target, group):
-                    self._discard_plan(plan.plan_id)
-                    self._record_error(failure)
+                logger.info(
+                    "OpenYAM IK result",
+                    status=ik.status.name,
+                    iterations=ik.iterations,
+                    position_error_m=ik.position_error,
+                    orientation_error_deg=float(np.degrees(ik.orientation_error)),
+                    reason=ik.message,
+                )
+                if not ik.is_success() or ik.joint_state is None:
+                    self._finish(epoch, f"IK failed: {ik.status.name}: {ik.message}")
                     return None
-        return plan
+                plan = self._plan_selected_path(group_ids, start, ik.joint_state, epoch, speed)
+            except (KeyError, RuntimeError, ValueError) as exc:
+                self._finish(epoch, f"Pose planning failed: {exc}")
+                return None
+            if plan is not None:
+                for group, pose in pose_targets.items():
+                    target = PoseStamped(
+                        frame_id=self.config.world_frame,
+                        position=pose.position,
+                        orientation=pose.orientation,
+                    )
+                    if failure := self._endpoint_failure(self._final_state(plan), target, group):
+                        self._discard_plan(plan.plan_id)
+                        logger.warning(failure)
+                        return None
+            return plan
 
     @rpc
     def check_grasp_path(
         self, pregrasp: PoseStamped, grasp: PoseStamped, planning_group: str
-    ) -> SkillResult:
+    ) -> WorkflowOutcome:
         """Check full insertion and retain the exact transit for execution by ID."""
         keep_transit = False
         transit: GeneratedPlan | None = None
         try:
             transit = self.generate_plan_to_pose_targets({planning_group: pregrasp})
             if transit is None:
-                return SkillResult.fail("PLANNING_FAILED", self.get_error())
+                return WorkflowOutcome.fail("PLANNING_FAILED", self.get_error())
             if self._world_monitor is None or self._planner is None:
-                return SkillResult.fail("PLANNING_FAILED", "Planning world unavailable")
+                return WorkflowOutcome.fail("PLANNING_FAILED", "Planning world unavailable")
             selection = self._world_monitor.planning_groups.select((planning_group,))
             start = self._final_state(transit)
             if failure := self._grasp_limit_failure([start]):
-                return SkillResult.fail("PLANNING_FAILED", failure)
+                return WorkflowOutcome.fail("PLANNING_FAILED", failure)
             # IK is approximate. RoboPlan requires waypoint zero to match the
             # FK of its supplied start joints to 1e-6, not our endpoint tolerance.
             start_pose = self._world_monitor.get_group_ee_pose(planning_group, start)
@@ -339,46 +343,48 @@ class CheckedManipulationModule(ManipulationModule):
                 check_collision=True,
             )
             if not result.is_success() or not result.path:
-                return SkillResult.fail("PLANNING_FAILED", result.message)
+                return WorkflowOutcome.fail("PLANNING_FAILED", result.message)
             if failure := self._grasp_limit_failure(result.path):
-                return SkillResult.fail("PLANNING_FAILED", failure)
+                return WorkflowOutcome.fail("PLANNING_FAILED", failure)
             if failure := self._duration_failure(result):
-                return SkillResult.fail("PLANNING_FAILED", failure)
+                return WorkflowOutcome.fail("PLANNING_FAILED", failure)
             if failure := self._endpoint_failure(result.path[-1], grasp, planning_group):
-                return SkillResult.fail("PLANNING_FAILED", failure)
+                return WorkflowOutcome.fail("PLANNING_FAILED", failure)
             # Do not solve transit IK again: another solution can put the arm on
             # a different branch from the one whose insertion we just checked.
             with self._lock:
-                if self._last_plan is None or self._last_plan.plan_id != transit.plan_id:
-                    return SkillResult.fail(
+                if self._pending_plan is None or self._pending_plan.plan_id != transit.plan_id:
+                    return WorkflowOutcome.fail(
                         "PLANNING_FAILED", "Checked transit was cancelled or replaced"
                     )
                 keep_transit = True
-            return SkillResult.ok(
+            return WorkflowOutcome.ok(
                 "Transit and insertion are reachable",
                 plan_id=transit.plan_id,
                 approach_duration_s=float(result.timestamps[-1] - result.timestamps[0]),
             )
         except (KeyError, RuntimeError, ValueError) as exc:
-            return SkillResult.fail("PLANNING_FAILED", f"Grasp path check failed: {exc}")
+            return WorkflowOutcome.fail("PLANNING_FAILED", f"Grasp path check failed: {exc}")
         finally:
             if not keep_transit and transit is not None:
                 self._discard_plan(transit.plan_id)
 
     @rpc
-    def execute_grasp_transit(self, plan_id: str, planning_group: str) -> SkillResult:
+    def execute_grasp_transit(self, plan_id: str, planning_group: str) -> WorkflowOutcome:
         """Use fresh feedback to reject drift since the retained transit was planned."""
         with self._lock:
-            plan = self._last_plan
+            plan = self._pending_plan
             if plan is None or plan.plan_id != plan_id or plan.group_ids != (planning_group,):
-                return SkillResult.fail(
+                return WorkflowOutcome.fail(
                     "EXECUTION_FAILED", "Checked transit was cancelled or replaced"
                 )
         samples = self.measured_group_samples(planning_group, time.time() - 0.2)
         joints = samples[-1][0] if samples else None
         if joints is None or not -0.1 <= time.time() - joints.ts <= 0.5:
             self._discard_plan(plan_id)
-            return SkillResult.fail("EXECUTION_FAILED", "Fresh transit-start feedback unavailable")
+            return WorkflowOutcome.fail(
+                "EXECUTION_FAILED", "Fresh transit-start feedback unavailable"
+            )
         actual = dict(zip(joints.name, joints.position))
         errors = [
             abs(actual.get(name, float("inf")) - value)
@@ -390,73 +396,73 @@ class CheckedManipulationModule(ManipulationModule):
             or max(errors) > self.config.checked_transit_start_tolerance_rad
         ):
             self._discard_plan(plan_id)
-            return SkillResult.fail(
+            return WorkflowOutcome.fail(
                 "EXECUTION_FAILED", "Arm moved away from the checked transit start"
             )
         execution = self.execute(blocking=True, plan_id=plan_id)
         if not execution.succeeded:
-            return SkillResult.fail("EXECUTION_FAILED", execution.message)
-        return SkillResult.ok("Checked transit commands completed", plan_id=plan_id)
+            return WorkflowOutcome.fail("EXECUTION_FAILED", execution.message)
+        return WorkflowOutcome.ok("Checked transit commands completed", plan_id=plan_id)
 
     def _generate_contact_plan(
         self, target: PoseStamped, planning_group: str
     ) -> GeneratedPlan | None:
         """Build absolute waypoints from the same joint snapshot as the planner."""
         if self._world_monitor is None or self._planner is None:
-            self._record_error("Planning world unavailable")
+            logger.warning("Planning world unavailable")
             return None
-        planning = self._begin_group_planning(speed_scale=1.0)
-        if planning is None:
-            return None
-        epoch, speed = planning
         group_ids = (planning_group,)
-        resolved = self._resolve_group_plan_start(group_ids, epoch)
-        if resolved is None:
-            return None
-        selection, start = resolved
-        try:
-            if not -0.1 <= time.time() - start.ts <= 0.5:
-                raise ValueError("Current joint feedback is stale")
-            start_pose = self._world_monitor.get_group_ee_pose(planning_group, start)
-            # generate_cartesian_plan() resolves a newer joint snapshot internally.
-            # Resolve once here so feedback arriving between RPCs cannot invalidate
-            # waypoint zero. The destination remains the requested absolute pose.
-            result = self._planner.plan_cartesian_path(
-                world=self._world_monitor.world,
-                selection=selection,
-                start=start,
-                targets={planning_group: (start_pose, target)},
-                config=self._cartesian_config(),
-                check_collision=True,
-            )
-        except (KeyError, RuntimeError, ValueError) as exc:
-            self._fail_planning_epoch(epoch, f"Cartesian planning failed: {exc}")
-            return None
-        if not result.is_success() or not result.path:
-            self._fail_planning_epoch(
-                epoch, f"Cartesian planning failed: {result.status.name}: {result.message}"
-            )
-            return None
-        if failure := self._duration_failure(result):
-            self._fail_planning_epoch(epoch, failure)
-            return None
-        # Retain the base module's cancellation epoch and trajectory validation.
-        return self._store_generated_plan(group_ids, result, epoch, speed)
+        with self._planning_request(group_ids, 1.0) as planning:
+            if planning is None:
+                return None
+            epoch, speed = planning
+            resolved = self._resolve_group_plan_start(group_ids, epoch)
+            if resolved is None:
+                return None
+            selection, start = resolved
+            try:
+                if not -0.1 <= time.time() - start.ts <= 0.5:
+                    raise ValueError("Current joint feedback is stale")
+                start_pose = self._world_monitor.get_group_ee_pose(planning_group, start)
+                # generate_cartesian_plan() resolves a newer joint snapshot internally.
+                # Resolve once here so feedback arriving between RPCs cannot invalidate
+                # waypoint zero. The destination remains the requested absolute pose.
+                result = self._planner.plan_cartesian_path(
+                    world=self._world_monitor.world,
+                    selection=selection,
+                    start=start,
+                    targets={planning_group: (start_pose, target)},
+                    config=self._cartesian_config(),
+                    check_collision=True,
+                )
+            except (KeyError, RuntimeError, ValueError) as exc:
+                self._finish(epoch, f"Cartesian planning failed: {exc}")
+                return None
+            if not result.is_success() or not result.path:
+                self._finish(
+                    epoch, f"Cartesian planning failed: {result.status.name}: {result.message}"
+                )
+                return None
+            if failure := self._duration_failure(result):
+                self._finish(epoch, failure)
+                return None
+            # Retain the base module's cancellation epoch and trajectory validation.
+            return self._store_generated_plan(group_ids, result, epoch, speed)
 
     @rpc
-    def move_to_contact(self, target: PoseStamped, planning_group: str) -> SkillResult:
+    def move_to_contact(self, target: PoseStamped, planning_group: str) -> WorkflowOutcome:
         """Plan an absolute pose, including orientation, and check its endpoint."""
         samples = self.measured_group_samples(planning_group, time.time() - 0.2)
         if not samples:
-            return SkillResult.fail("EXECUTION_FAILED", "Fresh current TCP/joints unavailable")
+            return WorkflowOutcome.fail("EXECUTION_FAILED", "Fresh current TCP/joints unavailable")
         if not -0.1 <= time.time() - samples[-1][0].ts <= 0.5:
-            return SkillResult.fail("EXECUTION_FAILED", "Current joint feedback is stale")
+            return WorkflowOutcome.fail("EXECUTION_FAILED", "Current joint feedback is stale")
         plan = self._generate_contact_plan(target, planning_group)
         if plan is None:
-            return SkillResult.fail("PLANNING_FAILED", self.get_error())
+            return WorkflowOutcome.fail("PLANNING_FAILED", self.get_error())
         if failure := self._endpoint_failure(self._final_state(plan), target, planning_group):
             self._discard_plan(plan.plan_id)
-            return SkillResult.fail("PLANNING_FAILED", failure)
+            return WorkflowOutcome.fail("PLANNING_FAILED", failure)
         joint_names = tuple(plan.trajectory.joint_names)
         with self._contact_trace_lock:
             self._contact_trace_joints = joint_names
@@ -484,5 +490,29 @@ class CheckedManipulationModule(ManipulationModule):
             except Exception as exc:
                 logger.warning("OpenYAM motor trace unavailable", error=str(exc))
         if not execution.succeeded:
-            return SkillResult.fail("EXECUTION_FAILED", execution.message)
-        return SkillResult.ok("Contact trajectory commands completed", plan_id=plan.plan_id)
+            return WorkflowOutcome.fail("EXECUTION_FAILED", execution.message)
+        return WorkflowOutcome.ok("Contact trajectory commands completed", plan_id=plan.plan_id)
+
+
+class CheckedPlanningModule(CheckedManipulationModule):
+    """Native checked policy selected by trusted startup planning-worker config.
+
+    Workers expose only the fork's explicit planning action allowlist. Execution
+    remains owned by the live manipulation module and its native coordinator.
+    """
+
+    def plan_absolute_cartesian(self, target: PoseStamped, planning_group: str):
+        from dimos.manipulation.manipulation_spec import PlanResult, PlanStatus
+
+        plan = self._generate_contact_plan(target, planning_group)
+        if plan is None:
+            return self._planning_failure()
+        if failure := self._endpoint_failure(self._final_state(plan), target, planning_group):
+            self._discard_plan(plan.plan_id)
+            return PlanResult(PlanStatus.FAILED, failure)
+        return PlanResult(PlanStatus.SUCCEEDED, plan.message, plan)
+
+    def evaluate_grasp_contact(
+        self, pregrasp: PoseStamped, grasp: PoseStamped, planning_group: str
+    ) -> WorkflowOutcome:
+        return self.check_grasp_path(pregrasp, grasp, planning_group)

@@ -40,11 +40,11 @@ export function fixtureAsset(kind: string, value: FixtureValue,
   const ref = { epoch: "fixture-epoch", id, revision: String(hash >>> 0) };
   if (existing?.has(id)) return { ref, records: null };
   const metadata = { ...value };
-  const fields = kind === "model" ? ["links", "joints"] : [kind === "route" ? "path_poses" : "trajectory"];
+  const fields = kind === "model" ? ["links", "joints"] : [kind === "route" ? "path_poses" : kind === "spatial_objects" ? "objects" : "trajectory"];
   fields.forEach(field => delete metadata[field]);
   const pieces: FixtureValue[] = [{ metadata }];
   for (const field of fields) {
-    const key = field === "links" || field === "joints" ? field : "points";
+    const key = field === "links" || field === "joints" || field === "objects" ? field : "points";
     let items: unknown[] = [];
     for (const item of value[field] ?? []) {
       if (items.length && policy.measure(JSON.stringify({ [key]: [...items, item] })) > policy.maximumPartSize) {

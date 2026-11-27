@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from dimos.manipulation.grasping.grasp_gen_x.module import GraspGenXConfig, GraspGenXModule
 from dimos.protocol.service.spec import BaseConfig
@@ -12,13 +12,18 @@ import openyam_coordinator_agentic
 
 
 class GraspGenXSamplingConfig(BaseConfig):
-    num_grasps: int = Field(default=400, ge=40, le=2000)
+    num_samples: int = Field(default=400, ge=40, le=2000)
     min_raw_score: float = Field(default=0.7, ge=0, le=1)
     remove_outliers: bool = False
 
 
 class ConfiguredGraspGenXConfig(GraspGenXConfig, GraspGenXSamplingConfig):
     """Upstream gripper contract plus configurable proposal sampling."""
+
+    @model_validator(mode="after")
+    def _retain_sample_capacity(self):
+        self.max_candidates = max(self.max_candidates, self.num_samples)
+        return self
 
 
 class ConfiguredGraspGenXModule(GraspGenXModule):

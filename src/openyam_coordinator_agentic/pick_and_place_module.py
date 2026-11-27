@@ -14,6 +14,7 @@ from dimos.agents.annotation import skill
 from dimos.agents.capabilities import CAP_MOVEMENT
 from dimos.agents.skill_result import SkillResult
 from dimos.core.core import rpc
+from dimos.manipulation.grasp_verification import grasp_failure, open_failure
 from dimos.manipulation.grasping.grasp_gen_x.module import RigidTransform, SweepVolumeGripperConfig
 from dimos.manipulation.pick_and_place_module import PickAndPlaceModule, PickAndPlaceModuleConfig
 from dimos.msgs.geometry_msgs.Pose import Pose
@@ -33,6 +34,7 @@ from openyam_coordinator_agentic.grasp_quality import (
     pose_matrix,
 )
 from openyam_coordinator_agentic.gripper_geometry import GripperGeometry
+from openyam_coordinator_agentic.outcomes import WorkflowOutcome
 
 logger = setup_logger()
 
@@ -91,6 +93,8 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         self._failed_grasps: list[np.ndarray] = []
         self._minimum_observation_ts = 0.0
         self._last_object_center: np.ndarray | None = None
+        self._objects: dict[str, dict[str, Any]] = {}
+        self._task_current = lambda: True
 
     @staticmethod
     def _offset_pose(pose: PoseStamped, offset: float) -> PoseStamped:
@@ -103,7 +107,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
 
     def _servo(
         self, start: PoseStamped, end: PoseStamped, planning_group: str
-    ) -> SkillResult | None:
+    ) -> WorkflowOutcome | None:
         """Reach an absolute pose with collision checking and encoder settling."""
         self._log_reached_pose("linear_start", start, planning_group)
         result = self._manipulation.move_to_contact(end, planning_group)
@@ -113,8 +117,16 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         self._log_reached_pose("linear_end", end, planning_group)
         return failure
 
-    def _move(self, pose: PoseStamped, planning_group: str) -> SkillResult | None:
-        failure = super()._move(pose, planning_group)
+    def _move(self, pose: PoseStamped, planning_group: str) -> WorkflowOutcome | None:
+        plan = self._manipulation.plan_to_poses({planning_group: pose})
+        if not plan.succeeded:
+            return WorkflowOutcome.fail("PLANNING_FAILED", plan.message)
+        execution = self._manipulation.execute(blocking=True)
+        failure = (
+            None
+            if execution.succeeded
+            else WorkflowOutcome.fail("EXECUTION_FAILED", execution.message)
+        )
         if failure is None:
             failure = self._await_pose(pose, planning_group)
         self._log_reached_pose("pregrasp_move_end", pose, planning_group)
@@ -122,7 +134,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
 
     def _move_checked_pregrasp(
         self, pose: PoseStamped, group: str, plan_id: str
-    ) -> SkillResult | None:
+    ) -> WorkflowOutcome | None:
         """Execute the transit whose IK branch passed the insertion check."""
         execution = self._manipulation.execute_grasp_transit(plan_id, group)
         failure = self._await_pose(pose, group) if execution.success else execution
@@ -133,7 +145,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
 
     def _await_pose(
         self, target: PoseStamped, group: str, *, position_tolerance_m: float | None = None
-    ) -> SkillResult | None:
+    ) -> WorkflowOutcome | None:
         """Require a continuous interval of fresh, stationary motor feedback."""
         tolerance = (
             self.config.contact_position_tolerance_m
@@ -150,6 +162,8 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         best_distance = float("inf")
         samples = 0
         while time.monotonic() < deadline:
+            if not getattr(self, "_task_current", lambda: True)():
+                return WorkflowOutcome.fail("CANCELLED", "Task retired during feedback wait")
             observations = self._manipulation.measured_group_samples(group, previous_ts)
             for joints, reached in observations:
                 age = time.time() - joints.ts
@@ -216,7 +230,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             final_position_error_m=distance if np.isfinite(distance) else None,
             final_orientation_error_deg=angle if np.isfinite(angle) else None,
         )
-        return SkillResult.fail(
+        return WorkflowOutcome.fail(
             "EXECUTION_FAILED", f"TCP did not converge ({distance:.4f} m, {angle:.2f} deg)"
         )
 
@@ -228,7 +242,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         cloud: PointCloud2,
         scene: PointCloud2,
         raw_score: float,
-    ) -> tuple[PoseStamped | None, SkillResult | None]:
+    ) -> tuple[PoseStamped | None, WorkflowOutcome | None]:
         """Allow a bounded miss only when the attained pose still supports grasping."""
         self._log_reached_pose("linear_start", pregrasp, group)
         result = self._manipulation.move_to_contact(target, group)
@@ -245,16 +259,20 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             return None, failure
         observations = self._manipulation.measured_group_samples(group, time.time() - 0.2)
         if not observations:
-            return None, SkillResult.fail("EXECUTION_FAILED", "Fresh contact feedback unavailable")
+            return None, WorkflowOutcome.fail(
+                "EXECUTION_FAILED", "Fresh contact feedback unavailable"
+            )
         joints, reached = observations[-1]
         if not -0.1 <= time.time() - joints.ts <= self.config.max_feedback_gap_s:
-            return None, SkillResult.fail("EXECUTION_FAILED", "Fresh contact feedback unavailable")
+            return None, WorkflowOutcome.fail(
+                "EXECUTION_FAILED", "Fresh contact feedback unavailable"
+            )
         distance, angle = pose_error(reached, target)
         if (
             distance > self.config.supported_contact_tolerance_m
             or angle > self.config.contact_orientation_tolerance_deg
         ):
-            return None, SkillResult.fail(
+            return None, WorkflowOutcome.fail(
                 "EXECUTION_FAILED", "Contact pose moved outside the bounded settling tolerance"
             )
         # Keep the generator's raw confidence for the single-pose geometry check;
@@ -278,7 +296,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             quality=report,
         )
         if not supported.candidates:
-            failure = SkillResult.fail(
+            failure = WorkflowOutcome.fail(
                 "CONTACT_NOT_SUPPORTED",
                 "Reached pose does not retain object support/clearance; jaws kept open",
             )
@@ -288,7 +306,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
 
     def _close_stationary_and_verify(
         self, planning_group: str, contact_pose: PoseStamped
-    ) -> SkillResult | None:
+    ) -> WorkflowOutcome | None:
         if failure := self._await_pose(contact_pose, planning_group, position_tolerance_m=0.002):
             return failure
         logger.info(
@@ -296,7 +314,17 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             planning_group=planning_group,
             readback_before=self._gripper_position(planning_group),
         )
-        failure = super()._close_and_verify(planning_group)
+        settle = self._command_and_settle(
+            self.config.grasp_verification.closed_position, planning_group
+        )
+        reason = grasp_failure(settle, self.config.grasp_verification)
+        failure = (
+            None if reason is None else WorkflowOutcome.fail("GRASP_VERIFICATION_FAILED", reason)
+        )
+        if reason is not None and "nothing in the jaws" in reason:
+            reopened = self._open_gripper(planning_group, "after empty close")
+            if reopened is not None:
+                failure = reopened
         logger.info(
             "OpenYAM close completed",
             planning_group=planning_group,
@@ -306,13 +334,15 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         )
         return failure
 
-    def _verify_lift(self, group: str, closed_reading: float | None) -> SkillResult | None:
+    def _verify_lift(self, group: str, closed_reading: float | None) -> WorkflowOutcome | None:
         """Check sustained jaw obstruction after lifting; do not command closure again."""
         cfg = self.config.grasp_verification
         deadline = time.monotonic() + self.config.hold_verification_s
         samples = 0
         previous_ts = 0.0
         while time.monotonic() < deadline:
+            if not getattr(self, "_task_current", lambda: True)():
+                return WorkflowOutcome.fail("CANCELLED", "Task retired during feedback wait")
             state = self._manipulation.get_state().groups.get(group)
             reading = None if state is None else state.gripper_position
             joints = None if state is None else state.joints
@@ -329,7 +359,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 or closed_reading is None
                 or abs(reading - closed_reading) > self.config.max_hold_aperture_change
             ):
-                return SkillResult.fail(
+                return WorkflowOutcome.fail(
                     "HOLD_VERIFICATION_FAILED",
                     "Jaw feedback did not confirm a sustained hold after lift",
                 )
@@ -340,7 +370,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             samples += 1
             time.sleep(0.1)
         if samples < 3:
-            return SkillResult.fail(
+            return WorkflowOutcome.fail(
                 "HOLD_VERIFICATION_FAILED", "Insufficient distinct jaw feedback samples after lift"
             )
         logger.info(
@@ -348,12 +378,14 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         )
         return None
 
-    def _await_home(self, target: JointState, group: str) -> SkillResult | None:
+    def _await_home(self, target: JointState, group: str) -> WorkflowOutcome | None:
         deadline = time.monotonic() + self.config.settle_timeout_s
         previous_ts = time.time()
         stable = 0
         errors: list[float] = []
         while time.monotonic() < deadline:
+            if not getattr(self, "_task_current", lambda: True)():
+                return WorkflowOutcome.fail("CANCELLED", "Task retired during feedback wait")
             state = self._manipulation.get_state().groups.get(group)
             joints = None if state is None else state.joints
             if (
@@ -387,7 +419,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 stable = 0
             time.sleep(0.1)
         self._manipulation.cancel()
-        failure = SkillResult.fail(
+        failure = WorkflowOutcome.fail(
             "EXECUTION_FAILED", "Home position did not settle before retry scan"
         )
         failure.metadata.update(
@@ -434,10 +466,10 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             # Diagnostic availability must not change motion or retry behavior.
             logger.warning("OpenYAM grasp tracking unavailable", phase=phase, error=str(exc))
 
-    def _back_off_after_failed_grasp(self) -> SkillResult | None:
+    def _back_off_after_failed_grasp(self) -> WorkflowOutcome | None:
         """Retreat, then clear the fixed camera's view before rescanning."""
         if self._last_grasp_leg is None:
-            return SkillResult.fail(
+            return WorkflowOutcome.fail(
                 "RETRY_BACKOFF_FAILED", "No completed grasp approach to reverse"
             )
         pregrasp, grasp, group = self._last_grasp_leg
@@ -447,15 +479,17 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         state = self._manipulation.get_state().groups.get(group)
         target = None if state is None else state.joint_presets.get("home")
         if target is None:
-            return SkillResult.fail("RETRY_BACKOFF_FAILED", "Configured home pose is unavailable")
+            return WorkflowOutcome.fail(
+                "RETRY_BACKOFF_FAILED", "Configured home pose is unavailable"
+            )
         plan = self._manipulation.plan_to_joints({group: target})
         if not plan.succeeded:
-            return SkillResult.fail(
+            return WorkflowOutcome.fail(
                 "RETRY_BACKOFF_FAILED", f"Could not clear camera view: {plan.message}"
             )
         execution = self._manipulation.execute(blocking=True)
         if not execution.succeeded:
-            return SkillResult.fail(
+            return WorkflowOutcome.fail(
                 "RETRY_BACKOFF_FAILED", f"Could not clear camera view: {execution.message}"
             )
         if failure := self._await_home(target, group):
@@ -469,13 +503,17 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         """Return diagnostics from the most recent proposal-quality evaluation."""
         return self._last_grasp_quality
 
-    def _observation_failure(self, cloud: PointCloud2) -> SkillResult | None:
+    def _observation_failure(self, cloud: PointCloud2) -> WorkflowOutcome | None:
+        if not getattr(self, "_task_current", lambda: True)():
+            return WorkflowOutcome.fail("CANCELLED", "Task retired")
         if (
             not np.isfinite(cloud.ts)
             or cloud.ts <= self._minimum_observation_ts
             or not -0.1 <= time.time() - cloud.ts <= self.config.max_object_age_s
         ):
-            return SkillResult.fail("STALE_OBSERVATION", "Object observation expired; scan again")
+            return WorkflowOutcome.fail(
+                "STALE_OBSERVATION", "Object observation expired; scan again"
+            )
         return None
 
     def _retry_object(self, matches: list[dict[str, Any]]) -> str | None:
@@ -553,15 +591,16 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 if supported.candidates:
                     yield rank, candidate, half_turn, distance, "half_turn"
 
-    def _pick_once(self, object_id: str, planning_group: str | None) -> SkillResult:
+    def _pick_once(self, object_id: str, planning_group: str | None) -> WorkflowOutcome:
         """Generate, gate, and execute one grasp without any perception retry policy."""
         self._clear_selection()
+        self._objects = {str(item["object_id"]): item for item in self._scene.get_objects()}
         if object_id not in self._objects:
-            return SkillResult.fail("OBJECT_NOT_DETECTED", f"Unknown object_id: {object_id}")
+            return WorkflowOutcome.fail("OBJECT_NOT_DETECTED", f"Unknown object_id: {object_id}")
         try:
             pointcloud = self._scene.get_object_pointcloud_by_object_id(object_id)
             if pointcloud is None:
-                return SkillResult.fail(
+                return WorkflowOutcome.fail(
                     "OBJECT_NOT_DETECTED", f"No pointcloud for object_id: {object_id}"
                 )
             if failure := self._observation_failure(pointcloud):
@@ -574,12 +613,12 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 or not np.isfinite(scene.ts)
                 or abs(scene.ts - pointcloud.ts) > self.config.max_scene_skew_s
             ):
-                return SkillResult.fail(
+                return WorkflowOutcome.fail(
                     "PERCEPTION_FAILED", "Matching scene geometry is unavailable"
                 )
             candidates = self._grasp_generator.propose_grasps(pointcloud)
         except (RuntimeError, ValueError) as exc:
-            return SkillResult.fail("GRASP_GENERATION_FAILED", str(exc))
+            return WorkflowOutcome.fail("GRASP_GENERATION_FAILED", str(exc))
         points = pointcloud.points_f32()
         self._last_object_center = points.mean(axis=0) if len(points) else None
         failed_world = []
@@ -610,24 +649,24 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         self._grasp_candidates = candidates
         self._manipulation.show_grasp_proposals(candidates)
         if candidates.header.frame_id != self.config.planning_frame:
-            return SkillResult.fail(
+            return WorkflowOutcome.fail(
                 "GRASP_FRAME_MISMATCH",
                 f"Expected {self.config.planning_frame}, got {candidates.header.frame_id}",
             )
         if not candidates.candidates:
-            failure = SkillResult.fail(
+            failure = WorkflowOutcome.fail(
                 "INSUFFICIENT_GRASP_QUALITY", "No proposal passed geometric quality gates"
             )
             failure.metadata["grasp_quality"] = self._last_grasp_quality
             return failure
-        group = self._resolve_group(planning_group)
+        group = self._gripper_group(planning_group)
         if group is None:
-            return SkillResult.fail(
+            return WorkflowOutcome.fail(
                 "ROBOT_NOT_FOUND", "Gripper-capable planning group is missing or ambiguous"
             )
         if failure := self._open_gripper(group, "pre-grasp open"):
             return failure
-        unreachable: SkillResult | None = None
+        unreachable: WorkflowOutcome | None = None
         self._last_grasp_quality["planning"] = []
         options = self._planning_options(candidates, pointcloud, scene, group)
         for attempt, (rank, candidate, grasp, standoff, variant) in enumerate(options):
@@ -721,7 +760,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 return failure
             if failure := self._verify_lift(group, closed_reading):
                 return failure
-            return SkillResult.ok(
+            return WorkflowOutcome.ok(
                 "Pick complete",
                 object_id=object_id,
                 rank=rank,
@@ -732,17 +771,16 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 variant=variant,
                 standoff_m=standoff,
             )
-        failure = unreachable or SkillResult.fail(
+        failure = unreachable or WorkflowOutcome.fail(
             "PLANNING_FAILED", "No grasp candidate was reachable"
         )
         failure.metadata["planning"] = self._last_grasp_quality["planning"]
         return failure
 
-    @skill(uses=[CAP_MOVEMENT])
-    def pick_object(self, object_id: str, planning_group: str | None = None) -> SkillResult:
+    def pick_workflow(self, object_id: str, planning_group: str | None = None) -> WorkflowOutcome:
         """Pick with fresh, spatially associated retries after confirmed empty closes."""
         if self._holding_object:
-            return SkillResult.fail(
+            return WorkflowOutcome.fail(
                 "ALREADY_HOLDING_OBJECT",
                 "Resolve the held or uncertain object before starting another pick",
             )
@@ -780,10 +818,10 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 result.metadata["retry_scan"] = "object label unavailable"
                 break
             matches: list[dict[str, Any]] = []
-            scan: SkillResult | None = None
+            scan: WorkflowOutcome | None = None
             for _scan_attempt in range(self.config.max_detection_attempts):
                 time.sleep(self.config.retry_frame_settle_s)
-                scan = self.scan_objects([object_name])
+                scan = self.scan_workflow([object_name])
                 matches = (
                     [
                         item
@@ -832,3 +870,31 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             return result
 
         return result
+
+    @skill(uses=[CAP_MOVEMENT])
+    def pick_object(self, object_id: str, planning_group: str | None = None) -> SkillResult:
+        """Pick using bounded package retries and measured contact checks."""
+        return self.pick_workflow(object_id, planning_group).to_skill_result()
+
+    @skill
+    def scan_objects(self, names: list[str]) -> SkillResult:
+        """Observe a fresh synchronized snapshot for the requested labels."""
+        return self.scan_workflow(names).to_skill_result()
+
+    def scan_workflow(self, names: list[str]) -> WorkflowOutcome:
+        try:
+            objects = self._scene.scan(names)
+        except (LookupError, RuntimeError, ValueError) as exc:
+            return WorkflowOutcome.fail("PERCEPTION_FAILED", str(exc))
+        self._objects = {str(item["object_id"]): item for item in self._scene.get_objects()}
+        return WorkflowOutcome.ok("Snapshot observed", objects=objects)
+
+    def _open_gripper(self, planning_group: str, step: str) -> WorkflowOutcome | None:
+        if not getattr(self, "_task_current", lambda: True)():
+            return WorkflowOutcome.fail("CANCELLED", "Task retired before gripper effect")
+        cfg = self.config.grasp_verification
+        settle = self._command_and_settle(
+            cfg.open_position, planning_group, arrival_tolerance=cfg.open_tolerance
+        )
+        reason = open_failure(settle, cfg)
+        return None if reason is None else WorkflowOutcome.fail("GRIPPER_OPEN_FAILED", reason)

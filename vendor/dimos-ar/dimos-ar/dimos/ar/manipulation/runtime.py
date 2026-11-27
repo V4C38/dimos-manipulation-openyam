@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import copy
+import hashlib
 import threading
 import time
 from typing import Any, cast
@@ -26,6 +27,7 @@ from dimos.ar.manipulation.protocol import (
     rejection_result,
     spatial_error_code,
 )
+from dimos.ar.manipulation.task import TaskContext, TaskFence
 from dimos.ar.numeric import measurement_is_fresh
 from dimos.ar.replication.manipulation_authority import (
     ManipulationAdmission,
@@ -50,6 +52,8 @@ class ManipulationRuntime:
         self.zero = JointZeroOperation(self)
         self.descriptor: dict[str, Any] | None = None
         self.started = False
+        self.tasks = TaskFence()
+        self._task_command_lock = threading.Lock()
         self._pending_native: NativeAdmission | None = None
         self._target_retirement: TargetRetirement | None = None
         self._authority = ManipulationAuthorityFence()
@@ -61,6 +65,181 @@ class ManipulationRuntime:
         self._control_deadline = 0.0
         self._control_revision = -1
         self._retired_control_epochs: set[str] = set()
+
+    def reserve_task(self, context: TaskContext) -> None:
+        with self.lock:
+            self.require_owner(context.actor_session, context.group_id)
+            if self.operation.id is not None or self._pending_native is not None:
+                raise ManipulationError("busy", "native operation pending")
+            self.tasks.reserve(context)
+        try:
+            self.adapter.module._control_coordinator.task_reserve(context)
+        except BaseException:
+            self.tasks.retire(context)
+            raise
+
+    def heartbeat_task(self, context: TaskContext) -> None:
+        self.tasks.require(context)
+        self.tasks.reserve(context)
+        self.adapter.module._control_coordinator.task_reserve(context)
+
+    def retire_task(self, context: TaskContext) -> None:
+        self.tasks.retire(context)
+        self.adapter.module._control_coordinator.task_retire(context)
+
+    def plan_context(self) -> dict[str, Any]:
+        payload = self.adapter.payload
+        return {
+            "scene_revision": int(
+                hashlib.sha256(self.adapter.scene_snapshot()).hexdigest()[:13], 16
+            ),
+            "attachment_revision": payload.revision if payload is not None else 0,
+            "model_signature": hashlib.sha256(
+                self.config.model.model.load().xml.encode()
+            ).hexdigest(),
+        }
+
+    def task_read(self, context: TaskContext, action: str, body: dict[str, Any]) -> Any:
+        if action == "task_context":
+            with self.tasks.lock:
+                current = self.tasks.current
+                if current is None or current.identity != context.identity:
+                    raise ManipulationError("retired", "task retired")
+                self.tasks.require(current)
+                return current
+        self.tasks.require(context)
+        if action == "plan_context":
+            return self.plan_context()
+        if action == "operation_status":
+            return self.snapshot()
+        if action == "get_state":
+            return self.adapter.get_state()
+        if action == "list_planning_groups":
+            return self.adapter.list_planning_groups()
+        if action == "measured_group_samples":
+            return self.adapter.module.measured_group_samples(
+                context.group_id, body.get("after_ts", 0.0)
+            )
+        if action == "show_grasp_proposals":
+            return self.adapter.module.show_grasp_proposals(body["candidates"])
+        if action == "report_tracking_failure":
+            return self.adapter.module.report_tracking_failure(body["reason"])
+        if action == "check_grasp_path":
+            result = self.adapter._get_worker(advisory=True).call(
+                "evaluate_grasp_contact",
+                self.adapter.feedback,
+                body["pregrasp"],
+                body["grasp"],
+                context.group_id,
+                scene=self.adapter.scene_snapshot(),
+            )
+            self.tasks.require(context)
+            return result
+        raise ValueError("unsupported task observation")
+
+    def task_command(self, context: TaskContext, action: str, body: dict[str, Any]) -> Any:
+        result: Any
+        self.tasks.require(context)
+        if action == "get_state":
+            return self.adapter.get_state()
+        if not self._task_command_lock.acquire(blocking=False):
+            raise ManipulationError("busy", "task command still pending")
+        try:
+            self.tasks.require(context)
+            if action == "set_payload":
+                self.adapter.set_payload(body.get("payload"))
+                result = {"status": "completed"}
+            elif action == "plan_to_poses":
+                result = self.plan_or_evaluate(
+                    context.actor_session,
+                    context.group_id,
+                    "plan",
+                    {"speed_scale": getattr(self.config, "default_speed_scale", 1.0), **body},
+                    {},
+                    None,
+                )
+            elif action in {"plan_to_joints", "plan_absolute_cartesian"}:
+                self.fresh(context.group_id)
+                with self.lock:
+                    self.require_owner(context.actor_session, context.group_id)
+                    if self.operation.id is not None or self._pending_native is not None:
+                        raise ManipulationError("busy", "native operation pending")
+                    if not self.planning.acquire(blocking=False):
+                        raise ManipulationError("busy", "planning pending")
+                    self.session.generation += 1
+                    generation = self.session.generation
+                    self.operation.clear()
+                try:
+                    if action == "plan_to_joints":
+                        from dimos.msgs.sensor_msgs.JointState import JointState
+
+                        result_plan = self.adapter.plan_to_joints(
+                            {
+                                context.group_id: JointState(
+                                    name=list(body["joints"]),
+                                    position=list(body["joints"].values()),
+                                )
+                            },
+                            speed_scale=body.get(
+                                "speed_scale", getattr(self.config, "default_speed_scale", 1.0)
+                            ),
+                        )
+                    else:
+                        result_plan = self.adapter._plan(
+                            "plan_absolute_cartesian",
+                            self.pose(body),
+                            planning_group=context.group_id,
+                        )
+                    self.tasks.require(context)
+                    result = self.plan_preview(context.group_id, result_plan, None)
+                    with self.lock:
+                        if generation != self.session.generation:
+                            raise ManipulationError("retired", "task planning retired")
+                        self.operation.plan = cast("PlanPreview", result)
+                finally:
+                    self.planning.release()
+            elif action == "execute_retained_plan":
+                plan = self.operation.plan
+                if (
+                    plan is None
+                    or plan.get("task_id") != context.task_id
+                    or plan.get("task_generation") != context.task_generation
+                    or any(plan.get(k) != v for k, v in self.plan_context().items())
+                ):
+                    raise ManipulationError("retired", "task plan context changed")
+                result = self.execute(context.actor_session, context.group_id, body, None)
+            elif action == "set_gripper_position":
+                self.fresh(context.group_id)
+                with self.lock:
+                    self.require_owner(context.actor_session, context.group_id)
+                    if self._pending_native is not None or self.operation.id is not None:
+                        raise ManipulationError("busy", "native command pending")
+                    self.session.generation += 1
+                    pending = NativeAdmission("task_gripper", self.session.generation)
+                    self._pending_native = pending
+                try:
+                    group = self.adapter.module._resolve_gripper_group(context.group_id)
+                    task = self.adapter.module._group_gripper_task(group)
+                    if task is None:
+                        raise ValueError("no unique native gripper task")
+                    ok = self.adapter.module._control_coordinator.task_gripper(
+                        context, task, body["value"]
+                    )
+                    result = {"status": "completed" if ok else "rejected"}
+                finally:
+                    with self.lock:
+                        if self._pending_native == pending:
+                            self._pending_native = None
+            else:
+                raise ValueError("unsupported trusted task action")
+            self.tasks.require(context)
+            if isinstance(result, dict) and result.get("status") == "planned":
+                result["task_id"] = context.task_id
+                result["task_generation"] = context.task_generation
+                result.update(self.plan_context())
+            return result
+        finally:
+            self._task_command_lock.release()
 
     def start(self) -> None:
         with self.lock:
@@ -196,6 +375,9 @@ class ManipulationRuntime:
             raise ExecutionNotStartedError("retired", "native command authority retired")
 
     def require_owner(self, client_id: str, group: str) -> None:
+        task = self.tasks.current
+        if task is not None and (task.actor_session != client_id or task.group_id != group):
+            raise ManipulationError("busy", "trusted task owns manipulation")
         if (
             self.session.shutdown
             or client_id in self.session.retired
@@ -212,7 +394,8 @@ class ManipulationRuntime:
             )
 
     def retire(self) -> None:
-        self._pending_native = None
+        # An in-flight native call retains its slot until its own finally block.
+
         self.evaluation = None
         self.following_tail = None
         self._following_failure = None
@@ -358,6 +541,10 @@ class ManipulationRuntime:
         # Validate again at the domain boundary, including direct RPC callers.
         message = decode_request({**request, "request_id": "domain"})
         action, group, body = message.action, message.group_id, message.payload
+        if getattr(self.adapter, "payload", None) is not None and action in {"acquire", "update"}:
+            raise ManipulationError("rejected", "unchecked following unavailable with payload")
+        if self.tasks.current is not None and action not in {"cancel"}:
+            raise ManipulationError("busy", "trusted task owns manipulation")
         with self.lock:
             if "authority_epoch" in request and (
                 request["authority_epoch"] != self._control_epoch
@@ -410,10 +597,14 @@ class ManipulationRuntime:
                 if epoch != self._control_epoch or revision < self.authority().revision:
                     raise ManipulationError("retired", "controlled stop authority retired")
                 self.authority().stop(epoch, revision)
+            task = self.tasks.current
+            self.tasks.retire()
             was_stopped = self.session.begin_cancel()
             self.retire()
             generation = self.session.generation
         try:
+            if task is not None:
+                self.adapter.module._control_coordinator.task_retire(task)
             self.clear_following()
             result = self.adapter.cancel()
         finally:
@@ -530,6 +721,11 @@ class ManipulationRuntime:
         planned = self.adapter.plan_to_poses(
             {group: self.pose(body)}, speed_scale=body["speed_scale"]
         )
+        return self.plan_preview(group, planned, admission)
+
+    def plan_preview(
+        self, group: str, planned: Any, admission: ManipulationAdmission | None
+    ) -> dict[str, Any]:
         if not planned.succeeded or planned.plan is None:
             raise ValueError(planned.message)
         plan = planned.plan
@@ -1084,6 +1280,7 @@ class ManipulationRuntime:
                 raise ManipulationError("retired", "execution generation retired")
             if epoch is not None and revision is not None:
                 self.authority().stop(epoch, revision)
+            self.tasks.retire()
             self.session.latch_stop()
             self.retire()
             generation = self.session.generation
@@ -1091,6 +1288,11 @@ class ManipulationRuntime:
         confirmed = False
         held = False
         try:
+            coordinator = getattr(
+                getattr(self.adapter, "module", None), "_control_coordinator", None
+            )
+            if coordinator is not None and hasattr(coordinator, "task_retire"):
+                coordinator.task_retire()
             held = self.adapter.set_estop(True) is not False
         except Exception:
             logger.exception("Failed to assert manipulation emergency stop")
@@ -1121,7 +1323,8 @@ class ManipulationRuntime:
     def check_control_lease(self) -> None:
         with self.lock:
             active = (
-                self.session.token is not None
+                self.tasks.current is not None
+                or self.session.token is not None
                 or self.following_tail
                 or self.operation.id is not None
             )
@@ -1131,7 +1334,8 @@ class ManipulationRuntime:
                 and time.monotonic() >= self._control_deadline
             )
             epoch, revision = self._control_epoch, self._control_revision
-        if expired:
+        task = self.tasks.current
+        if expired or (task is not None and time.monotonic() >= task.deadline):
             self.emergency_stop(epoch=epoch, revision=revision)
 
     def advance(self) -> None:
@@ -1208,8 +1412,7 @@ class ManipulationRuntime:
         with self.lock:
             generation = self.session.generation
             expired = (
-                self.session.token is not None
-                and time.monotonic() - self.session.updated_at > 0.5
+                self.session.token is not None and time.monotonic() - self.session.updated_at > 0.5
             )
         if expired:
             self.retire_following(generation)

@@ -22,7 +22,7 @@ function scriptMetadata(identity = ids): string {
 `;
 }
 
-it("keeps every defining identity unique across authored Core and Specs host metadata", () => {
+it.skipIf(process.env.CI_CLIENT_SCOPE === "webxr")("keeps every defining identity unique across authored Core and Specs host metadata", () => {
   expect(checkMetadataRoots([
     fileURLToPath(new URL("../src/", import.meta.url)),
     fileURLToPath(new URL("../../specs/Assets/Scripts/DimOSSpecsClient/", import.meta.url)),

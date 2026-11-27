@@ -1,3 +1,5 @@
+import { SPATIAL_CLIENT_FEATURES } from "@dimos-ar-client/spatial/SpatialProtocol";
+import { WebXRSpatialController } from "./manipulation/WebXRSpatialController";
 import { isSelectionEligible, isManualControlEnabled } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 import type { ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
 import { clientTrackingToWebxrPoint } from "./utilities/WebXRCoordinates";
@@ -60,6 +62,7 @@ export class DimOSWebXRClient {
   readonly previewRoute: WebXRRouteRenderer;
   readonly markers: WebXRARMarkerPresenter;
   readonly manipulation: WebXRManipulationController;
+  readonly spatial: WebXRSpatialController;
   readonly navigation: WebXRNavigationController;
   readonly joystick: WebXRJoystickController;
 
@@ -86,6 +89,7 @@ export class DimOSWebXRClient {
       clock: deps.clock,
       clientTrackingOriginStore: this.originStore,
       clientName: deps.clientName,
+      clientFeatures: SPATIAL_CLIENT_FEATURES,
     });
     this.transport.bind({
       onTransportOpen: () => this.session.onTransportOpen(),
@@ -120,6 +124,7 @@ export class DimOSWebXRClient {
     this.previewRoute = new WebXRRouteRenderer();
     this.markers = new WebXRARMarkerPresenter();
     this.manipulation = new WebXRManipulationController(this.session, () => this.originStore.T_map_tracking, () => this.clock.now());
+    this.spatial = new WebXRSpatialController(this.session.spatial, () => this.originStore.T_map_tracking, () => this.clock.now(), () => this.session.view().manipulation ?? null);
     this.navigation = new WebXRNavigationController(this.session);
     this.joystick = new WebXRJoystickController(this.session);
     this.unsubscribeSelection = this.selection.subscribe(selected => {
@@ -153,6 +158,10 @@ export class DimOSWebXRClient {
     });
     this.unsubscribeOutbound = this.session.subscribeOutbound((message) => {
       this.alignmentWarning.observe(message);
+      if (message.type === "spatial_intent_result" || message.type === "spatial_task") {
+        const status = this.session.spatial.status;
+        if (status) this.notifications.show({key: "spatial-task", text: status.text, tone: status.tone, glyph: status.glyph, priority: 75, durationS: status.terminal ? 6 : 30});
+      }
       if (message.type === "localization_context" && message.rebase) {
         this.markers.rebase(message.rebase);
         const baseline = this.localizationBaseline;
@@ -201,6 +210,7 @@ export class DimOSWebXRClient {
     this.speech.tickSession(now, view, this.ui.setupCompleted, this.ui.operatingMode);
     const visibleDeltaS = this.lastTickAt === null ? 0 : Math.min(0.1, Math.max(0, now - this.lastTickAt));
     this.stopFeedbackRemaining = Math.max(0, this.stopFeedbackRemaining - visibleDeltaS);
+    this.spatial.tick(visibleDeltaS, this.ui.setupCompleted && view.connection === "ready" && view.hasTrackingOrigin);
     this.manipulation.renderer.debugEnabled = this.ui.debugEnabled;
     this.manipulation.tick(this.controlsEnabled() && view.hasTrackingOrigin);
     this.navigation.tick(now, visibleDeltaS);
@@ -338,6 +348,7 @@ export class DimOSWebXRClient {
   }
 
   loseInput(completeDictation = false): void {
+    this.spatial.end(completeDictation);
     if (completeDictation) this.manipulation.end();
     else this.manipulation.interrupt();
     this.speech.endRecording(!completeDictation);
@@ -347,6 +358,7 @@ export class DimOSWebXRClient {
 
   suspend(): void {
     this.lastTickAt = null;
+    this.spatial.suspend();
     this.speech.stop();
     this.loseInput();
     this.episode.suspend();
@@ -425,6 +437,7 @@ export class DimOSWebXRClient {
     this.unsubscribeOutbound?.();
     this.unsubscribeOutbound = null;
     this.joystick.loseInput();
+    this.spatial.dispose();
     this.manipulation.dispose();
     this.navigation.dispose();
     this.notifications.dispose();

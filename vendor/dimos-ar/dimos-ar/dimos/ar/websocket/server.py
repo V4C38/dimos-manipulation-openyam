@@ -23,6 +23,7 @@ from dimos.ar.manipulation.protocol import ManipulationRequest
 from dimos.ar.navigation.types import NavGoalRequest, NavJoystickRequest
 from dimos.ar.replication.interaction import InteractionRequest
 from dimos.ar.replication.presence import ClientPresence, PresenceRelay
+from dimos.ar.replication.spatial_objects import MotionPreviewReceiptRequest, SpatialIntentRequest
 from dimos.ar.robot.capabilities import CapabilityName
 from dimos.ar.timing_diagnostics import LatencyHistogram, TimingSummary
 from dimos.ar.websocket.bulk import (
@@ -129,6 +130,8 @@ class ControlConnection:
     client_name: str = "AR client"
     presence_budget: TokenBucket = dataclass_field(default_factory=lambda: TokenBucket(16_384, 16_384))
     retired: bool = False
+    client_features: tuple[str, ...] = ()
+    spatial_feature_revision: int | None = None
 
     def __post_init__(self) -> None:
         self.ingress_timing = TimingSummary("control ingress timing", client_id=self.client_id)
@@ -182,6 +185,8 @@ class WebSocketServer:
         on_disconnect: DisconnectHandler | None = None,
         on_suspend: Callable[[str, float], None] | None = None,
         on_interaction_request: Callable[[InteractionRequest, str], None] | None = None,
+        on_spatial_intent_request: Callable[[SpatialIntentRequest, str], None] | None = None,
+        on_motion_preview_receipt: Callable[[MotionPreviewReceiptRequest, str], None] | None = None,
         on_manipulation_request: Callable[[ManipulationRequest, str, float], None] | None = None,
         on_localization_progress: Callable[
             [LocalizationTracking | LocalizationCaptureProgress, str, TimeSync], None
@@ -213,6 +218,8 @@ class WebSocketServer:
         self._on_localization_progress = on_localization_progress
         self._on_disconnect = on_disconnect
         self._on_interaction_request = on_interaction_request
+        self._on_spatial_intent_request = on_spatial_intent_request
+        self._on_motion_preview_receipt = on_motion_preview_receipt
         self._on_manipulation_request = on_manipulation_request
         self._closing_tasks: set[asyncio.Task[None]] = set()
 
@@ -704,7 +711,7 @@ class WebSocketServer:
             body = await self._hello_worker.run(lambda: self._hello_supplier(client_id))
             token = secrets.token_hex(32)
             next_resume_token = secrets.token_hex(32) if resume_handle is not None else session.resume_token
-            connection = ControlConnection(websocket, client_id, time_sync, token, presence=hello_request.presence, client_name=hello_request.client_name)
+            connection = ControlConnection(websocket, client_id, time_sync, token, presence=hello_request.presence, client_name=hello_request.client_name, client_features=hello_request.client_features, spatial_feature_revision=hello_request.spatial_feature_revision)
             admission = HandshakeAdmission(session, connection, resume_handle)
             self._admissions[websocket] = admission
             req = getattr(websocket, "request", None)
@@ -903,7 +910,7 @@ class WebSocketServer:
                     subscription_id, grid_id = decode_navigation_map_grid_ack(request)
                     peer.acknowledge_navigation_map_grid(subscription_id, grid_id)
                 elif request.get("type") == "bulk_get":
-                    if request.get("kind") not in {"model", "trajectory", "route"} or any(
+                    if request.get("kind") not in {"model", "trajectory", "route", "spatial_objects", "spatial_cloud"} or any(
                         not isinstance(request.get(field), str)
                         or not 1 <= len(request[field]) <= 256
                         for field in ("epoch", "id", "revision")
@@ -1086,6 +1093,19 @@ class WebSocketServer:
                 suppressed_count=inbound.suppressed_count,
             )
             return
+        if isinstance(inbound, (SpatialIntentRequest, MotionPreviewReceiptRequest)):
+            connection = self._connection(client_id)
+            feature = "object_placement" if isinstance(inbound, SpatialIntentRequest) else "motion_preview"
+            if (connection is None or connection.websocket is not websocket
+                    or feature not in connection.client_features
+                    or connection.spatial_feature_revision != 1):
+                raise ValueError("spatial feature was not negotiated")
+            if isinstance(inbound, SpatialIntentRequest):
+                if self._on_spatial_intent_request is not None:
+                    self._on_spatial_intent_request(inbound, client_id)
+            elif self._on_motion_preview_receipt is not None:
+                self._on_motion_preview_receipt(inbound, client_id)
+            return
         if isinstance(inbound, ManipulationRequest):
             if self._on_manipulation_request is not None:
                 sync = self._sockets[websocket].time_sync
@@ -1179,6 +1199,9 @@ class WebSocketServer:
             ("model_ref", "model"),
             ("plan_ref", "trajectory"),
             ("route_ref", "route"),
+            ("objects_ref", "spatial_objects"),
+            ("cloud_ref", "spatial_cloud"),
+            ("trajectory_ref", "trajectory"),
         ):
             ref = payload.get(field)
             if isinstance(ref, dict):

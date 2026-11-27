@@ -1,3 +1,4 @@
+import { decodeSpatial } from "../spatial/SpatialProtocol";
 // Target sequence cumulatively acknowledges accepted pose/settings input; identical
 // content preserves revision. Reset clears the group draft only after authorized,
 // non-busy admission. These semantics require no extra wire fields (PROTOCOL.md).
@@ -60,6 +61,7 @@ export function encodeHelloRequest(request: Omit<HelloRequest, "type" | "protoco
     ...(request.client_name ? { client_name: request.client_name } : {}),
     ...(request.resume_token ? { resume_token: request.resume_token } : {}),
     ...(request.presence === undefined ? {} : { presence: request.presence }),
+    ...(request.client_features === undefined ? {} : { client_features: request.client_features }),
     protocol_version: 2,
     ts_client: finiteNumber(request.ts_client, "ts_client"),
   } satisfies HelloRequest);
@@ -222,6 +224,10 @@ export function decodeOutboundObject(data: Record<string, unknown>): Exclude<Out
 
   try {
   switch (msgType) {
+    case "spatial_scene":
+    case "spatial_intent_result":
+    case "spatial_task":
+    case "motion_preview": return decodeSpatial(data);
     case "manipulation_state":
       if (data.source_generation !== undefined) decodeSourceGeneration(data);
       return decodeManipulation(data);
@@ -1028,11 +1034,12 @@ function decodeInteractionState(data: Record<string, unknown>): InteractionState
   let authority: InteractionAuthority | null = null;
   if (data.authority !== null) {
     const a = asObject(data.authority, "authority"), kind = requireString(a, "kind");
-    if (!["live", "navigation_planning", "joystick", "manipulation_planning", "manipulation_following"].includes(kind)) throw new Error("Invalid interaction kind");
+    if (!["live", "navigation_planning", "joystick", "manipulation_planning", "manipulation_following", "object_placement"].includes(kind)) throw new Error("Invalid interaction kind");
     authority = { client_id: requireString(a, "client_id"), source_id: requireString(a, "source_id"),
       acquisition_id: requireString(a, "acquisition_id"), lease_id: requireString(a, "lease_id"),
       kind: kind as InteractionAuthority["kind"], held: requireBoolean(a, "held"),
       expires_at: finiteField(a, "expires_at"), sequence: interactionSequence(a),
+      ...(a.object_id == null ? {} : { object_id: requireString(a, "object_id") }),
       ...(a.group_id == null ? {} : { group_id: requireString(a, "group_id") }) };
   }
   const targets = (() => {
@@ -1065,9 +1072,9 @@ function interactionSequence(data: Record<string, unknown>): number { const n = 
 
 function decodeInteractionTarget(a: Record<string, unknown>): InteractionTarget {
   const phase = requireString(a, "phase");
-  if (!["draft", "live", "committed"].includes(phase)) throw new Error("Invalid target phase");
+  if (!["draft", "live", "committed", "staged"].includes(phase)) throw new Error("Invalid target phase");
   const domain = requireString(a, "domain");
-  if (domain !== "navigation" && domain !== "manipulation") throw new Error("Invalid target domain");
+  if (domain !== "navigation" && domain !== "manipulation" && domain !== "object") throw new Error("Invalid target domain");
   const speed = a.speed_scale === undefined ? undefined : finiteField(a, "speed_scale");
   const gripper = a.gripper === undefined ? undefined : finiteField(a, "gripper");
   if (speed !== undefined && (speed <= 0 || speed > 1) || gripper !== undefined && (gripper < 0 || gripper > 1)) throw new Error("Invalid target settings");
@@ -1075,6 +1082,7 @@ function decodeInteractionTarget(a: Record<string, unknown>): InteractionTarget 
     revision: nonnegativeInteger(a, "revision"), phase: phase as InteractionTarget["phase"],
     sample_ts: finiteField(a, "sample_ts"), sequence: interactionSequence(a),
     domain: domain as InteractionTarget["domain"],
+    ...(a.object_id === undefined ? {} : { object_id: requireString(a, "object_id") }),
     ...(a.group_id === undefined ? {} : { group_id: requireString(a, "group_id") }),
     ...(speed === undefined ? {} : { speed_scale: speed }), ...(gripper === undefined ? {} : { gripper }) };
 }

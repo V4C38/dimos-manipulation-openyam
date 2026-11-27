@@ -39,6 +39,10 @@ if [[ -n "${CI_DIMOS_SOURCE:-}" ]]; then
   CI_DIMOS_REQUIREMENT="${CI_DIMOS_SOURCE}"
   CI_DIMOS_PLANNING_REQUIREMENT="${CI_DIMOS_SOURCE}[planning]"
 fi
+INTEGRATION_REQUIREMENTS=()
+if [[ -n "${INTEGRATION_ROOT:-}" ]]; then
+  INTEGRATION_REQUIREMENTS=(-e "${INTEGRATION_ROOT}")
+fi
 LAUNCHER_VENV="${LAUNCHER_VENV:-/tmp/spectacles-dimensional-os-launcher-ci-venv}"
 CI_PLANNING_VENV="${CI_PLANNING_VENV:-/tmp/spectacles-dimensional-os-planning-ci-venv}"
 
@@ -77,6 +81,10 @@ check_runtime_tools() {
 
 hydrate_existing_lfs() {
   local pattern="$1" path attempt
+  if [[ -n "${INTEGRATION_ROOT:-}" ]]; then
+    "$(find_ci_python)" "${INTEGRATION_ROOT}/tools/ar_upstream.py" hydrate --include="$pattern"
+    return
+  fi
   local paths=() patterns=()
   # LFS accepts comma-separated globs; Git pathspecs need separate arguments.
   IFS=',' read -r -a patterns <<< "$pattern"
@@ -120,14 +128,13 @@ run_dimos_ar_job() {
   source "${CI_VENV}/bin/activate"
   cd "${DIMOS_AR}"
 
-  python -m pip install --upgrade pip
   if [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]; then
     # The mock Go2 graph imports perception. CI runs on CPU-only hosts.
-    pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.1,<2.8' 'torchvision>=0.16,<0.23'
+    uv pip install --python "${CI_VENV}/bin/python" --index-url https://download.pytorch.org/whl/cpu 'torch>=2.1,<2.8' 'torchvision>=0.16,<0.23'
   fi
   # Match fresh GitHub dependencies while keeping the reviewed DimOS baseline.
   # CI_DIMOS_REVISION permits explicit compatibility probes against another commit.
-  GIT_LFS_SKIP_SMUDGE=1 pip install --src "${CI_VENV}/src" --upgrade -r "${DIMOS_AR}/requirements-ci.txt" -e "${CI_DIMOS_REQUIREMENT}" -e ".[dev,unitree,manipulation]"
+  GIT_LFS_SKIP_SMUDGE=1 uv pip install --python "${CI_VENV}/bin/python" --upgrade -r "${DIMOS_AR}/requirements-ci.txt" "${CI_DIMOS_REQUIREMENT}" -e ".[dev,unitree,manipulation]" ${INTEGRATION_REQUIREMENTS[@]+"${INTEGRATION_REQUIREMENTS[@]}"}
 
   # Arm-only installs can omit Go2. The release gate must load both production graphs.
   python - <<'PY'
@@ -150,8 +157,7 @@ run_manipulation_contract_job() {
   if [[ ! -d "${CI_PLANNING_VENV}" ]]; then
     "${py}" -m venv "${CI_PLANNING_VENV}"
   fi
-  "${CI_PLANNING_VENV}/bin/python" -m pip install --upgrade pip
-  GIT_LFS_SKIP_SMUDGE=1 "${CI_PLANNING_VENV}/bin/python" -m pip install --src "${CI_PLANNING_VENV}/src" -e "${CI_DIMOS_PLANNING_REQUIREMENT}" -e "${DIMOS_AR}[manipulation,dev]"
+  GIT_LFS_SKIP_SMUDGE=1 uv pip install --python "${CI_PLANNING_VENV}/bin/python" "${CI_DIMOS_PLANNING_REQUIREMENT}" -e "${DIMOS_AR}[manipulation,dev]" ${INTEGRATION_REQUIREMENTS[@]+"${INTEGRATION_REQUIREMENTS[@]}"}
   "${CI_PLANNING_VENV}/bin/python" "${DIMOS_AR}/tools/run_mock_manipulation_contract.py"
 }
 
@@ -172,8 +178,7 @@ run_launcher_job() {
   source "${LAUNCHER_VENV}/bin/activate"
   cd "${LAUNCHER_APP}"
 
-  python -m pip install --upgrade pip
-  pip install --upgrade -r requirements-dev.txt
+  uv pip install --python "${LAUNCHER_VENV}/bin/python" --upgrade -r requirements-dev.txt
 
   ruff check .
   mypy
@@ -247,7 +252,9 @@ case "$CI_JOB" in
     run_timed run_manipulation_contract_job
     run_timed run_launcher_job
     run_timed run_client_core_job
-    run_timed run_client_specs_job
+    if [[ "${CI_CLIENT_SCOPE:-all}" != webxr ]]; then
+      run_timed run_client_specs_job
+    fi
     run_timed run_client_webxr_job
     ;;
   backend) run_timed run_dimos_ar_job; run_timed run_manipulation_contract_job ;;

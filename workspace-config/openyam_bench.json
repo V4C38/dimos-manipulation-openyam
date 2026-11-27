@@ -79,6 +79,7 @@
     -0.12,
     0.0
   ],
+  "calibration_tag_family": "36h11",
   "calibration_tag_size_m": 0.056,
   "calibration_tag_id": 0,
   "calibration_tag_quaternion_xyzw": [
@@ -353,7 +354,7 @@
     "distal_depth_m": 0.1668425
   },
   "graspgenx": {
-    "num_grasps": 800,
+    "num_samples": 800,
     "min_raw_score": 0.7,
     "remove_outliers": false
   },

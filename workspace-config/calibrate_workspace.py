@@ -14,7 +14,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 LOCAL = Path(__file__).resolve().parent
-BODY_FROM_OPTICAL = np.array([[0., 0., 1.], [-1., 0., 0.], [0., -1., 0.]])
+BODY_FROM_OPTICAL = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
 
 
 def camera_link_from_color(camera_info, serial: str) -> tuple[np.ndarray, np.ndarray]:
@@ -22,20 +22,32 @@ def camera_link_from_color(camera_info, serial: str) -> tuple[np.ndarray, np.nda
     import pyrealsense2 as rs
 
     context = rs.context()
-    devices = [d for d in context.query_devices()
-               if d.get_info(rs.camera_info.serial_number) == serial]
+    devices = [
+        d for d in context.query_devices() if d.get_info(rs.camera_info.serial_number) == serial
+    ]
     if len(devices) != 1:
         raise RuntimeError(f"Configured RGB-D camera {serial} is not connected")
-    profiles = [p.as_video_stream_profile() for sensor in devices[0].query_sensors()
-                for p in sensor.get_stream_profiles() if p.is_video_stream_profile()]
-    color = next(p for p in profiles if p.stream_type() == rs.stream.color
-                 and p.width() == camera_info.width and p.height() == camera_info.height)
+    profiles = [
+        p.as_video_stream_profile()
+        for sensor in devices[0].query_sensors()
+        for p in sensor.get_stream_profiles()
+        if p.is_video_stream_profile()
+    ]
+    color = next(
+        p
+        for p in profiles
+        if p.stream_type() == rs.stream.color
+        and p.width() == camera_info.width
+        and p.height() == camera_info.height
+    )
     depth = next(p for p in profiles if p.stream_type() == rs.stream.depth)
     intr = color.get_intrinsics()
     if any(abs(v) > 1e-10 for v in intr.coeffs):
         raise ValueError("Rectified color intrinsics are required")
     K = np.array([[intr.fx, 0, intr.ppx], [0, intr.fy, intr.ppy], [0, 0, 1]], dtype=float)
-    if not np.allclose(K, np.asarray(camera_info.K).reshape(3, 3)) or np.any(np.asarray(camera_info.D)):
+    if not np.allclose(K, np.asarray(camera_info.K).reshape(3, 3)) or np.any(
+        np.asarray(camera_info.D)
+    ):
         raise RuntimeError("Live camera intrinsics do not match the connected camera")
     ext = color.get_extrinsics_to(depth)
     link_from_color = np.eye(4)
@@ -44,7 +56,9 @@ def camera_link_from_color(camera_info, serial: str) -> tuple[np.ndarray, np.nda
     return K, link_from_color
 
 
-def live_color_frames(seconds: float) -> tuple[list[np.ndarray], object]:
+def live_color_frames(
+    seconds: float, namespace: str
+) -> tuple[list[np.ndarray], object, list[float]]:
     """Read fresh color frames and camera info from the running RGB-D stream."""
     from dimos.msgs.sensor_msgs.CameraInfo import CameraInfo
     from dimos.msgs.sensor_msgs.Image import Image
@@ -63,7 +77,7 @@ def live_color_frames(seconds: float) -> tuple[list[np.ndarray], object]:
 
     bus = ZenohPubSubBase()
     bus.start()
-    unsubscribe = bus.subscribe(Topic("dimos/**"), receive)
+    unsubscribe = bus.subscribe(Topic(namespace.rstrip("/") + "/**"), receive)
     try:
         time.sleep(seconds)
     finally:
@@ -72,15 +86,20 @@ def live_color_frames(seconds: float) -> tuple[list[np.ndarray], object]:
     if not received["color_image"] or not received["camera_info"]:
         raise RuntimeError("No live RGB camera stream; start the grasp blueprint first")
     info = received["camera_info"][-1]
-    frames = [m.to_opencv().copy() for m in received["color_image"]
-              if m.frame_id == info.frame_id and m.shape[:2] == (info.height, info.width)]
+    messages = [
+        m
+        for m in received["color_image"]
+        if m.frame_id == info.frame_id and m.shape[:2] == (info.height, info.width)
+    ]
+    frames = [m.to_opencv().copy() for m in messages]
     if not frames:
         raise RuntimeError("No color frames matched the live camera info")
-    return frames, info
+    return frames, info, [float(m.ts) for m in messages]
 
 
-def detect_tag_pose(images: list[np.ndarray], K: np.ndarray, tag_id: int,
-                    tag_size: float) -> tuple[np.ndarray, int, float]:
+def detect_tag_pose(
+    images: list[np.ndarray], K: np.ndarray, tag_id: int, tag_size: float
+) -> tuple[np.ndarray, int, float, dict[str, float]]:
     """Detect and average the fixed tag pose in camera optical coordinates."""
     params = cv2.aruco.DetectorParameters()
     params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_APRILTAG
@@ -112,47 +131,67 @@ def detect_tag_pose(images: list[np.ndarray], K: np.ndarray, tag_id: int,
     mean = np.eye(4)
     mean[:3, :3] = Rotation.from_matrix(np.stack([p[:3, :3] for p in poses])).mean().as_matrix()
     mean[:3, 3] = np.mean([p[:3, 3] for p in poses], axis=0)
-    return mean, len(poses), float(np.mean(errors))
+    translation_dispersion = np.std([p[:3, 3] for p in poses], axis=0)
+    rotations = Rotation.from_matrix(np.stack([p[:3, :3] for p in poses]))
+    angular_errors = (Rotation.from_matrix(mean[:3, :3]).inv() * rotations).magnitude()
+    dispersion = {
+        "translation_std_max_m": float(translation_dispersion.max()),
+        "rotation_rms_rad": float(np.sqrt(np.mean(angular_errors**2))),
+    }
+    return mean, len(poses), float(np.mean(errors)), dispersion
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=LOCAL / "openyam_bench.json")
     parser.add_argument("--seconds", type=float, default=3, help="Live tag observation duration")
-    parser.add_argument("--apply", action="store_true", help="Write the aligned camera pose to the profile")
+    parser.add_argument(
+        "--source-namespace",
+        required=True,
+        help="Exact camera publisher namespace, e.g. dimos/RealSenseCamera",
+    )
+    parser.add_argument(
+        "--apply", action="store_true", help="Write the aligned camera pose to the profile"
+    )
     args = parser.parse_args()
+    if not args.source_namespace.strip("/") or any(c in args.source_namespace for c in "*?#"):
+        parser.error("--source-namespace must select one publisher without wildcards")
     if not 0 < args.seconds <= 30:
         parser.error("--seconds must be between 0 and 30")
 
     before = args.config.read_text()
     config = json.loads(before)
-    images, camera_info = live_color_frames(args.seconds)
+    from openyam_coordinator_agentic.bench_profile import BenchProfile
+
+    profile = BenchProfile.model_validate(config)
+    images, camera_info, timestamps = live_color_frames(args.seconds, args.source_namespace)
     K, link_from_color = camera_link_from_color(camera_info, config["camera_serial"])
-    tag_id = int(config.get("calibration_tag_id", 0))
-    tag_size = float(config.get("calibration_tag_size_m", 0.056))
-    camera_from_tag, count, rms = detect_tag_pose(images, K, tag_id, tag_size)
+    tag_id = profile.calibration_tag_id
+    tag_size = profile.calibration_tag_size_m
+    camera_from_tag, count, rms, dispersion = detect_tag_pose(images, K, tag_id, tag_size)
 
     # Arm frame: +X forward, +Y left, +Z up. The calibrated arm-axis to tag
     # center separation is 120 mm, with the tag to the arm's right.
     world_from_tag = np.eye(4)
-    world_from_tag[:3, :3] = Rotation.from_quat(
-        config.get("calibration_tag_quaternion_xyzw", [0, 0, 0, 1])
-    ).as_matrix()
-    world_from_tag[:3, 3] = [0.0, -0.120, 0.0]
+    world_from_tag[:3, :3] = Rotation.from_quat(profile.calibration_tag_quaternion_xyzw).as_matrix()
+    world_from_tag[:3, 3] = profile.calibration_tag_center_from_arm_axis_m
     world_from_camera_color = world_from_tag @ np.linalg.inv(camera_from_tag)
     world_from_camera_link = world_from_camera_color @ np.linalg.inv(link_from_color)
 
     config.update(
         camera_translation_m=world_from_camera_link[:3, 3].tolist(),
-        camera_quaternion_xyzw=Rotation.from_matrix(world_from_camera_link[:3, :3]).as_quat().tolist(),
-        calibration_tag_center_from_arm_axis_m=[0.0, -0.120, 0.0],
-        bench_top_z_m=-0.020,
-        calibration_reference_notes="Tag center is 120 mm right of arm axis; bench top is 20 mm below the shared arm/tag datum.",
+        camera_quaternion_xyzw=Rotation.from_matrix(world_from_camera_link[:3, :3])
+        .as_quat()
+        .tolist(),
     )
     report = {
         "tag_id": tag_id,
-        "tag_center_from_arm_axis_m": [0.0, -0.120, 0.0],
-        "bench_top_z_m": -0.020,
+        "tag_center_from_arm_axis_m": profile.calibration_tag_center_from_arm_axis_m,
+        "bench_top_z_m": profile.bench_top_z_m,
+        "source_namespace": args.source_namespace,
+        "first_frame_ts": min(timestamps),
+        "last_frame_ts": max(timestamps),
+        "pose_dispersion": dispersion,
         "observations": count,
         "mean_reprojection_error_px": rms,
         "camera_translation_m": config["camera_translation_m"],
@@ -163,7 +202,7 @@ def main() -> None:
             raise RuntimeError("Workspace profile changed during calibration")
         config["workspace_calibration"] = {
             "method": "live AprilTag alignment with 120 mm center-to-center tag-to-arm offset",
-            "scene_status": "Static scene unchanged; camera alignment updated",
+            "evidence": report,
         }
         temporary = args.config.with_name(args.config.name + ".calibration-tmp")
         with temporary.open("x") as stream:

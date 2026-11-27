@@ -8,6 +8,7 @@ from pydantic import Field
 
 from dimos.ar.manipulation.adapter import DimOSManipulationAdapter
 from dimos.ar.manipulation.model import ReferencePose
+from dimos.ar.manipulation.planner_worker import PlanningWorkerSpec
 from dimos.ar.manipulation.runtime import ManipulationRuntime
 from dimos.core.core import rpc
 from dimos.manipulation.manipulation_module import ManipulationModule, ManipulationModuleConfig
@@ -18,6 +19,7 @@ logger = setup_logger()
 
 
 class ARManipulationModuleConfig(ManipulationModuleConfig):  # type: ignore[misc]
+    planning_worker_spec: PlanningWorkerSpec | None = None
     following_tasks: dict[str, str] = Field(default_factory=dict)
     model_asset_url: str | None = None
     model_visual_profile: str | None = None
@@ -149,6 +151,26 @@ class ARManipulationModule(ManipulationModule):  # type: ignore[misc]
         state = JointState(ts=msg.ts, name=list(names), position=values, velocity=velocities)
         self._adapter.feedback = state
         super()._on_joint_state(state)
+
+    @rpc
+    def ar_task_reserve(self, context: Any) -> None:
+        self._runtime.reserve_task(context)
+
+    @rpc
+    def ar_task_heartbeat(self, context: Any) -> None:
+        self._runtime.heartbeat_task(context)
+
+    @rpc
+    def ar_task_retire(self, context: Any) -> None:
+        self._runtime.retire_task(context)
+
+    @rpc
+    def ar_task_read(self, context: Any, action: str, body: dict[str, Any]) -> Any:
+        return self._runtime.task_read(context, action, body)
+
+    @rpc
+    def ar_task_command(self, context: Any, action: str, body: dict[str, Any]) -> Any:
+        return self._runtime.task_command(context, action, body)
 
     @rpc
     def ar_manipulation_command(self, client_id: str, request: dict[str, Any]) -> dict[str, Any]:

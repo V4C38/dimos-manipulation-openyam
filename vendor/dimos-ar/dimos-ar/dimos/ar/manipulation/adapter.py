@@ -75,6 +75,7 @@ class DimOSManipulationAdapter:
         self._worker_builds: dict[bool, threading.Event] = {}
         self._planning_generation = 0
         self._plan_scene: bytes | None = None
+        self.payload: Any = None
 
     def prepare_feedback(self) -> None:
         try:
@@ -122,10 +123,17 @@ class DimOSManipulationAdapter:
             pending.wait()
         replacement: PlanningWorker | None = None
         try:
-            config = self.config.model_copy(deep=True) if advisory else self.config
+            payload = self.payload
+            config = (
+                self.config.model_copy(deep=True)
+                if advisory or payload is not None
+                else self.config
+            )
+            if payload is not None:
+                config.model = self.payload.model_config(config.model)
             replacement = PlanningWorker(config)
             with self._workers_lock:
-                if not self._workers_closed:
+                if not self._workers_closed and payload == self.payload:
                     if advisory:
                         self.evaluation_worker = replacement
                     else:
@@ -181,8 +189,13 @@ class DimOSManipulationAdapter:
     def configure_rpc(self) -> None:
         backend = getattr(self.module._control_coordinator, "rpc", None)
         if backend is not None and isinstance(getattr(backend, "rpc_timeouts", None), dict):
-            for method in ("task_invoke", "set_estop", "get_joint_positions",
-                           "protection_status", "protection_resume"):
+            for method in (
+                "task_invoke",
+                "set_estop",
+                "get_joint_positions",
+                "protection_status",
+                "protection_resume",
+            ):
                 backend.rpc_timeouts[method] = 0.5
 
     @property
@@ -215,10 +228,7 @@ class DimOSManipulationAdapter:
                         ts=feedback.ts,
                         name=list(g.joint_names),
                         position=[values[n] for n in g.joint_names],
-                        velocity=[
-                            velocities.get(n, 0.0)
-                            for n in g.joint_names
-                        ]
+                        velocity=[velocities.get(n, 0.0) for n in g.joint_names]
                         if getattr(feedback, "velocity", None)
                         else [],
                     )
@@ -235,7 +245,11 @@ class DimOSManipulationAdapter:
         try:
             worker = self._get_worker(advisory=True)
             result = worker.call(
-                "evaluate", self.feedback, group, pose, seed_context=self._planning_generation,
+                "evaluate",
+                self.feedback,
+                group,
+                pose,
+                seed_context=self._planning_generation,
                 scene=self.scene_snapshot(),
             )
             if not isinstance(result, TargetEvaluationResult):
@@ -307,11 +321,26 @@ class DimOSManipulationAdapter:
     def execute(self, *, blocking: bool, plan_id: str) -> ExecutionResult:
         if self._plan_scene is None or self._plan_scene != self.scene_snapshot():
             self.clear_planned_path()
-            raise ExecutionNotStartedError("retired", "Planning scene changed; request a new checked plan")
+            raise ExecutionNotStartedError(
+                "retired", "Planning scene changed; request a new checked plan"
+            )
         return cast("ExecutionResult", self.module.execute(blocking=blocking, plan_id=plan_id))
 
+    def set_payload(self, payload: Any) -> None:
+        with self._workers_lock:
+            self.payload = payload
+            self._planning_generation += 1
+            workers = (self.worker, self.evaluation_worker)
+            self.worker = self.evaluation_worker = None
+        self.module.clear_planned_path()
+        for worker in workers:
+            if worker is not None:
+                worker.close()
+
     def scene_snapshot(self) -> bytes:
-        return pickle.dumps(self.module._world_monitor.world.get_obstacles(), protocol=5)
+        return pickle.dumps(
+            (self.module._world_monitor.world.get_obstacles(), self.payload), protocol=5
+        )
 
     def plan_to_poses(self, poses: dict[str, PoseStamped], *, speed_scale: float) -> PlanResult:
         try:
@@ -327,7 +356,9 @@ class DimOSManipulationAdapter:
 
     def endpoint_pose(self, group: str, joints: dict[str, float]) -> PoseStamped:
         if self.feedback is None:
-            raise ManipulationError("stale_feedback", "Cannot project an endpoint without model state")
+            raise ManipulationError(
+                "stale_feedback", "Cannot project an endpoint without model state"
+            )
         values = dict(zip(self.feedback.name, self.feedback.position, strict=True))
         values.update(joints)
         state = JointState(name=list(values), position=list(values.values()))
@@ -336,7 +367,7 @@ class DimOSManipulationAdapter:
     def plan_to_joints(self, joints: dict[str, JointState], *, speed_scale: float) -> PlanResult:
         return self._plan("plan_to_joints", joints, speed_scale=speed_scale)
 
-    def _plan(self, action: str, targets: Any, *, speed_scale: float) -> PlanResult:
+    def _plan(self, action: str, targets: Any, **kwargs: Any) -> PlanResult:
         generation = self._planning_generation
         worker = self._get_worker(advisory=False)
         scene = self.scene_snapshot()
@@ -345,9 +376,7 @@ class DimOSManipulationAdapter:
         if epoch is None:
             raise ManipulationError("busy", "The native planner cannot accept another request")
         try:
-            result = worker.call(
-                action, self.feedback, targets, speed_scale=speed_scale, scene=scene
-            )
+            result = worker.call(action, self.feedback, targets, scene=scene, **kwargs)
             if not isinstance(result, PlanResult):
                 raise TypeError("Planning worker returned an invalid plan result")
             with self.module._command_lock:

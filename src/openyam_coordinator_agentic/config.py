@@ -20,6 +20,7 @@ from dimos.msgs.geometry_msgs.Transform import Transform
 from dimos.msgs.geometry_msgs.Vector3 import Vector3
 from dimos.protocol.service.spec import BaseConfig
 from dimos.robot.assets.model import RobotModel
+from openyam_coordinator_agentic.bench_profile import BenchProfile
 from openyam_coordinator_agentic.checked_motion import GraspMotionConfig
 from openyam_coordinator_agentic.dense_scene_registration import GraspPerceptionConfig
 from openyam_coordinator_agentic.grasp_quality import GraspQualityConfig
@@ -66,7 +67,7 @@ class ArmControlConfig(BaseConfig):
     kd: DampingGains
 
 
-class OpenYamWorkspaceConfig(BaseConfig):
+class OpenYamWorkspaceConfig(BaseConfig, BenchProfile):
     """Runtime inputs; extra top-level calibration records remain site metadata.
 
     Policy sections use the same typed configs as their consuming modules.
@@ -75,9 +76,6 @@ class OpenYamWorkspaceConfig(BaseConfig):
 
     model_config = {"extra": "allow"}
 
-    camera_serial: str = Field(min_length=1)
-    camera_translation_m: Vector3Values
-    camera_quaternion_xyzw: QuaternionValues
     collision_model: Path
     gripper: SweepVolumeGripperConfig
     grasp_frame_to_tcp: RigidTransform
@@ -85,7 +83,6 @@ class OpenYamWorkspaceConfig(BaseConfig):
     bench_center_m: Vector3Values
     bench_size_m: BoxSize
     bench_quaternion_xyzw: QuaternionValues
-    bench_top_z_m: FiniteFloat
     camera_wall: BoxGeometryConfig
     empty_epsilon: float = Field(gt=0, lt=1)
     perception: CameraPerceptionConfig
@@ -94,17 +91,19 @@ class OpenYamWorkspaceConfig(BaseConfig):
     grasp_execution: GraspExecutionConfig
     approach_planning: GraspMotionConfig
     arm_control: ArmControlConfig | None = None
-    planning_joint_limits_rad: dict[str, tuple[FiniteFloat, FiniteFloat]] = Field(default_factory=dict)
+    planning_joint_limits_rad: dict[str, tuple[FiniteFloat, FiniteFloat]] = Field(
+        default_factory=dict
+    )
     runtime_environment: Path | None = Field(default=None, exclude=True)
 
     def planning_model(self, model: RobotModel) -> RobotModel:
         """Restrict the planning model to this bench's usable joint travel."""
         joints = {
-            joint.get("name"): joint
-            for joint in ET.fromstring(model.load().xml).findall("joint")
+            joint.get("name"): joint for joint in ET.fromstring(model.load().xml).findall("joint")
         }
         for name, (lower, upper) in self.planning_joint_limits_rad.items():
-            joint = joints.get(name)
+            resolved_name = name if name in joints else f"arm/{name}"
+            joint = joints.get(resolved_name)
             limit = None if joint is None else joint.find("limit")
             if (
                 limit is None
@@ -112,7 +111,12 @@ class OpenYamWorkspaceConfig(BaseConfig):
                 or not upper <= float(limit.get("upper", "nan"))
             ):
                 raise ValueError(f"Planning limits for {name} must narrow existing model limits")
-            model = model.with_joint_position_limits(name, lower=lower, upper=upper)
+            # Native RobotModel applies position limits before this view's joint
+            # rename. Validate in the public namespace, then address its source.
+            source_names = {renamed: source for source, renamed in model._renamed_joints}
+            model = model.with_joint_position_limits(
+                source_names.get(resolved_name, resolved_name), lower=lower, upper=upper
+            )
         return model
 
     @field_validator("camera_quaternion_xyzw", "bench_quaternion_xyzw")

@@ -28,6 +28,7 @@ import { worldMarkerHover } from "@dimos-ar-client/presentation/WorldPresentatio
 
 /** Platform input depends on commands and the facts it presents, never the composition root. */
 export interface WebXRInputPorts {
+  spatial?: { owns(target: THREE.Object3D): boolean; begin(target: THREE.Object3D, position: Vec3, orientation: [number,number,number,number]): boolean; hold(position: Vec3, orientation: [number,number,number,number]): void; end(normal: boolean): void };
   manipulation: Pick<WebXRManipulationController, "owns" | "action" | "begin" | "beginPanel" | "hold"> & {
     interaction: Pick<WebXRManipulationController["interaction"], "dragging" | "retainingFeedback" | "setSpeedScale" | "speedScale">;
     renderer: Pick<WebXRManipulationController["renderer"],
@@ -71,6 +72,7 @@ type InputSource = xb.SelectEvent["target"];
 type PrimaryGesture =
   | { kind: "navigationMap"; source: InputSource; target: THREE.Object3D; direct: boolean }
   | { kind: "navigation"; source: InputSource; fromMarker: boolean }
+  | { kind: "spatial"; source: InputSource }
   | { kind: "arm"; source: InputSource }
   | { kind: "armPanel"; source: InputSource; grip: boolean }
   | { kind: "panel"; source: InputSource; grip: boolean }
@@ -89,6 +91,7 @@ export class WebXRInputSession {
   get holdFromMarker() { return this.primary?.kind === "navigation" && this.primary.fromMarker; }
   get panelHold() { return this.primary?.kind === "panel" ? this.primary.source : null; }
   get panelGrip() { return this.primary?.kind === "panel" && this.primary.grip; }
+  get spatialHold() { return this.primary?.kind === "spatial" ? this.primary.source : null; }
   get manipulationHold() { return this.primary?.kind === "arm" || this.primary?.kind === "armPanel" ? this.primary.source : null; }
   get robotPanelGrip() { return this.primary?.kind === "armPanel" && this.primary.grip; }
   get speedHold() { return this.primary?.kind === "slider" ? this.primary.object : null; }
@@ -564,6 +567,10 @@ export class WebXRInputController {
       const point = new THREE.Ray(new THREE.Vector3(...ray.origin), new THREE.Vector3(...ray.direction)).intersectPlane(plane, new THREE.Vector3());
       if (point) { const half = this.gestures.speedHold.userData.sliderHalfWidth as number; this.client.manipulation.interaction.setSpeedScale(0.05 + THREE.MathUtils.clamp((this.gestures.speedHold.worldToLocal(point).x + half) / (2 * half), 0, 1) * 0.95); } else if(this.gestures.speedDrag) this.client.manipulation.interaction.setSpeedScale(this.gestures.speedDrag.getValue(this.gestures.owner.getWorldPosition(new THREE.Vector3())));
     }
+    if (this.gestures.spatialHold) {
+      const source = this.gestures.spatialHold;
+      this.client.spatial?.hold(source.getWorldPosition(new THREE.Vector3()).toArray() as Vec3, source.getWorldQuaternion(new THREE.Quaternion()).toArray() as [number,number,number,number]);
+    }
     if (this.gestures.manipulationHold) {
       const source = this.gestures.manipulationHold;
       if (!source.visible || source.userData.connected !== true || (!this.client.controlsEnabled() && !this.client.manipulation.interaction.retainingFeedback)) this.clearInput();
@@ -615,6 +622,7 @@ export class WebXRInputController {
     if (!this.client.originStore.hasTrackingOrigin) return false;
     if (isDescendant(object, this.client.navigation.marker.object)) return this.markerControlsEnabled() && object.userData.rayDisabled !== true;
     if (object === this.navigationFloor) return this.client.navigationControlsEnabled() && this.client.isRobotSelected() && point.distanceTo(controller.getWorldPosition(new THREE.Vector3())) <= FLOOR_AIM_RANGE_M;
+    if (this.client.spatial?.owns(object)) return object.userData.rayDisabled !== true;
     if (this.client.manipulation.owns(object)) return this.client.controlsEnabled() && object.userData.interactionEnabled !== false;
     return isDescendant(object, this.client.navigation.marker.object) && object.userData.rayDisabled !== true;
   }
@@ -676,6 +684,10 @@ export class WebXRInputController {
         this.joystickNeedsNeutral = true;
       } else this.clearInput("cancelled");
       return;
+    }
+    if (this.client.spatial?.owns(hit.object)) {
+      const started = this.client.spatial.begin(hit.object,event.target.getWorldPosition(new THREE.Vector3()).toArray() as Vec3,event.target.getWorldQuaternion(new THREE.Quaternion()).toArray() as [number,number,number,number]);
+      this.gestures.begin({kind: started ? "spatial" : "ui", source: event.target}); return;
     }
     if (hit.object.userData.manipulationSpeedSlider) {
       const thumb = hit.object.userData.sliderThumb as THREE.Object3D | undefined;

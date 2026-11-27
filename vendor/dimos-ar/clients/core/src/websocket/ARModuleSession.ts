@@ -1,3 +1,4 @@
+import { SpatialController } from "../spatial/SpatialController";
 import { navigationMapContains } from "../navigation/NavigationMapProjection";
 import { PresenceController } from "../replication/PresenceController";
 import { DeferredAssetReplies } from "./DeferredAssetReplies";
@@ -124,6 +125,7 @@ export interface ARModuleSessionState {
 
 export interface ARModuleSessionDependencies {
   clientName?: () => string;
+  clientFeatures?: readonly string[];
   transport: WebSocketTransport;
   clock: ClientClock;
   clientTrackingOriginStore: ClientTrackingOriginStore;
@@ -225,6 +227,8 @@ class ControlChannelScheduler {
 export class ARModuleSession {
   readonly presence: PresenceController;
   readonly collaboration: CollaborationController;
+  readonly spatial: SpatialController;
+  private readonly clientFeatures: readonly string[];
   private readonly transport: WebSocketTransport;
   private readonly clock: ClientClock;
   private readonly clientTrackingOriginStore: ClientTrackingOriginStore;
@@ -274,6 +278,8 @@ export class ARModuleSession {
 
   constructor(deps: ARModuleSessionDependencies) {
     this.clientName = deps.clientName;
+    this.clientFeatures = deps.clientFeatures ?? [];
+    this.spatial = new SpatialController({ send: text => this.sendText(text), now: () => { const sync = this.hello?.time_sync; return deps.clock.now() + (sync ? sync.ts_server - sync.ts_client : 0); }, clientId: () => this.hello?.client_id ?? null });
     this.presence = new PresenceController({ ready: () => this.phase === "ready" && this.hello?.presence === true,
       clientId: () => this.hello?.client_id ?? null, now: () => deps.clock.now(), send: text => this.sendText(text) }, deps.clientTrackingOriginStore);
     this.collaboration = new CollaborationController({ ready: () => this.phase === "ready",
@@ -370,11 +376,12 @@ export class ARModuleSession {
     this.phase = "awaiting_hello";
     this.pendingHelloTs = tsClient;
     this.helloDeadline = tsClient + this.helloTimeoutS;
-    this.transport.sendText(encodeHelloRequest({ ts_client: tsClient, presence: true, resume_token: this.resumeToken, client_name: this.clientName?.() }));
+    this.transport.sendText(encodeHelloRequest({ ...(this.clientFeatures.length ? { client_features: this.clientFeatures } : {}), ts_client: tsClient, presence: true, resume_token: this.resumeToken, client_name: this.clientName?.() }));
     this.emitView();
   }
 
   onTransportClose(): void {
+    this.spatial.reset();
     if (this.closing) {
       return;
     }
@@ -664,7 +671,8 @@ export class ARModuleSession {
       if (hydrated.unavailable && value.type === "manipulation_result") {
         this.retireAssetReply(String(value.request_id ?? value.preview_id ?? value.type), value); return;
       }
-      if (hydrated.pending && value.type === "manipulation_result") {
+      if (hydrated.pending && value.type === "motion_preview") this.spatial.apply(decodeOutboundObject(value) as import("../spatial/SpatialProtocol").MotionPreview);
+      if (hydrated.pending && ["manipulation_result", "motion_preview", "spatial_scene"].includes(String(value.type))) {
         this.assetReplies.defer(value, hydrated.deadline, retiredResult); return;
       }
       message = decodeOutboundObject(hydrated.value);
@@ -759,6 +767,10 @@ export class ARModuleSession {
 
   private applyReadyMessage(message: Exclude<Outbound, Lidar | Hello>, completedAssets = false, pendingRoutes: Readonly<{ preview?: boolean; active_goal?: boolean }> = {}): void {
     switch (message.type) {
+      case "spatial_scene":
+      case "motion_preview":
+      case "spatial_task":
+      case "spatial_intent_result": this.spatial.apply(message); this.emitView(); this.emitOutbound(message); return;
       case "presence_state": this.presence.apply(message); return;
       case "manipulation_state":
         if (this.state?.playback?.source_generation !== undefined &&
@@ -768,6 +780,7 @@ export class ARModuleSession {
         break;
       case "manipulation_result": this.emitOutbound(message); return;
       case "interaction_state":
+        this.spatial.applyInteraction(message);
         if (!(completedAssets ? this.collaboration.completeAssets(message) : this.collaboration.apply(message, pendingRoutes))) return;
         break;
       case "interaction_result":
@@ -805,6 +818,7 @@ export class ARModuleSession {
         if (!this.clientTrackingOriginStore.setSharedFrameContext(message)) return;
         const changed = previous?.shared_frame_id !== message.shared_frame_id;
         if (changed || message.reset) {
+          this.spatial.suspend();
           this.control.clear(); this.cancelLocalizationSubmission(); this.captureId = this.captureEpisodeId = null;
           this.assetReplies.discardSpatial(changed ? message.rebase : undefined); this.presence.reset();
           this.bulk.setSharedFrame(message.shared_frame_id);
@@ -939,6 +953,7 @@ export class ARModuleSession {
   }
 
   private clearConnectionFacts(preserveInteraction = false): void {
+    this.spatial.reset();
     this.cancelSpeechTranscription("Disconnected while transcribing");
     this.localizationNoticeUntil = 0;
     this.robotTelemetry = "waiting";

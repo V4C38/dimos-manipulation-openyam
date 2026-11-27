@@ -81,7 +81,8 @@ function buildRevision(): string {
     };
     hashTree(fileURLToPath(new URL("./src", import.meta.url)));
     hashTree(clientCore);
-    return revision + (dirty ? " · dev" : "") + " · " + digest.digest("hex").slice(0,8);
+    const manifest = JSON.parse(readFileSync(new URL("../../../../integration/ar-upstream.json", import.meta.url), "utf8")) as {upstream_commit: string};
+    return "integration " + revision + " · upstream " + (process.env.AR_UPSTREAM_CANDIDATE_REVISION ?? manifest.upstream_commit).slice(0, 8) + (dirty ? " · dev" : "") + " · " + digest.digest("hex").slice(0,8);
   } catch { return "Unavailable"; }
 }
 

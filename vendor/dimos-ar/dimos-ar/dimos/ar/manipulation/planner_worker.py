@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+import importlib
 import pickle
 import socket
 import struct
@@ -9,6 +11,34 @@ import subprocess
 import sys
 import threading
 from typing import Any
+
+
+@dataclass(frozen=True)
+class PlanningWorkerSpec:
+    """Startup configuration only; never decoded from client traffic."""
+
+    module_class: str = "dimos.manipulation.manipulation_module:ManipulationModule"
+    configuration: dict[str, Any] = field(default_factory=dict)
+
+    def resolve(self) -> type[Any]:
+        from dimos.manipulation.manipulation_module import ManipulationModule
+
+        module, name = self.module_class.split(":", 1)
+        selected = getattr(importlib.import_module(module), name)
+        if not isinstance(selected, type) or not issubclass(selected, ManipulationModule):
+            raise TypeError("worker class must derive from native ManipulationModule")
+        return selected
+
+
+WORKER_ACTIONS = frozenset(
+    {
+        "evaluate",
+        "plan_to_joints",
+        "plan_to_poses",
+        "plan_absolute_cartesian",
+        "evaluate_grasp_contact",
+    }
+)
 
 
 def receive(channel: socket.socket) -> Any:
@@ -33,7 +63,8 @@ def send(channel: socket.socket, value: Any) -> None:
 
 
 def synchronize_scene(monitor: Any, snapshot: bytes) -> None:
-    obstacles = pickle.loads(snapshot)
+    decoded = pickle.loads(snapshot)
+    obstacles = decoded[0] if isinstance(decoded, tuple) else decoded
     for obstacle in monitor.world.get_obstacles():
         if not monitor.remove_obstacle(obstacle.name):
             raise ValueError("Planning scene could not retire an obstacle")
@@ -69,6 +100,8 @@ class PlanningWorker:
         return self._closed
 
     def call(self, action: str, feedback: Any, *args: Any, **kwargs: Any) -> Any:
+        if action not in WORKER_ACTIONS:
+            raise ValueError("unsupported planning worker action")
         with self.lock:
             if self._closed:
                 raise RuntimeError("Planning worker retired")
@@ -99,7 +132,6 @@ class PlanningWorker:
 def main(fd: int) -> None:
     from dimos.ar.manipulation.model_config import validate_soft_endpoint, validate_soft_trajectory
     from dimos.manipulation.manipulation_module import (
-        ManipulationModule,
         ManipulationModuleConfig,
     )
     from dimos.manipulation.planning.factory import create_planning_specs, create_world
@@ -108,12 +140,17 @@ def main(fd: int) -> None:
     channel = socket.socket(fileno=fd)
     try:
         config = receive(channel)
-        module = ManipulationModule(
-            **{
-                key: value
-                for key, value in config.model_dump().items()
-                if key in ManipulationModuleConfig.model_fields and key != "instance_name"
-            },
+        specification = getattr(config, "planning_worker_spec", None) or PlanningWorkerSpec()
+        selected = specification.resolve()
+        module = selected(
+            **(
+                {
+                    key: value
+                    for key, value in config.model_dump().items()
+                    if key in ManipulationModuleConfig.model_fields and key != "instance_name"
+                }
+                | specification.configuration
+            ),
             instance_name="ARPlanningWorker",
         )
         world = create_world(backend=config.world_backend, visualization=config.visualization)
@@ -130,6 +167,9 @@ def main(fd: int) -> None:
         module._trajectory_parametrizer = specs.trajectory_parametrizer
         module._world_monitor.load_model(config.model)
         module._world_monitor.finalize()
+        from dimos.ar.manipulation.payload import configure_payload_collision_pairs
+
+        configure_payload_collision_pairs(world, config.model)
         # This process provides planning only. The live module owns execution.
         module._started = True
         send(channel, True)
@@ -139,6 +179,8 @@ def main(fd: int) -> None:
         while True:
             action, feedback, args, kwargs = receive(channel)
             try:
+                if action not in WORKER_ACTIONS:
+                    raise ValueError("unsupported planning worker action")
                 if feedback is None:
                     raise ValueError("No joint feedback")
                 scene = kwargs.pop("scene", None)
@@ -158,11 +200,14 @@ def main(fd: int) -> None:
                     result = ManipulationOperator(
                         module, module._world_monitor
                     ).evaluate_pose_target(
-                        PoseTargetRequest(
-                            {group: pose}, seed=previous_solutions.get(group)
-                        )
+                        PoseTargetRequest({group: pose}, seed=previous_solutions.get(group))
                     )
                     if result.success and result.target_joints is not None:
+                        endpoint_policy = getattr(module, "_endpoint_failure", None)
+                        if endpoint_policy is not None:
+                            failure = endpoint_policy(result.target_joints, pose, group)
+                            if failure:
+                                raise ValueError(failure)
                         validate_soft_endpoint(
                             config.model,
                             dict(
@@ -176,7 +221,11 @@ def main(fd: int) -> None:
                         previous_solutions[group] = result.target_joints
                 else:
                     result = getattr(module, action)(*args, **kwargs)
-                    if result.succeeded and result.plan is not None:
+                    if (
+                        action != "evaluate_grasp_contact"
+                        and result.succeeded
+                        and result.plan is not None
+                    ):
                         trajectory = result.plan.trajectory
                         validate_soft_trajectory(
                             config.model,

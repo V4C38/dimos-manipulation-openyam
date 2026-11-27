@@ -1,3 +1,4 @@
+import { validateSpatialObject, validateSpatialPoint } from "../spatial/SpatialProtocol";
 import type { BindableWebSocketTransport, ClientClock } from "../ClientContracts";
 import type { NavigationMapSnapshot } from "../ClientContracts";
 import { validateManipulationModel } from "../manipulation/ManipulationValidation";
@@ -13,7 +14,7 @@ export const BULK_UPLOAD_CHUNKS_PER_TICK = 16;
 const BINARY_MAGIC = 0x32425241;
 type RecordObject = Record<string, unknown>;
 export interface BulkRef { epoch: string; id: string; revision: string | number; }
-type Kind = "model" | "trajectory" | "route";
+type Kind = "model" | "trajectory" | "route" | "spatial_objects" | "spatial_cloud";
 type Entry = { kind: Kind; parts: number; next: number; bytes: number; metadata: RecordObject; first: unknown[]; second: unknown[];
   lastTime: number;
   started: number; updated: number; value?: RecordObject };
@@ -54,7 +55,9 @@ function metadata(entry: Entry): void {
   freeze(raw);
 }
 function item(entry: Entry, value: unknown): void {
-  if (entry.kind === "route") vector(value, 4);
+  if (entry.kind === "spatial_objects") validateSpatialObject(value);
+  else if (entry.kind === "spatial_cloud") validateSpatialPoint(value);
+  else if (entry.kind === "route") vector(value, 4);
   else if (entry.kind === "trajectory") {
     const raw = object(value), time = finite(raw.time);
     if (time < 0 || time < entry.lastTime || time > Number(entry.metadata.duration)) throw new Error("Invalid bulk trajectory time");
@@ -197,8 +200,8 @@ export class BulkTransfer {
     let pending = false, unavailable = false, deadline: number | null = null;
     const visit = (value: RecordObject, scope = "active_goal"): RecordObject => {
       const result = { ...value };
-      for (const [field, kind] of [["model", "model"], ["plan", "trajectory"], ["route", "route"]] as const) {
-        const raw = result[`${field}_ref`]; if (raw === undefined) continue;
+      for (const [field, kind] of [["model", "model"], ["plan", "trajectory"], ["route", "route"], ["trajectory", "trajectory"], ["objects", "spatial_objects"], ["cloud", "spatial_cloud"]] as const) {
+        const raw = result[`${field}_ref`]; if (raw == null) continue;
         const ref = reference(raw); if (ref.epoch !== this.epoch) throw new Error("Bulk reference epoch mismatch");
         const id = key(ref);
         this.pins.set(kind === "route" ? `route:${scope}` : field, id);
@@ -218,8 +221,11 @@ export class BulkTransfer {
         if (kind === "model") result.model = asset.value;
         else if (kind === "trajectory") {
           if (result.type === "manipulation_result") Object.assign(result, asset.value, value);
+          else if (field === "trajectory") result.trajectory = asset.value;
           else result.plan = asset.value;
-        } else Object.assign(result, asset.value, value, { path_poses: asset.value.path_poses });
+        } else if (kind === "spatial_objects") result.objects = asset.value.objects;
+        else if (kind === "spatial_cloud") result.points = asset.value.points;
+        else Object.assign(result, asset.value, value, { path_poses: asset.value.path_poses });
       }
       if (result.preview && typeof result.preview === "object") {
         const preview = visit(object(result.preview), "preview");
@@ -310,7 +316,7 @@ export class BulkTransfer {
     }
     if (raw.type !== "bulk_record") throw new Error("Unknown bulk frame");
     const ref = reference(raw); if (ref.epoch !== this.epoch) throw new Error("Bulk record epoch mismatch");
-    if (!["model", "trajectory", "route"].includes(String(raw.kind)) || !Number.isSafeInteger(raw.part) || !Number.isSafeInteger(raw.parts) || Number(raw.parts) < 1 || Number(raw.parts) > 2048 || Number(raw.part) < 0 || Number(raw.part) >= Number(raw.parts)) throw new Error("Invalid bulk record ordering");
+    if (!["model", "trajectory", "route", "spatial_objects", "spatial_cloud"].includes(String(raw.kind)) || !Number.isSafeInteger(raw.part) || !Number.isSafeInteger(raw.parts) || Number(raw.parts) < 1 || Number(raw.parts) > 2048 || Number(raw.part) < 0 || Number(raw.part) >= Number(raw.parts)) throw new Error("Invalid bulk record ordering");
     const id = key(ref); let entry = this.entries.get(id);
     if (this.unavailable.has(id) || this.ignored.has(id) && Number(raw.part) !== 0) return;
     if (!entry) {
@@ -332,11 +338,11 @@ export class BulkTransfer {
       if (entry.kind === "route" && entry.metadata.shared_frame_id !== this.sharedFrame) { this.removeEntry(id); this.ignore(id); return; }
       metadata(entry);
     }
-    const first = entry.kind === "model" ? data.links : data.points;
+    const first = entry.kind === "model" ? data.links : entry.kind === "spatial_objects" ? data.objects : data.points;
     const second = entry.kind === "model" ? data.joints : undefined;
     for (const [items, destination] of [[first, entry.first], [second, entry.second]] as const) {
       if (items === undefined) continue;
-      if (!Array.isArray(items) || items.length > 2048 || destination.length + items.length > (entry.kind === "model" ? 256 : 16384)) throw new Error("Bulk item budget exceeded");
+      if (!Array.isArray(items) || items.length > 2048 || destination.length + items.length > (entry.kind === "model" || entry.kind === "spatial_objects" ? 256 : entry.kind === "spatial_cloud" ? 4000 : 16384)) throw new Error("Bulk item budget exceeded");
       for (const value of items) { item(entry, value); destination.push(value); }
     }
     entry.next++; entry.bytes += bytes; this.cacheBytes += bytes; this.counters.records++;
@@ -348,7 +354,7 @@ export class BulkTransfer {
       if (entry.kind === "trajectory" && !entry.first.length) throw new Error("Incomplete bulk asset");
       Object.freeze(entry.first); Object.freeze(entry.second);
       entry.value = entry.kind === "model" ? { ...entry.metadata, links: entry.first, joints: entry.second }
-        : { ...entry.metadata, [entry.kind === "trajectory" ? "trajectory" : "path_poses"]: entry.first };
+        : { ...entry.metadata, [entry.kind === "trajectory" ? "trajectory" : entry.kind === "spatial_objects" ? "objects" : entry.kind === "spatial_cloud" ? "points" : "path_poses"]: entry.first };
       if (entry.kind === "model") validateManipulationModel(entry.value);
       Object.freeze(entry.value); validatedAssets.add(entry.value);
       validatedArrays.set(entry.first, { names: entry.kind === "trajectory" ? entry.metadata.joint_names as string[] : undefined, lastTime: entry.lastTime });

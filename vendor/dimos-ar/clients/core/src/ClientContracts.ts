@@ -277,6 +277,7 @@ export interface PresenceState extends SharedFrameContext {
 }
 
 export type Outbound =
+  | import("./spatial/SpatialProtocol").SpatialOutbound
   | PresenceState
   | ManipulationOutbound
   | InteractionState
@@ -307,6 +308,7 @@ export interface ClientError {
 export interface HelloRequest {
   client_name?: string;
   presence?: boolean;
+  client_features?: readonly string[];
   protocol_version: 2;
   type: "hello_request";
   resume_token?: string;
@@ -482,15 +484,16 @@ export interface CaptureGeometry {
   frameSpacingS: number;
 }
 
-export type InteractionKind = "live" | "navigation_planning" | "joystick" | "manipulation_planning" | "manipulation_following";
+export type InteractionKind = "live" | "navigation_planning" | "joystick" | "manipulation_planning" | "manipulation_following" | "object_placement";
 export interface InteractionPose { position: Vec3; orientation: Quat; }
 export interface InteractionTarget extends InteractionPose {
-  domain: "navigation" | "manipulation"; group_id?: string; speed_scale?: number; gripper?: number;
-  revision: number; phase: "draft" | "live" | "committed"; sample_ts: number; sequence: number;
+  domain: "navigation" | "manipulation" | "object"; object_id?: string; group_id?: string; speed_scale?: number; gripper?: number;
+  revision: number; phase: "draft" | "live" | "committed" | "staged"; sample_ts: number; sequence: number;
 }
 export interface InteractionAuthority {
   client_id: string; source_id: string; acquisition_id: string; lease_id: string;
   group_id?: string | null;
+  object_id?: string | null;
   kind: InteractionKind; held: boolean; expires_at: number; sequence: number;
 }
 export interface InteractionState {

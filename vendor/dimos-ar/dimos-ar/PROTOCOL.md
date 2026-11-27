@@ -1847,3 +1847,50 @@ active goal, stops native navigation through its guarded recovery service, and
 broadcasts the resulting state. Native admission stays closed until stop recovery
 is confirmed. It does not latch E-stop or modify manipulation state. Dedicated
 `estop_request` remains a global latched stop, including when a goal is active.
+
+## Spatial manipulation feature revision 1
+
+Spatial additions use protocol v2 and `spatial_feature_revision: 1`. A host declares
+`client_features` in `hello_request`: `spatial_objects`, `object_placement`, and/or
+`motion_preview`. Availability on the server does not imply host support. Unknown
+feature names may be declared; unsupported spatial revisions are rejected.
+
+`spatial_scene` carries `scene_revision`, `shared_frame_id`, `odom_reference_id`,
+`objects_ref` and optional `cloud_ref`. These are immutable bulk references in the
+current bulk epoch. New bulk kinds `spatial_objects` (`objects`) and
+`spatial_cloud` (`points`) use the existing bounded multipart record lane.
+Catalogs contain at most 256 unique descriptors. Cloud snapshots contain at most
+4,000 finite metric XYZ positions and are presentation-only, never grasp input.
+
+A `SpatialObject` has `object_id`, `observation_revision`, `label`, `position`,
+`orientation` (unit XYZW quaternion), positive `size`, `timestamp`, and `state`
+(`observed`, `held`, `uncertain`). Coordinates follow the shared-map metric Z-up
+convention. Box orientation is a frozen geometric reference, not semantic pose.
+
+Object editing uses the existing `interaction_request` lease with kind
+`object_placement`, keyed by `object_id`; updates carry full position and
+orientation. Normal release stages a revision without moving hardware. Cancel,
+suspension, and tracking loss never stage a destination. Agent-mode idle permits
+editing; active tasks exclude competing editors and submissions.
+
+`spatial_intent_request` contains `request_id`, `epoch`, `object_id`,
+`observation_revision`, `target_revision`, `shared_frame_id`, and
+`odom_reference_id`. Actor identity comes from the authenticated live connection.
+`spatial_intent_result` returns `request_id`, `status`
+(`accepted`, `busy`, `stale`, `rejected`), `task_id` when assigned, and `reason`.
+Consumption of a staged revision is durable independently of request-cache
+retention. Retransmission resolves to the same task, never another pick.
+`spatial_task` publishes task identity, phase, outcome, and reason.
+
+`motion_preview` is server-origin state separate from manual arm drafts. It binds
+`preview_id`, `plan_id`, `task_id`, `task_generation`, `target_revision`,
+`scene_revision`, `attachment_revision`, `model_signature`, `bulk_epoch`, and
+`trajectory_ref`. `duration_s` defaults to 1; the entire retained trajectory must
+be animated before holding the endpoint. `deadline_ts` gives the five-second
+presentation deadline. The active initiating localized XR connection sends
+`motion_preview_receipt_request` with all identity fields above except
+`trajectory_ref`, plus `status` (`completed` or `failed`). Receipt admission binds
+the live connection as well as task/frame/plan identities; incomplete bulk,
+suspended frame loops, reconnects, and stale epochs cannot complete presentation.
+A receipt is automatic presentation evidence, not user approval. Execution must
+revalidate and dispatch the same retained plan ID.

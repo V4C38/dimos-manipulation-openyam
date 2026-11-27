@@ -1,0 +1,7 @@
+{
+  "source_repository": "https://github.com/TomCC7/OpenYAM_description",
+  "source_commit": "c24ef66cdcf87b9a767ec6ecd8ac8ae971bab2f7",
+  "source_sha256": "96cd6085d9e61cbe77b010e083e0f74c52c9c1af6429e2939c4189ebc727ddbf",
+  "mass_model_sha256": "a2660b9f44a76705ec3a5dba056df91832a8ff7646a172b7df61c8bc876391b3",
+  "normalization": "Remove only visual/collision elements; retain all joint and inertial elements exactly."
+}

@@ -1,0 +1,102 @@
+"""Stable identities over replaceable single-snapshot geometry."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import threading
+from typing import Any, Literal
+import uuid
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class Observation:
+    object_id: str
+    revision: int
+    label: str
+    center: tuple[float, float, float]
+    timestamp: float
+    geometry: Any
+    state: Literal["observed", "held", "uncertain"] = "observed"
+
+
+class ObservationRegistry:
+    """Commit association atomically; ambiguous spatial matches fail closed."""
+
+    def __init__(self, distance_threshold: float = 0.05) -> None:
+        self.distance_threshold = distance_threshold
+        self.revision = 0
+        self._objects: dict[str, Observation] = {}
+        self._lock = threading.RLock()
+
+    def snapshot(self) -> tuple[Observation, ...]:
+        with self._lock:
+            return tuple(self._objects.values())
+
+    def resolve(self, target: str) -> Observation:
+        with self._lock:
+            if target in self._objects:
+                return self._objects[target]
+            matches = [o for o in self._objects.values() if o.label == target]
+            if len(matches) != 1:
+                raise LookupError(f"Expected one object for {target!r}; found {len(matches)}")
+            return matches[0]
+
+    def set_state(self, object_id: str, state: Literal["observed", "held", "uncertain"]) -> None:
+        with self._lock:
+            self._objects[object_id] = replace(self._objects[object_id], state=state)
+            self.revision += 1
+
+    def discard(self, object_id: str) -> None:
+        """Retire released geometry without inventing a camera observation."""
+        with self._lock:
+            self._objects.pop(object_id, None)
+            self.revision += 1
+
+    def replace_labels(
+        self,
+        labels: list[str],
+        detections: list[tuple[str, tuple[float, float, float], float, Any]],
+    ) -> tuple[Observation, ...]:
+        with self._lock:
+            previous = tuple(self._objects.values())
+            assigned: set[str] = set()
+            updates = []
+            for label, center, timestamp, geometry in detections:
+                if (
+                    label not in labels
+                    or not np.isfinite(center).all()
+                    or not np.isfinite(timestamp)
+                ):
+                    raise ValueError("Invalid snapshot observation")
+                matches = [
+                    o
+                    for o in previous
+                    if o.label == label
+                    and o.state == "observed"
+                    and np.linalg.norm(np.asarray(o.center) - center) <= self.distance_threshold
+                ]
+                if len(matches) > 1 or (matches and matches[0].object_id in assigned):
+                    raise ValueError(f"Ambiguous identity association for {label!r}")
+                old = matches[0] if matches else None
+                identifier = old.object_id if old else uuid.uuid4().hex
+                assigned.add(identifier)
+                updates.append(
+                    Observation(
+                        identifier,
+                        old.revision + 1 if old else 1,
+                        label,
+                        center,
+                        timestamp,
+                        geometry,
+                    )
+                )
+            kept = {
+                o.object_id: o for o in previous if o.label not in labels or o.state != "observed"
+            }
+            if len(kept) + len(updates) > 256:
+                raise ValueError("Spatial object catalog exceeds 256 descriptors")
+            self._objects = kept | {o.object_id: o for o in updates}
+            self.revision += 1
+            return tuple(updates)

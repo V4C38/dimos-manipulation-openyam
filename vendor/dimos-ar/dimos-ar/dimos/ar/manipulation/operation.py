@@ -37,6 +37,11 @@ class TrajectorySample(TypedDict):
 
 
 class PlanPreview(TypedDict, total=False):
+    task_id: str
+    task_generation: int
+    scene_revision: int
+    attachment_revision: int
+    model_signature: str
     status: str
     group_id: str
     target_revision: int

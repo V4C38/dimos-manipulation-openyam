@@ -34,6 +34,10 @@ from dimos.ar.replication.interaction import (
     sequence,
 )
 from dimos.ar.replication.presence import ClientPresence, decode_cues
+from dimos.ar.replication.spatial_objects import (
+    MotionPreviewReceiptRequest,
+    SpatialIntentRequest,
+)
 from dimos.ar.robot.capabilities import (
     NAVIGATION_INPUT_NAMES,
     Capability,
@@ -141,6 +145,8 @@ class HelloRequest:
     resume_token: str | None = None
     presence: bool = False
     client_name: str = "AR client"
+    client_features: tuple[str, ...] = ()
+    spatial_feature_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +226,8 @@ class ClientError:
 
 Inbound = (
     InteractionRequest
+    | SpatialIntentRequest
+    | MotionPreviewReceiptRequest
     | ClientError
     | ManipulationRequest
     | NavGoalRequest
@@ -257,7 +265,18 @@ def decode_hello_request(text: str) -> HelloRequest:
     name = data.get("client_name", "AR client")
     if not isinstance(name, str) or not name.strip() or len(name) > 80 or not name.isprintable():
         raise ValueError("invalid client name")
-    return HelloRequest(_finite_float(data, "ts_client"), token, presence, name.strip())
+    features = data.get("client_features", [])
+    if (not isinstance(features, list) or len(features) > 16
+            or any(not isinstance(item, str) or not 1 <= len(item) <= 64 for item in features)
+            or len(set(features)) != len(features)):
+        raise ValueError("invalid client feature declaration")
+    revision = data.get("spatial_feature_revision")
+    if revision is not None and (type(revision) is not int or revision != 1):
+        raise ValueError("unsupported spatial feature revision")
+    if any(item in {"spatial_objects", "object_placement", "motion_preview"} for item in features) and revision != 1:
+        raise ValueError("spatial features require revision 1")
+    return HelloRequest(_finite_float(data, "ts_client"), token, presence, name.strip(),
+                        tuple(features), revision)
 
 
 def decode_inbound(text: str) -> Inbound:
@@ -296,6 +315,12 @@ def decode_inbound(text: str) -> Inbound:
 
     if msg_type == "hello_request":
         raise ValueError("hello_request is handled during handshake, not in the message loop")
+
+    if msg_type == "spatial_intent_request":
+        return SpatialIntentRequest.decode(data)
+
+    if msg_type == "motion_preview_receipt_request":
+        return MotionPreviewReceiptRequest.decode(data)
 
     if msg_type == "manipulation_request":
         if data.get("action") == "update":

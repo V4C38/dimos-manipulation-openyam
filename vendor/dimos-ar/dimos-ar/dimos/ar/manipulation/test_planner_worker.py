@@ -29,12 +29,12 @@ def test_timeout_retires_worker_before_a_late_plan_can_satisfy_another_target():
     thread.start()
     try:
         with pytest.raises(TimeoutError):
-            worker.call("plan", None, "first-target")
+            worker.call("plan_to_poses", None, "first-target")
         assert entered.is_set()
         release.set()
         thread.join(2)
         with pytest.raises(RuntimeError, match="retired"):
-            worker.call("plan", None, "second-target")
+            worker.call("plan_to_poses", None, "second-target")
         worker.process.terminate.assert_called_once()
         worker.close()
         worker.process.terminate.assert_called_once()

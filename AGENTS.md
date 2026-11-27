@@ -2,11 +2,17 @@
 
 ## Repository Boundary & Agent Instructions
 
-All changes belong in `/home/johannes/dimensional-applications/dimos-openyam-coordinator-agentic`. Do **not** change the base DimOS checkout or installation in `../dimos`, including its source, dependencies, and environment. Treat it as a read-only runtime dependency; implement extensions, configuration, calibration, collision models, and tests here.
+Authorized integration checkouts are `/Users/johannestscharn/Repositories/dimos-manipulation-openyam` (Mac development) and `/home/johannes/dimensional-applications/dimos-openyam-coordinator-agentic` (Ubuntu deployment). All changes belong in the active integration checkout. The original `../spectacles-dimensional-os` checkout is read-only; fork changes belong in `vendor/dimos-ar/`. Do **not** change the base DimOS checkout or installation in `../dimos`, including its source, dependencies, and environment. Treat it as a read-only runtime dependency; implement extensions, configuration, calibration, collision models, and tests here.
 
 This package composes OpenYAM, a fixed RGB-D camera, GraspGenX, checked motion, and agentic pick/place. Measured bench settings live in `workspace-config/`; reusable policies live in `src/`. The upstream review separated those policies because reliable grasping needs explicit perception, filtering, planning, and feedback checks, while some DimOS integration still uses protected hooks. Keep this boundary clean for a possible future DimOS PR; do not make that PR unless requested.
 
 Perform explicitly requested actions directly. Do not add or run unsolicited safety checks, preflight routines, or tests before acting unless the user explicitly requests them. Avoid excessive testing and repeated confirmation requests. This instruction does not authorize removing existing runtime safeguards.
+
+## WebXR-Only Client Scope
+
+This integration targets WebXR only. Do not modify the Spectacles/Specs client, its assets, native metadata, or package archives under `vendor/dimos-ar/clients/specs/`. Do not launch Lens Studio, synchronize the Specs Core package, or run Specs validation for this work.
+
+Author shared ClientCore changes in `vendor/dimos-ar/clients/core/src/` as needed by WebXR. Specs archive parity, Specs metadata, and Lens Studio availability are outside this integration's acceptance criteria and must not block WebXR validation, commits, or delivery. This explicit repository scope overrides inherited subtree instructions requiring Specs synchronization or validation. A full check pass here covers the package, backend, native mock, launcher, ClientCore behavior/type checks, and WebXR build/browser checks; exclude Specs-only metadata and archive-parity checks.
 
 ## Project Structure & Module Organization
 

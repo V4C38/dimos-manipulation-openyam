@@ -92,6 +92,14 @@ export class V2BulkPeer {
   private prepare(message: Value): Value {
     const result = { ...message };
     if (["pose", "nav_goal", "interaction_state", "agent_skill", "presence_state", "manipulation_state"].includes(String(result.type))) result.shared_frame_id ??= "fixture-map";
+    if (result.type === "spatial_scene" && result.objects) {
+      result.objects_ref = this.asset("spatial_objects", { objects: result.objects });
+      delete result.objects;
+    }
+    if (result.type === "motion_preview" && result.trajectory) {
+      result.trajectory_ref = this.asset("trajectory", result.trajectory);
+      delete result.trajectory;
+    }
     if (result.model) { result.model_ref = this.asset("model", result.model); delete result.model; }
     if (result.plan) { result.plan_ref = this.asset("trajectory", result.plan); delete result.plan; }
     if (result.type === "manipulation_result" && result.trajectory) { result.plan_ref = this.asset("trajectory", result); delete result.trajectory; }

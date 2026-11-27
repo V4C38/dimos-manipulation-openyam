@@ -1,0 +1,29 @@
+{
+  "schema_revision": 1,
+  "prefix": "vendor/dimos-ar",
+  "remote": "ar-upstream",
+  "remote_url": "https://github.com/V4C38/spectacles-dimensional-os.git",
+  "upstream_commit": "9e0e103773cea967536534b528512e3c50e7be86",
+  "upstream_tree": "7baa8d33876603a12ee12de59ee7e50824eb0aa1",
+  "required_dimos_revision": "28dc6f2714484f9011218f3667007d740215d358",
+  "spatial_feature_revision": 1,
+  "asset_provenance": "Committed upstream tree only; LFS objects fetched at upstream SHA with upstream-relative paths. Fork-authored objects use integration origin.",
+  "environment": {
+    "python": "3.12",
+    "node": "22",
+    "grasp_inference": "separate locked Ubuntu GPU environment",
+    "observed": {
+      "platform": "macOS arm64",
+      "python": "3.12.12",
+      "node": "22.22.1",
+      "dimos_revision": "28dc6f2714484f9011218f3667007d740215d358",
+      "base_runtime_modified": false,
+      "hardware_started": false
+    }
+  },
+  "validation": {
+    "status": "pending_ci",
+    "validated_upstream_commit": null,
+    "notes": "Prior package/backend/native mock/launcher/Core behavior/WebXR checks passed; Specs-native metadata/archive checks are now explicitly out of scope per root AGENTS.md. Scope-only CI routing changes await pushed CI; see integration/VALIDATION.md."
+  }
+}

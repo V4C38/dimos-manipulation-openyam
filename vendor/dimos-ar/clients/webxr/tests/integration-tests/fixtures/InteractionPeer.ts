@@ -30,11 +30,11 @@ export class InteractionPeer {
     let acquired = false;
     let released: { kind: string; target: any } | null = null;
     if (command.action === "acquire") {
-      if (this.authority || this.mode !== "manual" || busy) { status = "busy"; code = "robot_busy"; }
+      if (this.authority || (this.mode !== "manual" && command.kind !== "object_placement") || busy) { status = "busy"; code = "robot_busy"; }
       else {
         this.authority = { client_id: this.clientId, source_id: command.source_id,
           acquisition_id: command.acquisition_id, lease_id: `${this.epoch}-lease-${this.revision}`,
-          kind: command.kind, ...(command.group_id ? { group_id: command.group_id } : {}),
+          kind: command.kind, ...(command.object_id ? { object_id: command.object_id } : {}), ...(command.group_id ? { group_id: command.group_id } : {}),
           held: true, expires_at: 1e9, sequence: -1 };
         this.preview = this.previewAim = null;
         acquired = true;
@@ -68,7 +68,8 @@ export class InteractionPeer {
         !== JSON.stringify([command.position, command.orientation, speed, gripper]);
       const manipulation = String(this.authority?.kind ?? command.kind).startsWith("manipulation_");
       this.target = { position: command.position, orientation: command.orientation,
-        domain: manipulation ? "manipulation" : "navigation",
+        domain: this.authority?.kind === "object_placement" ? "object" : manipulation ? "manipulation" : "navigation",
+        ...(this.authority?.object_id ? { object_id: this.authority.object_id } : {}),
         ...(manipulation ? { group_id: command.group_id ?? this.authority?.group_id,
           speed_scale: speed ?? .5, ...(gripper === undefined ? {} : { gripper }) } : {}),
         revision: changed ? this.revision + 1 : previous.revision,
@@ -82,7 +83,7 @@ export class InteractionPeer {
       else {
         released = { kind: this.authority?.kind, target: this.target };
         if (released.kind === "joystick") this.joystickStops++;
-        if (this.target && released.kind !== "joystick") this.target.phase = "committed";
+        if (this.target && released.kind !== "joystick") this.target.phase = released.kind === "object_placement" ? "staged" : "committed";
         this.authority = null; this.preview = this.previewAim = null;
       }
     }

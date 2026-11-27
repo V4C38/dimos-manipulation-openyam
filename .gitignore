@@ -10,3 +10,9 @@ mobileclip_blt.ts
 build/
 dist/
 /audits/
+
+.DS_Store
+
+.venv-integration/
+.venv-launcher/
+.cache/

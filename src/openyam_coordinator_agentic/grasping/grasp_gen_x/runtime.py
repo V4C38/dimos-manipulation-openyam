@@ -27,14 +27,14 @@ class ConfiguredInference:
         self._sampler = runtime._sampler
         self.config = config
 
-    def infer(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def infer(self, points: np.ndarray, num_samples: int) -> tuple[np.ndarray, np.ndarray]:
         from graspgenx.grasp_server import GraspGenXSampler
 
         # Keep every generated proposal until scene/orientation/contact gates.
         poses, scores = GraspGenXSampler.run_inference(
             points,
             self._sampler,
-            num_grasps=self.config.num_grasps,
+            num_grasps=num_samples,
             grasp_threshold=self.config.min_raw_score,
             topk_num_grasps=-1,
             min_grasps=1,
@@ -54,7 +54,7 @@ class ConfiguredGraspGenXRuntimeModule(GraspGenXRuntimeModule, ConfiguredGraspGe
             self._runtime = ConfiguredInference(self._runtime, self.config)
             logger.info(
                 "OpenYAM GraspGenX configured",
-                num_grasps=self.config.num_grasps,
+                num_samples=self.config.num_samples,
                 min_raw_score=self.config.min_raw_score,
                 remove_outliers=self.config.remove_outliers,
                 max_candidates=self.config.max_candidates,

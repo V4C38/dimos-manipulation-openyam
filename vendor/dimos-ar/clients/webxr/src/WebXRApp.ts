@@ -65,7 +65,7 @@ export class WebXRApp extends xb.Script {
     const client = this.client;
     this.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.2));
     this.add(this.presence.object);
-    this.add(client.manipulation.object, client.robot.object, client.lidar.object, client.route.object,
+    this.add(client.spatial.object, client.manipulation.object, client.robot.object, client.lidar.object, client.route.object,
       client.markers.object, client.navigation.marker.object, client.navigation.probeRoot,
       client.navigation.draftMarker.object, client.previewRoute.object, client.notifications.object);
     this.environmentDepth = new EnvironmentDepthRenderer(xb.core.renderer);

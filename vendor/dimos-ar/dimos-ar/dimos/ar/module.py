@@ -44,6 +44,7 @@ from dimos.ar.replication.interaction import (
     NavigationMapTarget,
     SharedTarget,
 )
+from dimos.ar.replication.spatial_intent import SpatialIntentBridge
 from dimos.ar.robot.agent_control import ARAgentControlSpec
 from dimos.ar.robot.agent_service import ARAgentService
 from dimos.ar.robot.capabilities import (
@@ -203,7 +204,7 @@ def profile_for_config(config: ARModuleConfig) -> RobotProfile:
     )
 
 
-class ARModule(Module):  # type: ignore[misc]
+class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
     dedicated_worker: ClassVar[bool] = True
     _recording_source: ClassVar[bool] = False
 
@@ -282,9 +283,7 @@ class ARModule(Module):  # type: ignore[misc]
                 or unitree_mode == "replay"
                 or self.config.g.robot_ip in ("fake", "mock", "replay")
             )
-            self._odometry = RobotOdometry(
-                recording=self._replay_mode
-            )
+            self._odometry = RobotOdometry(recording=self._replay_mode)
             self._monitor_live_go2 = (
                 self.config.robot == RobotName.UNITREE_GO2
                 and not self._replay_mode
@@ -319,6 +318,8 @@ class ARModule(Module):  # type: ignore[misc]
                 on_suspend=self._on_client_suspend,
                 on_interaction_request=self._on_interaction_request,
                 on_manipulation_request=self._on_manipulation_request,
+                on_spatial_intent_request=self._on_spatial_intent_request,
+                on_motion_preview_receipt=self._on_motion_preview_receipt,
             )
             if self._manipulation is not None:
                 self._manipulation_service = ManipulationService(
@@ -419,9 +420,11 @@ class ARModule(Module):  # type: ignore[misc]
             )
             self._native_map = (
                 NativeMapAdapter(native_map_id=self.config.localization.native_map_file)
-                if self.config.localization.native_map_file else None
+                if self.config.localization.native_map_file
+                else None
             )
             self._interaction_controller = self._build_interaction_controller()
+            self._initialize_spatial_intents()
             logger.info("ARModule build complete")
             self._ar_built = True
         except BaseException as exc:
@@ -472,7 +475,8 @@ class ARModule(Module):  # type: ignore[misc]
                     dictionary_name=self._profile.fiducial_dictionary,
                     allow_latest_robot_pose=self._replay_mode,
                     fixed_base=Pose(stationary.position, stationary.orientation)
-                    if stationary is not None else None,
+                    if stationary is not None
+                    else None,
                 )
             elif provider.type == "vps" and vps is None:
                 if not provider.map_code:
@@ -592,6 +596,15 @@ class ARModule(Module):  # type: ignore[misc]
         return True
 
     def _on_frame_change(self, frames: FrameSnapshot, rebase: Any | None) -> None:
+        spatial_scene = getattr(self, "_spatial_scene_payload", None)
+        if (
+            rebase is None
+            and spatial_scene is not None
+            and spatial_scene["odom_reference_id"] != frames.odom_reference_id
+        ):
+            self._retire_spatial_task("odometry reference changed")
+        if getattr(self, "_native_spatial_objects", None):
+            self.ar_publish_spatial_scene(self._native_spatial_objects)
         self._previews.cancel_all()
         self._state_publisher.invalidate_source()
         if self._manipulation_service is not None:
@@ -621,11 +634,15 @@ class ARModule(Module):  # type: ignore[misc]
         )
 
     def _navigation_map_identity(self) -> tuple[str, int]:
-        return self._odometry.reference_id, int(getattr(self, "_recording_generation", self._link_generation))
+        return self._odometry.reference_id, int(
+            getattr(self, "_recording_generation", self._link_generation)
+        )
 
     def _navigation_map_geometry(self) -> NavigationGeometry:
         if self._recording_source:
-            geometry: NavigationGeometry = getattr(self, "_recorded_navigation_geometry", (None, ()))
+            geometry: NavigationGeometry = getattr(
+                self, "_recorded_navigation_geometry", (None, ())
+            )
             return geometry
         return self._nav_goal_coordinator.native_geometry()
 
@@ -635,11 +652,16 @@ class ARModule(Module):  # type: ignore[misc]
             capabilities=self._capabilities.as_mapping(),
             navigation_inputs=self._capabilities.navigation_as_mapping(),
             nav_goal_preview=self._capabilities.supports_navigation(NAV_GOAL),
-            nav_map=Capability(True, None) if self._has_navigation_map()
+            nav_map=Capability(True, None)
+            if self._has_navigation_map()
             else Capability(False, "navigation map not available on this source"),
             server_info=server_info(),
             odom_reference_id=self._odometry.reference_id,
-            localization={"providers": [LocalizationProviderType(p.type) for p in self.config.localization.providers]},
+            localization={
+                "providers": [
+                    LocalizationProviderType(p.type) for p in self.config.localization.providers
+                ]
+            },
             shared_frame_id=self._localization.frames.shared_frame_id,
         )
 
@@ -650,8 +672,7 @@ class ARModule(Module):  # type: ignore[misc]
         safety = self._safety.snapshot()
         if (
             not self._live_motion_ready()
-            or
-            self._interaction_controller.mode_task is not None
+            or self._interaction_controller.mode_task is not None
             or self._interaction_controller.native_mode_uncertain
             or (
                 isinstance(self._navigation_service, NavigationControlService)
@@ -712,6 +733,7 @@ class ARModule(Module):  # type: ignore[misc]
         client_id: str,
     ) -> None:
         logger.info("AR client session ready", client_id=client_id)
+        self._spatial_reconnect(client_id)
         self._interaction_controller.state.connect(client_id)
         self._lidar_subscriptions.setdefault(client_id, DEFAULT_LIDAR_SETTINGS)
         if self._manipulation_service is not None:
@@ -743,6 +765,7 @@ class ARModule(Module):  # type: ignore[misc]
         self._localization.connect(client_id)
 
     def _on_client_suspend(self, client_id: str, deadline: float) -> None:
+        self._retire_spatial_task("client suspended", client_id)
         self._publish_launcher_connections()
         if (
             self._interaction_controller.state.suspend(client_id, deadline)
@@ -751,6 +774,7 @@ class ARModule(Module):  # type: ignore[misc]
             self._manipulation_service.suspend(client_id, deadline)
 
     def _on_client_disconnect(self, _websocket: ws_server.ServerConnection, client_id: str) -> None:
+        self._retire_spatial_task("client disconnected", client_id)
         self._previews.cancel(client_id)
         self._interaction_controller.state.disconnect(client_id)
         self._lidar_subscriptions.pop(client_id, None)
@@ -832,12 +856,9 @@ class ARModule(Module):  # type: ignore[misc]
         if reason is None:
             if self._safety.stopped:
                 reason = "emergency_stopped"
-            elif (
-                self._interaction_controller.native_mode_uncertain
-                or (
-                    isinstance(self._navigation_service, NavigationControlService)
-                    and (self._navigation_service.faulted or self._navigation_service.stop_pending)
-                )
+            elif self._interaction_controller.native_mode_uncertain or (
+                isinstance(self._navigation_service, NavigationControlService)
+                and (self._navigation_service.faulted or self._navigation_service.stop_pending)
             ):
                 reason = "native_retirement_pending"
         return RobotLink(status, self._link_generation, reason is None, reason)
@@ -875,6 +896,25 @@ class ARModule(Module):  # type: ignore[misc]
         return self._interaction_controller.drain_retirements()
 
     def _on_interaction_request(self, request: InteractionRequest, client_id: str) -> None:
+        if request.kind == "object_placement" and request.action == "acquire":
+            with self._spatial_scene_lock:
+                exists = request.object_id in self._spatial_objects
+            if not exists:
+                state = self._interaction_controller.state
+                self._ws_server.schedule_send_to_client(
+                    client_id,
+                    encode_text(
+                        {
+                            "type": "interaction_result",
+                            "request_id": request.request_id,
+                            "status": "rejected",
+                            "code": "object_unknown",
+                            "epoch": state.epoch,
+                            "revision": state.revision,
+                        }
+                    ),
+                )
+                return
         return self._interaction_controller.handle_request(request, client_id)
 
     def _commit_shared_target(self, target: SharedTarget, kind: InteractionKind) -> bool:
@@ -887,26 +927,27 @@ class ARModule(Module):  # type: ignore[misc]
         if (
             not self._has_navigation_map()
             or not self._capabilities.supports_navigation(NAV_GOAL)
-            or (target.odom_reference_id, target.source_generation) != self._navigation_map_identity()
+            or (target.odom_reference_id, target.source_generation)
+            != self._navigation_map_identity()
             or not self._navigation_map.contains(target.position)
         ):
             return None
         goal, request = self._nav_goal_coordinator.prepare_map_goal(target.position)
         if not self._submit_navigation_goal(request, native_goal=goal):
             return None
-        return SharedTarget(request.position, request.orientation, 0, "committed", float(goal.ts), 0)
+        return SharedTarget(
+            request.position, request.orientation, 0, "committed", float(goal.ts), 0
+        )
 
     def _submit_navigation_goal(
         self, msg: NavGoalRequest, *, native_goal: PoseStamped | None = None
     ) -> bool:
         service = self._navigation_service
-        if (
-            service is None
-            or self._safety.stopped
-            or not self._live_motion_ready()
-        ):
+        if service is None or self._safety.stopped or not self._live_motion_ready():
             return False
-        if isinstance(service, NavigationControlService) and (service.stop_pending or service.faulted):
+        if isinstance(service, NavigationControlService) and (
+            service.stop_pending or service.faulted
+        ):
             return False
         goal = native_goal or self._nav_goal_coordinator.prepare_shared_goal(msg)
         if not service.submit(
@@ -919,8 +960,13 @@ class ARModule(Module):  # type: ignore[misc]
         self._broadcast_state()
         yaw = PoseStamped(position=list(msg.position), orientation=list(msg.orientation)).yaw
         self._interaction_controller.state.set_active_goal(
-            {"type": "nav_goal", "shared_frame_id": self._localization.frames.shared_frame_id,
-             "pose": [*msg.position, yaw], "path_poses": [], "ts": time.time()}
+            {
+                "type": "nav_goal",
+                "shared_frame_id": self._localization.frames.shared_frame_id,
+                "pose": [*msg.position, yaw],
+                "path_poses": [],
+                "ts": time.time(),
+            }
         )
         return True
 
@@ -969,6 +1015,7 @@ class ARModule(Module):  # type: ignore[misc]
         self._broadcast_state()
 
     def _on_estop_request(self, _msg: EstopRequest, _websocket: ws_server.ServerConnection) -> None:
+        self._retire_spatial_task("stop")
         if not self._capabilities.supports(CapabilityName.ESTOP):
             return
         self._interaction_controller.state.stop()
@@ -1107,7 +1154,9 @@ class ARModule(Module):  # type: ignore[misc]
         ):
             return
         service = self._navigation_service
-        if isinstance(service, NavigationControlService) and (service.stop_pending or service.faulted):
+        if isinstance(service, NavigationControlService) and (
+            service.stop_pending or service.faulted
+        ):
             return
         if not self._native_authorized(_client_id, msg, "joystick"):
             return
@@ -1142,6 +1191,14 @@ class ARModule(Module):  # type: ignore[misc]
         sync: TimeSync,
     ) -> None:
         self._localization.progress(message, client_id, sync)
+        if self._spatial_intent is not None and isinstance(message, LocalizationTracking):
+            actor = self.ar_spatial_actor_context(client_id)
+            if actor["active_localized_xr"]:
+                self._spatial_intent.ar_spatial_heartbeat(
+                    client_id, self._interaction_controller.state.epoch, time.monotonic() + 5.0
+                )
+            else:
+                self._retire_spatial_task("XR tracking inactive", client_id)
 
     def _on_localization_start_request(
         self, _msg: LocalizationStartRequest, client_id: str
@@ -1234,12 +1291,15 @@ class ARModule(Module):  # type: ignore[misc]
             if source_generation is None:
                 self._state_publisher.publish_odom(accepted.sample)
             else:
-                self._state_publisher.publish_odom(accepted.sample, source_generation=source_generation)
+                self._state_publisher.publish_odom(
+                    accepted.sample, source_generation=source_generation
+                )
             if first_pose:
                 self._publish_launcher_connections()
         self._robot_observations.expire(self._odometry.travel())
 
     def _retire_robot_source(self) -> None:
+        self._retire_spatial_task("odometry reference changed")
         # Retire native work against the old reference before replacing its epoch.
         self._interaction_controller.state.stop("reference_reset")
         self._drain_interaction_retirements()
@@ -1275,9 +1335,8 @@ class ARModule(Module):  # type: ignore[misc]
         self._robot_observations.set_camera_info(msg)
 
     async def handle_color_image(self, msg: Image) -> None:
-        if (
-            self._profile.T_base_camera_optical is None
-            or not any(p.type == "vps" for p in self.config.localization.providers)
+        if self._profile.T_base_camera_optical is None or not any(
+            p.type == "vps" for p in self.config.localization.providers
         ):
             return
         clock = self._odometry.clock
@@ -1397,9 +1456,7 @@ class ARModule(Module):  # type: ignore[misc]
         if not self._capabilities.supports(CapabilityName.AGENT):
             return
         changed = self._agent_service.update_idle(bool(msg))
-        self._interaction_controller.state.set_agent_busy(
-            self._interaction_controller.mode_task is not None or not self._agent_service.idle
-        )
+        self._update_spatial_agent_busy()
         if changed:
             self._broadcast_state()
 
