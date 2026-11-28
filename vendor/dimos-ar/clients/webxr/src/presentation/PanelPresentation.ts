@@ -30,6 +30,7 @@ export function capabilityProfile(rows: readonly LayoutRow[]): PanelProfile {
 
 export const RUNTIME_LAYOUTS = {
   manual: runtimeProfile(0.146, [["guidance", 0.10], ["status", 0.018]]),
+  manualScan: runtimeProfile(0.146, [["guidance", 0.10], ["scan", 0.064], ["status", 0.018]]),
   agent: runtimeProfile(0.146, [["draft", 0.12], ["actions", 0.064], ["reply", 0.12], ["status", 0.018, 0.01]]),
   settings: runtimeProfile(.23, [["robotActions",.064],["headset",.03],["debug",.064,.01]]),
   sensors: runtimeProfile(0.112, [["range", 0.064], ["points", 0.064], ["statistics", 0.1, 0.03]]),

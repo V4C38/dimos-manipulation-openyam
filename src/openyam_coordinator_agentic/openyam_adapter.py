@@ -70,7 +70,7 @@ class DiagnosticOpenYamConnection(OpenYamConnection):
         return True
 
 
-def configured_connection(config):
+def configured_connection(config, *, protected: bool = False):
     """Select measured gains while preserving native hardware and gravity models."""
     from openyam_coordinator_agentic.model_roles import select_model_roles
 
@@ -86,8 +86,15 @@ def configured_connection(config):
     # The stable module class selects declarations during composition. Its
     # blueprint captures this definition explicitly so spawned workers receive
     # the same measured gains and models rather than a fresh import's defaults.
-    DiagnosticOpenYamConnection.robot = robot
-    return DiagnosticOpenYamConnection
+    connection = DiagnosticOpenYamConnection
+    if protected:
+        from openyam_coordinator_agentic.protected_openyam import (
+            ProtectedDiagnosticOpenYamConnection,
+        )
+
+        connection = ProtectedDiagnosticOpenYamConnection
+    connection.robot = robot
+    return connection
 
 
 class OpenYamDiagnosticCoordinator(OpenYamCoordinator):

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
+import pickle
 from typing import Any
 import xml.etree.ElementTree as ET
 
@@ -20,6 +21,7 @@ def split_finger_sweeps(config: Any) -> tuple[Any, tuple[str, ...]]:
     root = ET.fromstring(loaded.xml)
     contacts: list[str] = []
     exclusions = list(config.collision_exclusion_pairs)
+    changed = False
     for parent in list(root.findall("link")):
         parent_name = parent.attrib["name"]
         children: list[str] = []
@@ -30,6 +32,9 @@ def split_finger_sweeps(config: Any) -> tuple[Any, tuple[str, ...]]:
                 if collision.get("name", "").startswith(f"tip_{side}_sweep_")
             ]
             if not sweeps:
+                continue
+            if parent_name.endswith(f"__payload_contact_{side}"):
+                contacts.append(parent_name)
                 continue
             name = f"{parent_name}__payload_contact_{side}"
             if root.find(f"link[@name='{name}']") is not None:
@@ -44,18 +49,30 @@ def split_finger_sweeps(config: Any) -> tuple[Any, tuple[str, ...]]:
             ET.SubElement(joint, "origin", xyz="0 0 0", rpy="0 0 0")
             contacts.append(name)
             children.append(name)
+            changed = True
             exclusions.append((parent_name, name))
         exclusions.extend(
             (first, second) for i, first in enumerate(children) for second in children[i + 1 :]
         )
-    if not contacts:
-        return config, ()
+    if not changed:
+        return config, tuple(contacts)
     model = RobotModel.from_urdf_string(
         ET.tostring(root, encoding="unicode"), package_paths=loaded.package_paths
     )
     return config.model_copy(
         update={"model": model, "collision_exclusion_pairs": exclusions}
     ), tuple(contacts)
+
+
+def retreat_contact_scene(scene: bytes, name: str, contacts: tuple[str, ...]) -> bytes:
+    """Scope the released-object finger exceptions to one planner snapshot."""
+    obstacles, payload = pickle.loads(scene)
+    if payload is not None or not contacts or sum(obstacle.name == name for obstacle in obstacles) != 1:
+        raise ValueError("Released object is unavailable for retreat")
+    return pickle.dumps((
+        [replace(obstacle, touch_links=contacts) if obstacle.name == name else obstacle
+         for obstacle in obstacles], None,
+    ), protocol=5)
 
 
 @dataclass(frozen=True)

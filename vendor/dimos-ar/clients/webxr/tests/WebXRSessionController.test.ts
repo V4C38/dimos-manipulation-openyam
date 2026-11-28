@@ -29,6 +29,7 @@ describe("immersive session lifecycle", () => {
     f.session.visibilityState = "visible";
     expect(f.controller.sample(5010, f.frame)?.reference).toBe(f.original);
     expect(f.effects.reset).toHaveBeenCalledOnce();
+    expect(f.effects.reset).toHaveBeenCalledWith("start");
     expect(f.effects.suspend).toHaveBeenCalledOnce();
     expect(f.effects.reviewAlignment).toHaveBeenCalledWith("headset-resume");
     expect(f.controller.sample(5020, f.frame)?.deltaS).toBeCloseTo(0.01);
@@ -56,11 +57,13 @@ describe("immersive session lifecycle", () => {
     expect(f.effects.reviewAlignment).toHaveBeenCalledWith("tracking-loss");
     const replacement = Object.assign(new EventTarget(), { visibilityState: "visible" });
     f.controller.start(replacement as unknown as XRSession);
+    expect(f.effects.reset).toHaveBeenLastCalledWith("replace");
     f.session.dispatchEvent(new Event("inputsourceschange"));
     expect(f.effects.inputSourcesChanged).not.toHaveBeenCalled();
     replacement.dispatchEvent(new Event("inputsourceschange"));
     expect(f.effects.inputSourcesChanged).toHaveBeenCalledOnce();
     f.controller.end();
+    expect(f.effects.reset).toHaveBeenLastCalledWith("end");
     const resets = f.effects.reset.mock.calls.length;
     replacement.dispatchEvent(new Event("visibilitychange")); f.offset.dispatchEvent(new Event("reset"));
     expect(f.effects.reset).toHaveBeenCalledTimes(resets);

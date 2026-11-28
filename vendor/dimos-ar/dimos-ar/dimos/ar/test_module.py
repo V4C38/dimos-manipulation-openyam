@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from dimos_lcm.std_msgs import String
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -200,7 +200,7 @@ def test_hello_includes_estop_capability() -> None:
     assert hello.capabilities[CapabilityName.LOCALIZATION].reason is None
     assert hello.capabilities[CapabilityName.AGENT].available is False
     assert hello.capabilities[CapabilityName.AGENT].reason == (
-        "current blueprint has no DimOS agent"
+        "current blueprint has no dimOS agent"
     )
     assert hello.robot.display_name == UNITREE_GO2_PROFILE.display_name
     assert hello.navigation_inputs[NAV_GOAL].available is True
@@ -256,16 +256,20 @@ def test_hello_localization_unavailable_without_providers() -> None:
     assert hello.capabilities[CapabilityName.LOCALIZATION].reason is not None
 
 
-def test_hello_connects_the_unified_localization_owner() -> None:
+@pytest.mark.asyncio
+async def test_hello_connects_the_unified_localization_owner() -> None:
     module = _module_with_localization(["fiducial_marker"])
+    module._loop = asyncio.get_running_loop()
     module._on_client_connect(None, "c1")
     module._localization.connect.assert_called_once_with("c1")
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("has_pose", [False, True])
-def test_replay_hello_sends_retained_metric_pose(replay: bool, has_pose: bool) -> None:
+async def test_replay_hello_sends_retained_metric_pose(replay: bool, has_pose: bool) -> None:
     module = _module_with_localization(["fiducial_marker"])
+    module._loop = asyncio.get_running_loop()
     module._replay_mode = replay
     module._odometry.history = PoseBuffer()
     if has_pose:
@@ -295,8 +299,10 @@ def test_replay_hello_sends_retained_metric_pose(replay: bool, has_pose: bool) -
     ]
 
 
-def test_replay_hello_projects_metric_history_into_nonidentity_shared_map() -> None:
+@pytest.mark.asyncio
+async def test_replay_hello_projects_metric_history_into_nonidentity_shared_map() -> None:
     module = _module_with_localization([])
+    module._loop = asyncio.get_running_loop()
     module._replay_mode = True
     module._odometry.history.push(
         PoseStamped(ts=10, position=[2, -3, 0.33], orientation=[0, 0, 0, 1]),
@@ -551,6 +557,29 @@ async def test_navigation_resume_waits_for_native_stop_acknowledgement() -> None
     finally:
         release.set()
         await service.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_stays_stopped_until_thermal_protection_allows_explicit_retry() -> None:
+    module = _module_with_localization([])
+    service = Mock(resume_operation=AsyncMock(return_value=True))
+    module._manipulation_service = service
+    state = module._interaction_controller.state
+    native = {"available": True, "stopped": True, "stop_confirmed": True, "execution": "idle"}
+    paused = {"state": "paused", "reason": "Motor temperature", "resumable": False}
+    module._on_manipulation_snapshot({**native, "protection": paused})
+    safety = module._state_snapshot().safety
+    assert safety is not None and safety["resume_reason"] == "Motor cooling"
+    request = ResumeOperationRequest(state.epoch, safety["stop_id"])
+    module._on_resume_operation_request(request, "client")
+    service.resume_operation.assert_not_called()
+    module._on_manipulation_snapshot({**native, "protection": {**paused, "resumable": True}})
+    service.resume_operation.assert_not_called()
+    module._on_resume_operation_request(request, "client")
+    assert module._resume_task is not None
+    await module._resume_task
+    service.resume_operation.assert_awaited_once()
+    assert not module._safety.stopped
 
 
 @pytest.mark.asyncio

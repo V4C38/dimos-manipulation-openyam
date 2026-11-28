@@ -31,7 +31,7 @@ def runtime():
         config=config,
         ready=False,
         feedback=SimpleNamespace(ts=time.time()),
-        endpoint_holding=False,
+        endpoint_status=(False, 0.0),
         gripper_target=None,
         following_status={},
         following_status_at=0.0,

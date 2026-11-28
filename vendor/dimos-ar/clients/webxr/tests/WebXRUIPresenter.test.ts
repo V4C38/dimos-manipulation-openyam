@@ -194,11 +194,10 @@ it("uses canonical Stop confirmation to resume every robot without replaying an 
   const session = { view: () => current, sendText: vi.fn(), requestState: vi.fn(), requestEstop: vi.fn(), requestResumeOperation: vi.fn() };
   const ui = new WebXRUIPresenter(session as never, { view: () => ({ phase: "idle" }) } as never);
   ui.estop(); expect(session.requestEstop).toHaveBeenCalledOnce();
-  current.state!.safety = { stopped: true, can_resume: false };
-  expect(ui.snapshot().resumeOperation).toBe(true); expect(ui.snapshot().estopAvailable).toBe(false);
-  ui.estop(); expect(session.requestResumeOperation).not.toHaveBeenCalled();
-  current.state!.safety.can_resume = true;
+  current.state!.safety = { stopped: true, can_resume: false, resume_reason: "Motor cooling" };
+  expect(ui.snapshot().resumeOperation).toBe(true);
   expect(ui.snapshot().estopAvailable).toBe(true);
+  expect(ui.snapshot().estopReason).toBe("Motor cooling");
   ui.estop(); expect(session.requestResumeOperation).toHaveBeenCalledOnce();
   expect(session.requestEstop).toHaveBeenCalledOnce();
 });

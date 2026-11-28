@@ -75,6 +75,47 @@ async def test_check_is_read_only_and_handles_missing_tools(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_missing_can_explains_usb_bootloader_and_recovers_after_replug(tmp_path, monkeypatch):
+    bootloader = tmp_path / "1-2"
+    bootloader.mkdir()
+    (bootloader / "idVendor").write_text("0483\n")
+    (bootloader / "idProduct").write_text("df11\n")
+    monkeypatch.setattr(can_setup, "USB_DEVICES", tmp_path)
+    monkeypatch.setattr(can_setup.sys, "platform", "linux")
+    monkeypatch.setattr(can_setup.shutil, "which", lambda _: "/sbin/ip")
+    proc = AsyncMock(returncode=0)
+    proc.communicate.return_value = (b"[]", b"")
+    monkeypatch.setattr(can_setup.asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+
+    status = await can_setup.check_can()
+    assert status["state"] == "missing"
+    assert not status["ready"]
+    assert "STM32 bootloader mode" in status["message"]
+    assert "Unplug and reconnect" in status["message"]
+
+    (bootloader / "idProduct").unlink()
+    assert "bootloader" not in (await can_setup.check_can())["message"]
+    proc.communicate.return_value = (json.dumps([link()]).encode(), b"")
+    assert (await can_setup.check_can())["ready"]
+
+
+@pytest.mark.asyncio
+async def test_setup_missing_can_reports_reason_without_elevation(tmp_path, monkeypatch):
+    manager = ProcessManager(root=tmp_path)
+    monkeypatch.setattr(manager, "_running_dimos_pids", AsyncMock(return_value=[]))
+    monkeypatch.setattr(manager.dependencies, "can_status", AsyncMock(return_value={
+        "ready": False, "state": "missing", "message": "Reconnect the CAN adapter.",
+    }))
+    command = Mock()
+    monkeypatch.setattr("armodule.setup_command", command)
+
+    with pytest.raises(ValueError, match="Reconnect the CAN adapter"):
+        await manager.setup_can()
+
+    command.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_inspection_spawn_failure_is_reported_as_status(monkeypatch):
     monkeypatch.setattr(can_setup.sys, "platform", "linux")
     monkeypatch.setattr(can_setup.shutil, "which", lambda _: "/sbin/ip")
@@ -114,7 +155,7 @@ async def test_setup_rejects_running_dimos_without_stopping_it(tmp_path, monkeyp
     monkeypatch.setattr(manager, "_running_dimos_pids", AsyncMock(return_value=[123]))
     stop = AsyncMock()
     monkeypatch.setattr(manager, "stop_armodule", stop)
-    with pytest.raises(RuntimeError, match="while DimOS is running"):
+    with pytest.raises(RuntimeError, match="while dimOS is running"):
         await manager.setup_can()
     stop.assert_not_awaited()
 
@@ -225,7 +266,7 @@ async def test_can_api_exposes_status_and_running_conflict(app_context, monkeypa
     monkeypatch.setattr(
         app_context.manager,
         "setup_can",
-        AsyncMock(side_effect=RuntimeError("DimOS is running")),
+        AsyncMock(side_effect=RuntimeError("dimOS is running")),
     )
     with pytest.raises(HTTPException) as exc:
         await app.api_can_setup(context=app_context)

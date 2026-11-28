@@ -63,7 +63,7 @@ function pythonLidar(ts: number, points: [number, number, number][]): Uint8Array
 }
 
 describe("session handshake", () => {
-  it("sends Resume only for the current canonical stop and source epoch", () => {
+  it("sends Resume for the current canonical stop even while readiness is stale", () => {
     const { session, transport } = makeSession(); handshake(session, transport);
     session.onTransportText(JSON.stringify({ type: "interaction_state", shared_frame_id: "fixture-map", epoch: "source", revision: 1,
       mode: "manual", authority: null, target: null, targets: [], preview: null, active_goal: null,
@@ -71,9 +71,10 @@ describe("session handshake", () => {
     session.onTransportText(JSON.stringify({ ...STATE, safety: { stopped: true, can_resume: true, stop_id: "stop-a" } }) + "\n"); session.tick();
     session.requestResumeOperation();
     expect(JSON.parse(transport.texts.at(-1)!)).toEqual({ type: "resume_operation_request", epoch: "source", stop_id: "stop-a" });
-    session.onTransportText(JSON.stringify({ ...STATE, safety: { stopped: true, can_resume: false, stop_id: "stop-b" } }) + "\n"); session.tick();
-    const count = transport.texts.length; session.requestResumeOperation();
-    expect(transport.texts).toHaveLength(count);
+    session.onTransportText(JSON.stringify({ ...STATE, safety: { stopped: true, can_resume: false, stop_id: "stop-b", resume_reason: "Motor cooling" } }) + "\n"); session.tick();
+    session.requestResumeOperation();
+    expect(JSON.parse(transport.texts.at(-1)!)).toEqual({ type: "resume_operation_request", epoch: "source", stop_id: "stop-b" });
+    expect(session.view().state?.safety?.resume_reason).toBe("Motor cooling");
   });
   it.each([undefined, 1, 3])("rejects incompatible hello version %s with an actionable error", version => {
     const { session } = makeSession();

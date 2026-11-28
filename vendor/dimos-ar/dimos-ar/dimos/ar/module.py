@@ -144,6 +144,7 @@ class ARModuleConfig(ModuleConfig):  # type: ignore[misc]
     object_detection: bool = False
     navigation_map: bool = False
     stationary_base: ReferencePose | None = None
+    workbench_camera: ReferencePose | None = None
     robot: RobotName = RobotName.UNITREE_GO2
     port: int = 8787
     ip_relay_url: str | None = Field(default=DEFAULT_IP_RELAY_URL, pattern=r"^https?://[^/]+")
@@ -270,6 +271,7 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
             self._lidar_settings = DEFAULT_LIDAR_SETTINGS
             self._lidar_subscriptions: dict[str, LidarSettings] = {}
             self._localization_worker = BoundedWorker()
+            self._spatial_scan_worker = BoundedWorker("ar-workbench-scan")
             self._vps_admission = VpsAdmission()
             self._pairing_log_at = 0.0
             self._pairing_rejected = 0
@@ -319,6 +321,7 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
                 on_interaction_request=self._on_interaction_request,
                 on_manipulation_request=self._on_manipulation_request,
                 on_spatial_intent_request=self._on_spatial_intent_request,
+                on_spatial_scan_request=self._on_spatial_scan_request,
                 on_motion_preview_receipt=self._on_motion_preview_receipt,
             )
             if self._manipulation is not None:
@@ -566,9 +569,10 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
                 logger.exception(
                     "AR service shutdown failed", service=name, error=type(exc).__name__
                 )
-        worker = getattr(self, "_localization_worker", None)
-        if worker is not None:
-            worker.close()
+        for name in ("_localization_worker", "_spatial_scan_worker", "_workbench_depth_worker", "_workbench_clear_worker"):
+            worker = getattr(self, name, None)
+            if worker is not None:
+                worker.close()
         ws_server_obj = getattr(self, "_ws_server", None)
         if ws_server_obj is not None:
             ws_server_obj.stop()
@@ -603,8 +607,8 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
             and spatial_scene["odom_reference_id"] != frames.odom_reference_id
         ):
             self._retire_spatial_task("odometry reference changed")
-        if getattr(self, "_native_spatial_objects", None):
-            self.ar_publish_spatial_scene(self._native_spatial_objects)
+        if spatial_scene is not None:
+            self._republish_spatial_scene()
         self._previews.cancel_all()
         self._state_publisher.invalidate_source()
         if self._manipulation_service is not None:
@@ -663,6 +667,11 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
                 ]
             },
             shared_frame_id=self._localization.frames.shared_frame_id,
+            server_features=("spatial_scan", "workbench_depth", "workbench_clear") if self._spatial_scan is not None else (),
+            workbench_camera=(
+                self.config.workbench_camera.model_dump(mode="json")
+                if self.config.workbench_camera is not None else None
+            ),
         )
 
     def _state_snapshot(self) -> StateSnapshot:
@@ -670,16 +679,9 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         if self._capabilities.supports(CapabilityName.AGENT):
             idle = self._agent_service.idle
         safety = self._safety.snapshot()
-        if (
-            not self._live_motion_ready()
-            or self._interaction_controller.mode_task is not None
-            or self._interaction_controller.native_mode_uncertain
-            or (
-                isinstance(self._navigation_service, NavigationControlService)
-                and (self._navigation_service.faulted or self._navigation_service.stop_pending)
-            )
-        ):
+        if safety["stopped"] and (reason := self._resume_operation_blocker()):
             safety["can_resume"] = False
+            safety["resume_reason"] = reason
         return StateSnapshot(
             connected_clients=self._ws_server.connection_count,
             lidar=self._lidar_settings,
@@ -765,6 +767,7 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         self._localization.connect(client_id)
 
     def _on_client_suspend(self, client_id: str, deadline: float) -> None:
+        self._drop_workbench_depth_subscription(client_id)
         self._retire_spatial_task("client suspended", client_id)
         self._publish_launcher_connections()
         if (
@@ -774,6 +777,7 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
             self._manipulation_service.suspend(client_id, deadline)
 
     def _on_client_disconnect(self, _websocket: ws_server.ServerConnection, client_id: str) -> None:
+        self._drop_workbench_depth_subscription(client_id)
         self._retire_spatial_task("client disconnected", client_id)
         self._previews.cancel(client_id)
         self._interaction_controller.state.disconnect(client_id)
@@ -898,7 +902,11 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
     def _on_interaction_request(self, request: InteractionRequest, client_id: str) -> None:
         if request.kind == "object_placement" and request.action == "acquire":
             with self._spatial_scene_lock:
-                exists = request.object_id in self._spatial_objects
+                held = self._spatial_held_object
+                exists = (
+                    request.object_id == held["object_id"] and held["state"] == "held"
+                    if held is not None else request.object_id in self._spatial_objects
+                )
             if not exists:
                 state = self._interaction_controller.state
                 self._ws_server.schedule_send_to_client(
@@ -1006,7 +1014,9 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
     def _on_manipulation_request(
         self, request: ManipulationRequest, client_id: str, clock_offset: float
     ) -> None:
-        return self._interaction_controller.handle_manipulation(request, client_id, clock_offset)
+        admitted = self._interaction_controller.handle_manipulation(request, client_id, clock_offset)
+        if admitted and request.action == "cancel":
+            self._retire_spatial_task("stop", client_id, defer_rpc=True)
 
     async def handle_global_costmap(self, msg: OccupancyGrid) -> None:
         if map_feed := getattr(self, "_navigation_map", None):
@@ -1015,7 +1025,6 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         self._broadcast_state()
 
     def _on_estop_request(self, _msg: EstopRequest, _websocket: ws_server.ServerConnection) -> None:
-        self._retire_spatial_task("stop")
         if not self._capabilities.supports(CapabilityName.ESTOP):
             return
         self._interaction_controller.state.stop()
@@ -1029,34 +1038,43 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         self._cancel_tele_cmd_vel()
         self._broadcast_interaction()
         self._safety.on_estop_request()
+        self._retire_spatial_task("stop", defer_rpc=True)
         self._interaction_controller.stop_agent()
         # A goal can be accepted before native path following starts. Publish
         # the stop fact even when the legacy navigation phase was already idle.
         self._broadcast_state()
 
+    def _resume_operation_blocker(self) -> str | None:
+        if self._resume_task is not None:
+            return "Resuming operation"
+        if not self._live_motion_ready():
+            return "Waiting for robot feedback"
+        if (self._interaction_controller.mode_task is not None
+                or self._interaction_controller.native_mode_uncertain):
+            return "Waiting for Agent to stop"
+        if self._interaction_controller.state.authority is not None:
+            return "Waiting for controls to release"
+        if isinstance(self._navigation_service, NavigationControlService):
+            if self._navigation_service.faulted:
+                return "Check navigation fault"
+            if self._navigation_service.stop_pending:
+                return "Waiting for navigation to stop"
+        return None
+
     def _on_resume_operation_request(self, msg: ResumeOperationRequest, client_id: str) -> None:
         state = self._interaction_controller.state
-        if (
-            not self._capabilities.supports(CapabilityName.ESTOP)
-            or not self._live_motion_ready()
-            or msg.epoch != state.epoch
-            or state.authority is not None
-            or self._interaction_controller.mode_task is not None
-            or self._interaction_controller.native_mode_uncertain
-            or self._resume_task is not None
-            or (
-                isinstance(self._navigation_service, NavigationControlService)
-                and (self._navigation_service.faulted or self._navigation_service.stop_pending)
-            )
-            or not self._safety.begin_resume(msg.stop_id)
-        ):
+        if not self._capabilities.supports(CapabilityName.ESTOP) or msg.epoch != state.epoch:
+            return
+        if self._resume_operation_blocker() or not self._safety.begin_resume(msg.stop_id):
+            # Refresh the status for the operator without granting an unsafe resume.
+            self._broadcast_state()
             return
         if self._manipulation_service is None:
             self._safety.finish_resume(msg.stop_id, succeeded=True)
             self._broadcast_state()
             return
         self._broadcast_state()
-        revision = state.reserve_manipulation_resume()
+        revision = state.reserve_manipulation_admission()
         self._resume_task = asyncio.create_task(
             self._resume_manipulation_operation(msg.stop_id, client_id, msg.epoch, revision)
         )
@@ -1072,9 +1090,15 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         except Exception:
             logger.exception("Resume operation failed")
         finally:
-            self._safety.finish_resume(stop_id, succeeded=succeeded)
-            self._resume_task = None
-            self._broadcast_state()
+            confirmed = self._safety.finish_resume(stop_id, succeeded=succeeded)
+            try:
+                if confirmed and self._spatial_intent is not None:
+                    await asyncio.to_thread(self._spatial_intent.ar_spatial_resolve_stopped_motion)
+            except Exception:
+                logger.exception("Could not reconcile spatial task after arm resume")
+            finally:
+                self._resume_task = None
+                self._broadcast_state()
 
     def _update_lidar_aggregate(self) -> None:
         active = [settings for settings in self._lidar_subscriptions.values() if settings.enabled]
@@ -1330,6 +1354,8 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         logger.warning("robot odometry source changed")
 
     async def handle_camera_info(self, msg: CameraInfo) -> None:
+        if self.config.workbench_camera is not None:
+            self._update_workbench_camera_intrinsics(msg)
         if self._profile.T_base_camera_optical is None:
             return
         self._robot_observations.set_camera_info(msg)
@@ -1464,7 +1490,7 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
     def ar_place_marker(self, id: str, x: float, y: float, z: float, title: str = "") -> str:
         """Place or replace a marker in the AR client's world at an odom-frame point.
 
-        Input uses native DimOS odometry, matching mapping and agent perception.
+        Input uses native dimOS odometry, matching mapping and agent perception.
         ARModule projects the native point into the shared map at the wire boundary.
         `id` is the handle, not the label. An omitted or empty title leaves the
         marker unlabeled. The same id upserts.
@@ -1489,7 +1515,7 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
 
     @skill
     def ar_get_client_pose(self) -> str:
-        """Return the latest wearer pose in native DimOS odom, including look direction.
+        """Return the latest wearer pose in native dimOS odom, including look direction.
 
         Position and viewing ray are projected from the shared map into native odometry.
         Position and orientation describe the physical optical frame in native odom.

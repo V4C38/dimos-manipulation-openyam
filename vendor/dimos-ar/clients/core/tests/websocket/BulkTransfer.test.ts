@@ -30,6 +30,32 @@ describe("paired v2 bulk records", () => {
     expect(first.pending).toBe(false); expect(first.value.model).toBe(second.value.model);
     expect(first.value.model).toMatchObject({ gripper_joints: {}, root: "base", links: [{ name: "base" }], joints: [] });
   });
+  it("hydrates separate camera depth and tagged scene clouds only after their records arrive", () => {
+    const f = fixture();
+    const depth = { ...f.ref, id: "camera_depth" };
+    const cloud = { ...f.ref, id: "spatial_cloud" };
+    const camera = { type: "workbench_camera_view", depth_ref: depth };
+    const scene = { type: "spatial_scene", cloud_ref: cloud };
+    expect(f.bulk.hydrate(camera).pending).toBe(true);
+    expect(f.bulk.hydrate(scene).pending).toBe(true);
+    const sample = { object_id: "cup", position: [.1, .2, .3], height_m: .32 };
+    f.peer.receive({ type: "bulk_record", ...cloud, kind: "spatial_cloud", part: 0, parts: 1,
+      data: { metadata: {}, points: [sample] } });
+    const depthPoints = Array.from({ length: 1024 }, () => [.1, .2, .3]);
+    f.peer.receive({ type: "bulk_record", ...depth, kind: "camera_depth", part: 0, parts: 2,
+      data: { metadata: {}, points: depthPoints } });
+    f.bulk.tick();
+    expect(f.bulk.hydrate(scene).value.points).toEqual([sample]);
+    expect(f.bulk.hydrate(camera)).toMatchObject({ pending: true });
+    expect(f.bulk.hydrate(camera).value.depth_points).toBeUndefined();
+    f.peer.receive({ type: "bulk_record", ...depth, kind: "camera_depth", part: 1, parts: 2,
+      data: { points: depthPoints } });
+    f.bulk.tick();
+    expect(f.bulk.hydrate(camera).pending).toBe(false);
+    expect(f.bulk.hydrate(camera).value.depth_points).toHaveLength(2048);
+    expect(f.bulk.hydrate(scene).value.points).toEqual([sample]);
+    expect(f.failures).toEqual([]);
+  });
   it("caps record processing per display tick while leaving a bounded queue", () => {
     const f = fixture();
     for (let part = 0; part < 9; part++) f.peer.receive({ type: "bulk_record", ...f.ref, kind: "route", part, parts: 9, data: part === 0 ? { metadata: { shared_frame_id: "fixture-map", type: "nav_goal", ts: 1, pose: [1,0,0,0] } } : { points: [[part,0,0,0]] } });

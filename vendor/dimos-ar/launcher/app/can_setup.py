@@ -13,6 +13,7 @@ from typing import Any
 INTERFACE = "can0"
 BITRATE = 1_000_000
 TX_QUEUE_LENGTH = 1_000
+USB_DEVICES = Path("/sys/bus/usb/devices")
 
 
 def unavailable(state: str, message: str, interface: str = INTERFACE) -> dict[str, Any]:
@@ -66,6 +67,24 @@ def inspect_link(links: list[dict[str, Any]], interface: str = INTERFACE) -> dic
     }
 
 
+def _stm32_dfu_present() -> bool:
+    # The STM32 ROM reports a generic DFU identity shared by many devices.
+    try:
+        for vendor in USB_DEVICES.glob("*/idVendor"):
+            try:
+                if (
+                    vendor.read_text().strip() == "0483"
+                    and vendor.with_name("idProduct").read_text().strip() == "df11"
+                ):
+                    return True
+            except OSError:
+                # A USB device can vanish between enumeration and reads.
+                continue
+    except OSError:
+        pass
+    return False
+
+
 async def check_can(interface: str = INTERFACE) -> dict[str, Any]:
     if sys.platform != "linux":
         return unavailable("error", "Live OpenYAM requires Linux with a configured SocketCAN interface.", interface)
@@ -96,7 +115,15 @@ async def check_can(interface: str = INTERFACE) -> dict[str, Any]:
         links = json.loads(out)
         if not isinstance(links, list):
             raise TypeError("Expected an interface list")
-        return inspect_link(links, interface)
+        status = inspect_link(links, interface)
+        if status["state"] == "missing" and _stm32_dfu_present():
+            return unavailable(
+                "missing",
+                f"{interface} is missing and a USB device is in STM32 bootloader mode. "
+                "Unplug and reconnect the CAN adapter, then retry.",
+                interface,
+            )
+        return status
     except (OSError, TimeoutError, ValueError, TypeError, AttributeError) as exc:
         return unavailable("error", f"Cannot inspect CAN: {exc}", interface)
     finally:
@@ -109,7 +136,7 @@ def setup_command(python: str, interface: str = INTERFACE) -> list[str]:
     if sys.platform != "linux":
         raise ValueError("SocketCAN configuration is only available on Linux")
     if not Path(python).is_file():
-        raise ValueError("Select an installed DimOS environment first")
+        raise ValueError("Select an installed dimOS environment first")
     command = [
         python,
         "-c",

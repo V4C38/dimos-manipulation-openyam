@@ -19,6 +19,8 @@ import { GlassSurface } from "./SurfaceMaterials";
 
 
 import type { AgentDraftSnapshot } from "@dimos-ar-client/agent/AgentDraftSession";
+import type { SpatialScanStatus } from "@dimos-ar-client/spatial/SpatialController";
+import { scanObjectsLabel } from "./WorkbenchCameraMarker";
 import type { BrowserMicrophonePermission } from "../agent/BrowserMicrophonePermission";
 import { disposeTextResources } from "./SceneResources";
 
@@ -48,6 +50,7 @@ export type MainMenuCallbacks = {
   onEstop: () => void;
   onAgentText: (text: string) => boolean;
   onDraft: (text: string) => void;
+  onScanObjects?: () => void;
   onSound?: () => void;
   soundEnabled?: () => boolean;
   onActivate?: () => void;
@@ -106,7 +109,12 @@ export class MainMenuView {
   private readonly sensorControls: SurfaceButton[] = [];
   private handlersSpeed: () => number = () => 0.2;
   private readonly speedGroup = new THREE.Group();
-  private readonly speedSlider = new SpeedSlider(0.43 / HEIGHT);
+  private readonly speedSlider = new SpeedSlider(0.43 / HEIGHT, {
+    trackHeight: 0.009 / HEIGHT,
+    thumbRadius: 0.018 / HEIGHT,
+    hitHeight: 0.050 / HEIGHT,
+    renderOrder: 80,
+  });
   private readonly capabilityBody = new THREE.Group();
   private readonly localizationGroup = new THREE.Group();
   private readonly lidarGroup = new THREE.Group();
@@ -138,7 +146,7 @@ export class MainMenuView {
     this.onDraft = handlers.onDraft;
     this.soundEnabled = handlers.soundEnabled ?? (() => true);
     this.panel = new xb.SpatialPanel({ width: WIDTH, height: HEIGHT, backgroundColor: "#00000000", draggable: false, useDefaultPosition: false, useBorderlessShader: true });
-    this.panel.name = "DimOS control panel";
+    this.panel.name = "dimOS control panel";
     // The glass plate replaces the package's opaque panel background.
     this.panel.mesh.visible = false;
     this.panel.add(this.wizard, this.success, this.console, this.details, this.header, this.robotBadge, this.settingsPage, this.sensorsPage, this.recoveryPage, this.runtimeFooter);
@@ -274,11 +282,15 @@ export class MainMenuView {
     const clear = button(this.chat, COPY.clear, -(HALF_WIDTH + GAP) / 2, -0.196, HALF_WIDTH, ACTION_HEIGHT, () => this.setDraft(""));
     surface(this.manualHelp, 0, 0, CONTENT, 0.10, 0.024, C.fill);
     label(this.manualHelp, "Unselected: drag the robot to reposition.\nSelected: aim, preview, then confirm.", 0, 0, CONTENT - 0.056, 0.07, 23, C.muted);
+    const scan = button(this.manualHelp, "Detect Objects", 0,
+      RUNTIME_LAYOUTS.manualScan.rows.scan - RUNTIME_LAYOUTS.manualScan.rows.guidance,
+      CONTENT, ACTION_HEIGHT, () => handlers.onScanObjects?.());
+    scan.visible = false;
     const hud = label(this.console, "", 0, -0.251, CONTENT, 0.018, 13, C.muted);
     // Keep the last row above the bottom corner curve.
     const estop = button(this.runtimeFooter, COPY.stop, 0, -0.298, CONTENT, ACTION_HEIGHT, handlers.onEstop, "danger");
 
-    return { robotButton, robotDot, robotName, mode, agentMode, agent, inputField, inputLabel, type, clear, hud, estop };
+    return { robotButton, robotDot, robotName, mode, agentMode, agent, inputField, inputLabel, type, clear, scan, hud, estop };
   }
 
   private buildSettingsPage(handlers: MainMenuCallbacks) {
@@ -293,7 +305,6 @@ export class MainMenuView {
     this.speedGroup.position.set(0, 0.025 / HEIGHT, 0);
     this.sensorsPage.add(this.speedGroup);
     this.speedSlider.position.set(0, -0.025 / HEIGHT, 0);
-    this.speedSlider.scale.y = 2;
     this.speedSlider.userData.depthM = DIMOS_AR_DESIGN.depth.controlOverlap * 2;
     this.speedGroup.add(this.speedSlider);
     sectionHeading(this.speedGroup, "Movement speed", 0.03);
@@ -359,7 +370,7 @@ export class MainMenuView {
 
   private lastStep: WebXRUISnapshot["wizardStep"] = "connect";
 
-  apply(snap: WebXRUISnapshot, speech?: AgentDraftSnapshot, microphone?: BrowserMicrophonePermission): void {
+  apply(snap: WebXRUISnapshot, speech?: AgentDraftSnapshot, microphone?: BrowserMicrophonePermission, scan?: SpatialScanStatus): void {
     const runtime = snap.setupCompleted && !snap.setupCelebrating;
     if (!this.manipulation && runtime !== this.runtimeScaleApplied && (this.panelProgress === 0 || (runtime && snap.menuOpen) || !snap.setupCompleted)) {
       const top = this.appearanceRoot.localToWorld(new THREE.Vector3(0, 0.5, this.plate.position.z));
@@ -401,7 +412,6 @@ export class MainMenuView {
     }
     const speed = this.handlersSpeed();
     this.speedSlider.setValue(speed);
-    this.speedGroup.traverse(node => {if(node instanceof THREE.Mesh){node.renderOrder = node === this.speedSlider.thumb ? 83 : node.parent === this.speedSlider.thumb ? 82 : 80;for(const m of Array.isArray(node.material)?node.material:[node.material])m.depthTest=m.depthWrite=false;}});
     setText(this.pageViews.settings.speedValue, `${Math.round(speed * 100)}%`);
     this.lastStep = snap.wizardStep;
     this.agentEnabled = snap.setupCompleted && snap.operatingMode === "agent" && snap.agentAvailable && snap.robotSelected;
@@ -461,6 +471,9 @@ export class MainMenuView {
     this.pageViews.runtime.mode.setActive(snap.operatingMode === "manual");
     this.chat.visible = snap.operatingMode === "agent";
     this.manualHelp.visible = snap.operatingMode === "manual";
+    this.pageViews.runtime.scan.visible = scan !== undefined;
+    this.pageViews.runtime.scan.setEnabled(scan !== undefined && !scan.pending);
+    setText(this.pageViews.runtime.scan, scanObjectsLabel(scan));
     this.draft = speech?.prompt ?? this.draft;
     const inputLabel = speech?.recognitionAvailable === false ? COPY.microphoneUnavailable
       : microphone?.state === "needed" ? "Enable microphone"
@@ -495,7 +508,12 @@ export class MainMenuView {
       this.pageViews.runtime.estop.setSurface(snap.resumeOperation ? "primary" : "danger");
     }
     this.pageViews.runtime.estop.setEnabled(snap.estopAvailable);
-    setText(this.pageViews.runtime.hud, clip((snap.operatingMode === "agent" ? microphone?.error : null) || speech?.error || snap.hudText || (snap.operatingMode === "agent" && speechStatus !== "Off" ? speechStatus ?? "" : "") || "", 100));
+    const hudText = (snap.resumeOperation ? snap.estopReason : null) ||
+      (snap.operatingMode === "agent" ? microphone?.error : null) ||
+      speech?.error || snap.hudText ||
+      (snap.operatingMode === "agent" && speechStatus !== "Off" ? speechStatus : undefined) ||
+      (snap.operatingMode === "manual" ? scan?.text : undefined);
+    setText(this.pageViews.runtime.hud, clip(hudText || "", 100));
     this.pageViews.runtime.hud.color(toneCss(speech?.error ? "warn" : snap.hudTone ?? "muted"));
     const diagnosticsNow = performance.now() / 1000;
     if (this.details.visible && this.panel.visible && diagnosticsNow - this.diagnosticsUpdatedAt >= .2) {
@@ -504,7 +522,7 @@ export class MainMenuView {
     }
     const localization = snap.wizardStep === "localization" && !snap.localizationIssue && snap.localizationKind !== "unavailable";
     this.localizationLayout = localization;
-    this.updateLayout(snap, localization);
+    this.updateLayout(snap, localization, scan !== undefined);
     this.markerGuide = snap.localizationKind === "marker" || snap.localizationKind === "mixed";
 
     for (const page of [this.wizard, this.success, this.header, this.robotBadge, this.console, this.chat, this.manualHelp, this.settingsPage, this.sensorsPage, this.recoveryPage, this.runtimeFooter, this.details]) {
@@ -543,8 +561,10 @@ export class MainMenuView {
     this.success.userData.panelHeight = SETUP_LAYOUTS.success.height;
   }
 
-  private updateLayout(snap: WebXRUISnapshot, capture: boolean): void {
+  private updateLayout(snap: WebXRUISnapshot, capture: boolean, scanAvailable: boolean): void {
     const runtime = snap.setupCompleted && !snap.setupCelebrating;
+    const manual = scanAvailable ? RUNTIME_LAYOUTS.manualScan : RUNTIME_LAYOUTS.manual;
+    const main = snap.operatingMode === "manual" ? manual : RUNTIME_LAYOUTS.agent;
     let profile: PanelProfile;
     if (snap.setupCelebrating) profile = SETUP_LAYOUTS.success;
     else if (!runtime) {
@@ -555,12 +575,13 @@ export class MainMenuView {
     else if (this.page === "diagnostics") profile = RUNTIME_LAYOUTS.diagnostics;
     else if (this.page === "sensors") profile = this.capabilityProfile;
     else if (this.page === "settings") profile = RUNTIME_LAYOUTS.settings;
-    else profile = RUNTIME_LAYOUTS[snap.operatingMode];
+    else profile = main;
     if (this.layoutProfile !== profile) {
       this.layoutProfile = profile;
       if (!runtime && !snap.setupCelebrating) this.layoutWizard(profile, capture);
     }
-    const main = RUNTIME_LAYOUTS[snap.operatingMode];
+    this.manualHelp.userData.panelHeight = manual.height;
+    this.fittedContent.set(this.manualHelp, manual.height);
     this.pageViews.runtime.hud.position.y = main.rows.status / HEIGHT;
     this.fittedContent.set(this.pageViews.runtime.hud, main.height);
     this.heightController.request(profile.height, !this.heightInitialized || !this.panelShown);
@@ -619,7 +640,6 @@ export class MainMenuView {
       if (node !== this.chat && node !== this.manualHelp) node.visible = fits;
     }
     this.chat.userData.panelHeight = RUNTIME_LAYOUTS.agent.height;
-    this.manualHelp.userData.panelHeight = RUNTIME_LAYOUTS.manual.height;
   }
 
   updateHover(hits: (THREE.Object3D | undefined)[], deltaS: number): void {

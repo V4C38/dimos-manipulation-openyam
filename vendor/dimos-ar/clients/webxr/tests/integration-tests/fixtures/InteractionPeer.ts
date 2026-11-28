@@ -30,7 +30,8 @@ export class InteractionPeer {
     let acquired = false;
     let released: { kind: string; target: any } | null = null;
     if (command.action === "acquire") {
-      if (this.authority || (this.mode !== "manual" && command.kind !== "object_placement") || busy) { status = "busy"; code = "robot_busy"; }
+      const armOrObject = ["manipulation_planning", "manipulation_following", "object_placement"].includes(command.kind);
+      if (this.authority || (this.mode !== "manual" && !armOrObject) || busy) { status = "busy"; code = "robot_busy"; }
       else {
         this.authority = { client_id: this.clientId, source_id: command.source_id,
           acquisition_id: command.acquisition_id, lease_id: `${this.epoch}-lease-${this.revision}`,

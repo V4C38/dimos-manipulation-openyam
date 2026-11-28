@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from dimos.ar.manipulation.model import ReferencePose
 from dimos.manipulation.manipulation_spec import (
@@ -14,6 +14,9 @@ from dimos.manipulation.planning.spec.config import RobotModelConfig
 from dimos.manipulation.visualization.operator import TargetEvaluationResult
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
+
+if TYPE_CHECKING:
+    from dimos.ar.manipulation.planner_worker import PlanningWorker
 
 
 class ManipulationBackendConfig(Protocol):
@@ -36,13 +39,14 @@ class ManipulationBackend(Protocol):
     payload: Any
 
     def scene_snapshot(self) -> bytes: ...
-    def set_payload(self, payload: Any) -> None: ...
+    def replace_payload(self, payload: Any) -> tuple[PlanningWorker | None, PlanningWorker | None]: ...
     def _get_worker(self, *, advisory: bool) -> Any: ...
     def _plan(self, action: str, targets: Any, **kwargs: Any) -> PlanResult: ...
 
     feedback: JointState | None
-    endpoint_holding: bool
+    endpoint_status: tuple[bool, float]
     gripper_target: float | None
+    gripper_measurements: dict[str, tuple[float, float | None]]
     following_status: dict[str, Any]
     following_status_at: float
     protection: dict[str, Any]

@@ -3,6 +3,7 @@
   "model_visual_profile": "openyam_legacy",
   "visual_signature": "4eec9c3fc0cc9ce3f5ac8e0681165e009172c38eee1556c25b616091823bc9c1",
   "planning_asset_signature": "c53eb711872c451444128754d253693e761c2d1c351a74f16070c2f1b84b60da",
-  "glb_sha256": "9413caca5b7198dd85d8db8d4267b7c33a319cb3f3f9b66779444ef4301b0d5a",
-  "source_model_sha256": "75016298d9bb81c9fcfdc0e989c40dd209e765b93adf2a78004d1917328ea10e"
+  "display_triangle_target_per_link": 800,
+  "source_model_sha256": "75016298d9bb81c9fcfdc0e989c40dd209e765b93adf2a78004d1917328ea10e",
+  "glb_sha256": "7330619948c99ac370faebf73af219a01425430115f5c657e300aa06f8671288"
 }

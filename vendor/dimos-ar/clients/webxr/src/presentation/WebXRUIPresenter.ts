@@ -226,8 +226,8 @@ export class WebXRUIPresenter {
       navMapCanWalk: view.capabilities?.navigation.nav_goal.available === true,
       agentAvailable: view.capabilities?.agent.available === true,
       resumeOperation: view.state?.safety?.stopped === true,
-      estopAvailable: view.state?.safety?.stopped ? view.state.safety.can_resume : view.capabilities?.estop.available === true,
-      estopReason: view.capabilities?.estop.reason ?? null,
+      estopAvailable: view.capabilities?.estop.available === true,
+      estopReason: view.state?.safety?.resume_reason ?? view.capabilities?.estop.reason ?? null,
       agentMessage: view.agentMessage,
       hudText: this.hudText,
       hudTone: this.hudTone,
@@ -310,7 +310,7 @@ export class WebXRUIPresenter {
   estop(): void {
     const safety = this.session.view().state?.safety;
     if (safety?.stopped) {
-      if (safety.can_resume) this.session.requestResumeOperation();
+      this.session.requestResumeOperation();
       return;
     }
     if (this.session.view().capabilities?.estop.available !== true) {

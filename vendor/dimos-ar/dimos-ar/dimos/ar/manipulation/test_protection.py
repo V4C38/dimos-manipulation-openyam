@@ -217,7 +217,7 @@ def test_real_trajectory_status_survives_rpc_and_applies_deferred_gripper_after_
         gripper_position=0,
     )
     backend = SimpleNamespace(
-        endpoint_holding=False,
+        endpoint_status=(False, 0.0),
         gripper_target=None,
         get_state=lambda: SimpleNamespace(
             execution_status=task.get_status(1).state, groups={"arm": observed}
@@ -248,6 +248,71 @@ def test_real_trajectory_status_survives_rpc_and_applies_deferred_gripper_after_
     backend.set_gripper_position.assert_called_once_with(1, planning_group="arm")
     assert not operation.advance(backend, stopped=False, feedback_max_age_s=0.5)
     backend.set_gripper_position.assert_called_once()
+
+
+def test_task_completion_keeps_the_real_endpoint_hold_sending_until_native_arrival(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from dimos.ar.manipulation.operation import ManipulationOperation
+    from dimos.ar.manipulation.protection import apply_trajectory_protection, create_trajectory_task
+    from dimos.control.coordinator import TaskConfig
+    from dimos.control.task import CoordinatorState, JointStateSnapshot
+    from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+    from dimos.msgs.sensor_msgs.JointState import JointState
+    from dimos.msgs.trajectory_msgs.JointTrajectory import JointTrajectory
+    from dimos.msgs.trajectory_msgs.TrajectoryPoint import TrajectoryPoint
+
+    clock = [100.0]
+    monkeypatch.setattr("dimos.ar.manipulation.operation.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("dimos.ar.manipulation.operation.time.time", lambda: clock[0])
+    task = create_trajectory_task(
+        TaskConfig(name="joint_trajectory", type="ar_joint_trajectory", joint_names=["joint"]), {},
+    )
+    apply_trajectory_protection(task, MotorProtection())
+    trajectory = JointTrajectory(
+        joint_names=["joint"], points=[
+            TrajectoryPoint(time_from_start=0, positions=[0]),
+            TrajectoryPoint(time_from_start=.5, positions=[.5]),
+        ],
+    )
+    assert task.execute(trajectory, {"joint": 0}).status.name == "ACCEPTED"
+    operation = ManipulationOperation(plan={"duration": .5, "task_id": "apple"})
+    operation.begin("move", "executing")
+    target = PoseStamped(frame_id="world", position=[.1, 0, 0])
+    operation.confirm_execution("arm", target, {"joint": .5}, now=clock[0])
+    state = SimpleNamespace(execution_status=None, groups={})
+    backend = SimpleNamespace(get_state=lambda: state, cancel=Mock())
+    joint = 0.
+    last = None
+    for tick in range(200):
+        elapsed = tick * .01
+        clock[0] = 100 + elapsed
+        output = task.compute(CoordinatorState(
+            joints=JointStateSnapshot(joint_positions={"joint": joint}), t_now=clock[0], dt=.01,
+        ))
+        state.execution_status = task.get_status(clock[0]).state
+        holding = task.get_endpoint_status()["holding_endpoint"]
+        backend.endpoint_status = (holding, clock[0])
+        state.groups["arm"] = SimpleNamespace(
+            joints=JointState(name=["joint"], position=[joint], ts=clock[0]),
+            end_effector_pose=PoseStamped(frame_id="world", position=[joint * .2, 0, 0]),
+        )
+        finished = operation.advance(backend, stopped=False, feedback_max_age_s=.5)
+        if tick == 105:
+            # The TCP is already inside the AR near-pose gate, and remains
+            # there past the old 0.5 s fallback, while q still lags 0.032 rad.
+            assert holding and not finished and output is not None
+            assert joint == pytest.approx(.468)
+            assert output.positions == pytest.approx([.5])
+        if finished:
+            last = elapsed
+            break
+        if output is not None:
+            joint = min(output.positions[0], .468) if elapsed < 1.15 else output.positions[0]
+    assert last is not None and 1.65 <= last <= 1.8
+    assert operation.completed_id == "move"
+    backend.cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("protected", [False, True])

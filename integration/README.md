@@ -1,8 +1,9 @@
 # AR fork integration
 
-`vendor/dimos-ar` is a squashed subtree of committed upstream
-`9e0e103773cea967536534b528512e3c50e7be86`. The source checkout's working files
-are never imported. `ar-upstream.json` is the compatibility and provenance record;
+`vendor/dimos-ar` started as a squashed subtree of upstream
+`9e0e103773cea967536534b528512e3c50e7be86`. The scoped update through upstream
+`815e959e9e8094e26d81ce246b042df369cd8059` applies the committed delta outside
+`clients/specs`. `ar-upstream.json` is the compatibility and provenance record;
 its pending validation status must not be represented as a passed gate.
 
 Run `bash tools/setup-integration.sh` for a package-owned Python 3.12 environment.
@@ -13,6 +14,16 @@ that integration interpreter explicitly. Pass normal dimOS arguments and a bluep
 it does not automatically start hardware. `tools/start-ar-launcher.sh` passes the same
 explicit interpreter to the fork launcher startup script; its arguments use the
 launcher format (`--blueprint`, `--config`). Neither command is run during setup.
+
+When using the browser launcher on this bench, start it with the measured
+workspace profile in its environment. The launcher inherits this value and
+passes it to the blueprint when you press Start. From the integration root:
+
+```bash
+export OPENYAM_WORKSPACE_CONFIG="$PWD/workspace-config/openyam_bench.json"
+export DIMOS_PYTHON="$PWD/.venv-integration/bin/python"
+bash vendor/dimos-ar/launcher/scripts/start-launcher.sh
+```
 
 Run `python3 tools/ar_upstream.py status` for both revision identities.
 After committing all integration changes, update with a full explicit SHA:
@@ -47,10 +58,14 @@ checks and rejecting the Specs selector, as required by root AGENTS.md.
 
 Native runtime model data is independently provisioned by
 `tools/prepare-runtime-data.py` from the manifest's exact dimOS commit, including
-its `yam_description` LFS archive. Its SHA-256 and byte size are checked before
-native extraction; evidence lives at `dimos/data/integration-provenance.json`
+its `yam_description` and YOLOE LFS archives. Their SHA-256 and byte size are
+checked before extraction. Evidence lives at `dimos/data/integration-provenance.json`
 inside the selected environment's site-packages. Native macOS data resolution
 ignores `XDG_DATA_HOME`, so wrappers explicitly select `VIRTUAL_ENV` as well.
+The setup also checks out the pinned dimOS source. GraspGenX installs that
+checkout in its isolated environment, and RealSense uses it for the native
+camera build. On Ubuntu, install Nix with flake support for the first live
+RealSense launch.
 This prevents the installed runtime's moving-main fallback clone from supplying
 a different physical model. Package-owned XDG cache/data/state directories are
 also selected by the wrappers. The original dimOS checkout remains read-only.

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -13,10 +14,16 @@ import sys
 from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
-ARCHIVE = "data/.lfs/yam_description.tar.gz"
+MODEL_ARCHIVES = {
+    "yam_description": "data/.lfs/yam_description.tar.gz",
+    "models_yoloe": "data/.lfs/models_yoloe.tar.gz",
+}
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--with-perception", action="store_true", help="Also provision YOLOE weights")
+    args = parser.parse_args()
     revision = json.loads((ROOT / "integration/ar-upstream.json").read_text())[
         "required_dimos_revision"
     ]
@@ -42,31 +49,45 @@ def main() -> None:
     from filelock import FileLock
 
     data_home.mkdir(parents=True, exist_ok=True)
+    model_names = MODEL_ARCHIVES if args.with_perception else ("yam_description",)
     with FileLock(data_home / "repo.lock"):
         provision(repository, git, revision)
-    pointer = git("show", f"{revision}:{ARCHIVE}", capture=True)
-    fields = dict(line.split(" ", 1) for line in pointer.splitlines()[1:])
-    oid = fields["oid"].removeprefix("sha256:")
-    archive = repository / ARCHIVE
-    if archive.read_bytes().startswith(b"version https://git-lfs.github.com/spec/v1\n"):
-        git("lfs", "fetch", "origin", revision, f"--include={ARCHIVE}", "--exclude=")
-        git("lfs", "checkout", ARCHIVE)
-    data = archive.read_bytes()
-    if len(data) != int(fields["size"]) or hashlib.sha256(data).hexdigest() != oid:
-        raise RuntimeError(f"Runtime model archive hash mismatch: {archive}")
+        verified = {
+            name: verify_archive(repository, git, revision, MODEL_ARCHIVES[name])
+            for name in model_names
+        }
+
     # Exercise the native extractor, retaining its locking and path behavior.
     from dimos.utils.data import get_data
 
-    model = get_data("yam_description")
-    evidence = {
-        "dimos_revision": revision,
-        "archive": ARCHIVE,
-        "sha256": oid,
-        "bytes": len(data),
-        "model_directory": str(model),
-    }
+    for name, record in verified.items():
+        record["model_directory"] = str(get_data(name))
+    evidence = {"dimos_revision": revision, **verified["yam_description"]}
+    if args.with_perception:
+        evidence["perception_model"] = verified["models_yoloe"]
     (data_home / "integration-provenance.json").write_text(json.dumps(evidence, indent=2) + "\n")
     print(json.dumps(evidence, indent=2))
+
+
+def verify_archive(
+    repository: Path, git: Callable[..., str], revision: str, path: str
+) -> dict[str, str | int]:
+    pointer = git("show", f"{revision}:{path}", capture=True)
+    fields = dict(line.split(" ", 1) for line in pointer.splitlines()[1:])
+    oid = fields["oid"].removeprefix("sha256:")
+    archive = repository / path
+    prefix = b"version https://git-lfs.github.com/spec/v1\n"
+    with archive.open("rb") as stream:
+        is_pointer = stream.read(len(prefix)) == prefix
+    if is_pointer:
+        git("lfs", "fetch", "origin", revision, f"--include={path}", "--exclude=")
+        git("lfs", "checkout", path)
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    size = archive.stat().st_size
+    if size != int(fields["size"]) or digest != oid:
+        raise RuntimeError(f"Runtime model archive hash mismatch: {archive}")
+    return {"archive": path, "sha256": oid, "bytes": size}
 
 
 def provision(repository: Path, git: Callable[..., str], revision: str) -> None:
@@ -87,11 +108,15 @@ def provision(repository: Path, git: Callable[..., str], revision: str) -> None:
         # The native installed-package resolver may have cloned moving main already.
         # This directory belongs solely to this integration environment.
         if current is not None:
-            shutil.rmtree(repository / "data/yam_description", ignore_errors=True)
+            for name in MODEL_ARCHIVES:
+                shutil.rmtree(repository / "data" / name, ignore_errors=True)
         git("fetch", "--depth=1", "origin", revision)
-        git("sparse-checkout", "init", "--no-cone")
-        git("sparse-checkout", "set", "--no-cone", f"/{ARCHIVE}", "/.gitattributes", "/.lfsconfig")
+    if current != revision:
         git("checkout", "--detach", revision)
+    # The isolated GraspGenX worker installs this pinned dimOS checkout as an
+    # editable dependency. Keep the source tree present and fetch model LFS
+    # objects individually below.
+    git("sparse-checkout", "disable")
 
 
 if __name__ == "__main__":

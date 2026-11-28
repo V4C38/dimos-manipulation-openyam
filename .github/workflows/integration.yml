@@ -3,6 +3,9 @@ on: [push, pull_request]
 jobs:
   fork:
     runs-on: ubuntu-24.04
+    env:
+      # The pinned dimOS build omits -march=native in release-wheel mode.
+      CIBUILDWHEEL: '1'
     strategy:
       fail-fast: false
       matrix:
@@ -13,6 +16,8 @@ jobs:
           fetch-depth: 0
           lfs: false
       - uses: astral-sh/setup-uv@v6
+        with:
+          cache-suffix: portable-native-v1
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'

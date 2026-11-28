@@ -35,6 +35,7 @@ class ConfiguredGraspGenXModule(GraspGenXModule):
 
     def _runtime_env(self) -> dict[str, str]:
         env = super()._runtime_env()
+        env.setdefault("DIMOS_ALLOW_MISSING_COCKPIT", "1")
         package_parent = Path(openyam_coordinator_agentic.__file__).resolve().parent.parent
         # Reuse the pinned upstream implementation as a read-only dependency.
         paths = [str(package_parent), str(get_project_root() / "native/python/graspgenx")]

@@ -1,8 +1,12 @@
+// @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
-vi.mock("../src/presentation/SceneResources", () => ({ UI_FONT_REGULAR: "", syncText: () => {}, disposeTextResources: () => {}, disposeObjectTrees: () => {} }));
+import "./fixtures/xrEnvironment";
+vi.mock("../src/presentation/SceneResources", () => ({ UI_FONT_REGULAR: "", UI_FONT_SEMIBOLD: "", syncText: () => {}, disposeTextResources: () => {}, disposeObjectTrees: () => {} }));
 import { SpatialObjectRenderer } from "../src/manipulation/SpatialObjectRenderer";
 import { WebXRSpatialController } from "../src/manipulation/WebXRSpatialController";
+import type { SpatialObjectPoint } from "@dimos-ar-client/spatial/SpatialProtocol";
+import { clientTrackingToWebxrPoint } from "../src/utilities/WebXRCoordinates";
 const origin = {shared_frame_id:"map",odom_reference_id:"odom",alignment_id:"a",tracking_reference_id:"tracking",position:[0,0,0] as [number,number,number],orientation:[0,0,0,1] as [number,number,number,number],confidence:1,ts:0};
 const box = {object_id:"cup",label:"cup",state:"observed",position:[.3,.1,.2] as [number,number,number],orientation:[0,0,0,1] as [number,number,number,number],size:[.04,.06,.08] as [number,number,number]};
 describe("spatial host presentation", () => {
@@ -11,17 +15,87 @@ describe("spatial host presentation", () => {
     renderer.apply([box],{...box,position:[.4,.1,.4]},origin,true);
     const candidates: THREE.Object3D[]=[];renderer.object.traverse(node=>{if(node.userData.spatialObjectId)candidates.push(node);});
     expect(candidates).toHaveLength(2);
-    expect(candidates[0].scale.toArray()).toEqual([.06,.08,.04]);
-    renderer.apply([],null,origin,false);expect(renderer.object.children.filter(n=>n instanceof THREE.Group)).toHaveLength(0);
+    const observed = candidates.find(node => node.userData.spatialObservation)!;
+    expect(observed.scale.toArray()).toEqual([.06,.08,.04]);
+    renderer.tick(.24);
+    renderer.apply([], null, origin, false);
+    expect(renderer.draftCollider).toBeNull();
+    expect(observed.parent).toBeNull();
+    expect(renderer.getSourceActionAnchor(box.object_id, new THREE.Vector3())).toBe(false);
+    expect(renderer.object.children.some(node => node instanceof THREE.Group && node.visible)).toBe(true);
+    renderer.tick(.24);
+    expect(renderer.object.children.some(node => node instanceof THREE.Group && node.visible)).toBe(false);
+    renderer.dispose();
+  });
+
+  it("reveals the bottom outline first and reverses a clear if the same object returns", () => {
+    const renderer = new SpatialObjectRenderer();
+    const objects = [box];
+    renderer.apply(objects, null, origin, true);
+    const group = renderer.object.children.find(node => node instanceof THREE.Group && node.visible)!;
+    const outline = group.children.find(node => (node as THREE.Mesh).material instanceof THREE.ShaderMaterial)!;
+    expect(outline.visible).toBe(false);
+    renderer.tick(.096);
+    expect(outline.scale.toArray()).toEqual([1, 0, 1]);
+    expect(outline.position.y).toBeCloseTo(-.04);
+    renderer.tick(.144);
+    expect(outline.scale.toArray()).toEqual([1, 1, 1]);
+
+    renderer.apply([], null, origin, false);
+    renderer.tick(.08);
+    expect(outline.scale.y).toBeGreaterThan(0);
+    expect(outline.scale.y).toBeLessThan(1);
+    renderer.apply(objects, null, origin, true);
+    renderer.tick(.08);
+    expect(outline.scale.y).toBeCloseTo(1);
+    expect(outline.parent).toBe(group);
+    renderer.dispose();
+  });
+
+  it("moves only the staged object's tagged samples and restores them on Reset", () => {
+    const renderer = new SpatialObjectRenderer();
+    const objects = [box, { ...box, object_id: "overlapping" }];
+    const points: SpatialObjectPoint[] = [
+      { object_id: box.object_id, position: [.31, .1, .2], height_m: .2 },
+      { object_id: "overlapping", position: [.31, .1, .2], height_m: .2 },
+    ];
+    renderer.apply(objects, null, origin, true, points);
+    const cloud = renderer.object.getObjectByName("Object cloud cup") as THREE.Points;
+    const otherCloud = renderer.object.getObjectByName("Object cloud overlapping") as THREE.Points;
+    const source = cloud.parent!;
+    const geometry = cloud.geometry;
+    expect(geometry.drawRange.count).toBe(1);
+    expect(otherCloud.geometry.drawRange.count).toBe(1);
+
+    renderer.apply(objects, { ...box }, origin, true, points);
+    expect(cloud.parent).toBe(renderer.draftCollider?.parent);
+    expect(cloud.visible).toBe(true);
+    expect(otherCloud.visible).toBe(false);
+    expect(otherCloud.parent).not.toBe(cloud.parent);
+
+    const rotation = Math.SQRT1_2;
+    renderer.apply(objects, {
+      ...box, position: [.4, .15, .35], orientation: [0, 0, rotation, rotation],
+    }, origin, true, points);
+    const actual = cloud.localToWorld(new THREE.Vector3().fromBufferAttribute(
+      geometry.getAttribute("position"), 0,
+    ));
+    const expected = new THREE.Vector3(...clientTrackingToWebxrPoint([.4, .16, .35]));
+    expect(actual.distanceTo(expected)).toBeLessThan(1e-6);
+    expect(cloud.geometry).toBe(geometry);
+
+    renderer.apply(objects, null, origin, true, points);
+    expect(cloud.parent).toBe(source);
+    expect(cloud.geometry).toBe(geometry);
     renderer.dispose();
   });
   it("normal release stages; interrupted input cancels", () => {
-    const end=vi.fn(),place=vi.fn();
-    const port={objects:[box],draft:null,editable:true,previewJoints:null,begin:vi.fn(()=>true),aim:vi.fn(),end,place,tick:vi.fn(),suspend:vi.fn()};
+    const end=vi.fn(),execute=vi.fn();
+    const port={objects:[box],draft:null,editable:true,boxMenuAvailable:false,placementPending:false,canPlaceAction:()=>false,previewJoints:null,begin:vi.fn(()=>true),aim:vi.fn(),end,execute,previewPlacement:vi.fn(),resetPlacement:vi.fn(),tick:vi.fn(),suspend:vi.fn()};
     const controller=new WebXRSpatialController(port,()=>origin,()=>0,()=>null);
     const target=new THREE.Mesh();target.userData.spatialObjectId="cup";
     expect(controller.begin(target,[0,0,0],[0,0,0,1])).toBe(true);
-    controller.end(true);expect(end).toHaveBeenLastCalledWith(true);expect(place).not.toHaveBeenCalled();
+    controller.end(true);expect(end).toHaveBeenLastCalledWith(true);expect(execute).not.toHaveBeenCalled();
     controller.suspend();expect(end).toHaveBeenLastCalledWith(false);
     controller.dispose();
   });

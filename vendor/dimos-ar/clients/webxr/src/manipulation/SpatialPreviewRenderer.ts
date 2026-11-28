@@ -1,3 +1,4 @@
+import * as THREE from "three";
 import type { ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
 import type { ManipulationState } from "@dimos-ar-client/manipulation/ManipulationTypes";
 import { composePose, linkPoses } from "@dimos-ar-client/manipulation/ModelKinematics";
@@ -8,22 +9,52 @@ import { ManipulationModelRenderer } from "./ManipulationModelRenderer";
 /** Dedicated server preview; it never mutates the manual planning draft or ledger. */
 export class SpatialPreviewRenderer {
   private readonly model = new ManipulationModelRenderer();
+  private readonly fillInitialized = new WeakSet<THREE.Object3D>();
   readonly object = this.model.object;
-  get ready(): boolean { return !!this.model.model && this.model.model.links.length > 0 &&
-    this.model.previewMeshes.size > 0 && this.model.model.links.filter(link => link.bounds !== null).every(link => this.model.previewMeshes.has(link.name)) && !this.model.assetMessage; }
-  apply(state: ReadonlyFacts<ManipulationState> | null, joints: Readonly<Record<string,number>> | null, origin: ReadonlyFacts<ClientTrackingOrigin> | null, now: number): void {
-    this.object.visible = !!joints && !!origin;
-    if (!state?.model || !origin || !joints) return;
-    if (this.model.model?.revision !== state.model.revision) this.model.rebuild(state.model);
-    this.model.tick(now,true);
-    const poses = linkPoses(state.model,joints);
-    const root = state.root_pose ?? {position:[0,0,0] as [number,number,number],orientation:[0,0,0,1] as [number,number,number,number]};
-    for (const [name,mesh] of this.model.previewMeshes) {
-      const pose = poses[name]; mesh.visible = !!pose; if (!pose) continue;
-      const transformed = clientTrackingToWebxrPose(mapToClientTrackingPose(composePose(root,pose),origin));
-      mesh.position.fromArray(transformed.position); mesh.quaternion.fromArray(transformed.orientation);
-    }
-    for (const mesh of this.model.ghosts.values()) mesh.visible=false;
+  ready = false;
+
+  constructor() {
+    this.object.name = "SpatialPreview";
+    this.object.visible = false;
   }
-  dispose(): void {this.model.dispose();}
+
+  apply(
+    state: ReadonlyFacts<ManipulationState> | null,
+    joints: Readonly<Record<string, number>> | null,
+    origin: ReadonlyFacts<ClientTrackingOrigin> | null,
+    now: number,
+  ): void {
+    this.ready = false;
+    this.object.visible = false;
+    const model = state?.model;
+    const active = !!model && !!origin;
+    if (active && this.model.model?.revision !== model.revision) this.model.rebuild(model);
+    this.model.tick(now, active);
+    if (!active || !joints || !this.model.previewMeshes.size || this.model.assetMessage ||
+        model.links.some(link => link.bounds !== null && !this.model.previewMeshes.has(link.name))) return;
+
+    const poses = linkPoses(model, joints);
+    const root = state.root_pose ?? { position: [0, 0, 0], orientation: [0, 0, 0, 1] };
+    for (const [name, mesh] of this.model.previewMeshes) {
+      this.initializeFillOpacity(mesh);
+      const transformed = clientTrackingToWebxrPose(mapToClientTrackingPose(composePose(root, poses[name]), origin));
+      mesh.position.fromArray(transformed.position);
+      mesh.quaternion.fromArray(transformed.orientation);
+      mesh.visible = true;
+    }
+    for (const mesh of this.model.ghosts.values()) mesh.visible = false;
+    this.object.visible = this.ready = true;
+  }
+
+  private initializeFillOpacity(mesh: THREE.Object3D): void {
+    if (this.fillInitialized.has(mesh)) return;
+    this.fillInitialized.add(mesh);
+    mesh.traverse(part => {
+      if (!(part instanceof THREE.Mesh) || part.userData.armOutline || part.geometry.hasAttribute("armAlpha")) return;
+      const count = part.geometry.getAttribute("position").count;
+      part.geometry.setAttribute("armAlpha", new THREE.Float32BufferAttribute(new Float32Array(count).fill(1), 1));
+    });
+  }
+
+  dispose(): void { this.model.dispose(); }
 }

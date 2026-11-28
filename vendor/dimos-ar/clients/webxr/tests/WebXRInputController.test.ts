@@ -7,7 +7,7 @@ import * as xb from "xrblocks";
 import { WebXRInputController } from "../src/input/WebXRInputController";
 
 function fixture() {
-  const client = { manipulation: { end: vi.fn(), interrupt: vi.fn(), action: vi.fn() }, loseInput: vi.fn(), emergencyStop: vi.fn() };
+  const client = { spatial: { owns: vi.fn(() => false), suspend: vi.fn() }, manipulation: { end: vi.fn(), interrupt: vi.fn(), action: vi.fn() }, loseInput: vi.fn(), emergencyStop: vi.fn() };
   const controller = new WebXRInputController(client as never, new THREE.Group(), {
     tracking: () => true, session: () => ({ visibilityState: "visible" }) as XRSession,
   });
@@ -70,6 +70,7 @@ it("lets Stop interrupt a different hand capture before dispatching the stop act
   expect(f.controller.gestures.owner).toBeNull();
   expect(f.client.manipulation.interrupt).not.toHaveBeenCalled();
   expect(f.client.manipulation.action).toHaveBeenCalledWith("stop");
+  expect(f.client.spatial.suspend).toHaveBeenCalledOnce();
   expect(f.client.emergencyStop).not.toHaveBeenCalled();
   f.controller.dispose();
 });
@@ -93,6 +94,36 @@ it("lets the other hand toggle the gripper without ending the owner's drag", () 
   expect(f.controller.gestures.owner).toBe(owner);
   expect(f.controller.gestures.manipulationHold).toBe(owner);
   expect(f.client.manipulation.end).not.toHaveBeenCalled();
+  f.controller.dispose();
+});
+
+it("retargets a box's laser capture to the staged duplicate on press", () => {
+  const f = fixture();
+  f.internal.mainMenu.isEmergencyTarget = () => false;
+  f.internal.canInteract = () => true;
+  const source = new THREE.Group();
+  source.userData.id = 1;
+  const observed = new THREE.Mesh(), draft = new THREE.Mesh();
+  const point = new THREE.Vector3(0.01, 0.02, 0.03);
+  const begin = vi.fn(() => true);
+  Object.assign(f.client, {
+    navigation: { marker: { object: new THREE.Group() } },
+    spatial: { owns: (target: THREE.Object3D) => target === observed, begin, grabbedTarget: draft, hover: vi.fn(), end: vi.fn() },
+  });
+  const { interaction } = f.internal;
+  interaction.capture = vi.fn();
+  interaction.retargetCapture = vi.fn();
+  interaction.updateCapturedEndpoints = vi.fn();
+  interaction.direct.capture = vi.fn();
+  interaction.hit.mockReturnValue({ object: observed, point });
+
+  f.controller.onSelectStart({ target: source });
+
+  expect(interaction.capture).toHaveBeenCalledWith(source, observed, point);
+  expect(interaction.retargetCapture).toHaveBeenCalledWith(source, draft);
+  expect(begin.mock.invocationCallOrder[0]).toBeLessThan(interaction.retargetCapture.mock.invocationCallOrder[0]);
+  expect(interaction.retargetCapture.mock.invocationCallOrder[0]).toBeLessThan(interaction.updateCapturedEndpoints.mock.invocationCallOrder[0]);
+  expect(f.controller.gestures.spatialHold).toBe(source);
   f.controller.dispose();
 });
 
@@ -184,5 +215,31 @@ it("admits an Agent-mode marker takeover while keeping floor placement and arm c
   expect(client.holdNavigation).toHaveBeenCalledWith([0,0,0], [0,0,-1], [], true, expect.any(String));
   client.navigationMarkerEnabled = () => false;
   expect(f.internal.canInteract(source, sphere, new THREE.Vector3(0,0,-1))).toBe(false);
+  f.controller.dispose();
+});
+
+
+it("retires only a spatial grip when the other hand selects the original box", () => {
+  const f = fixture();
+  const owner = new THREE.Group(), other = new THREE.Group();
+  owner.userData.id = 1; other.userData.id = 2;
+  f.controller.gestures.authorize(owner, {});
+  f.controller.gestures.begin({ kind: "spatial", source: owner });
+  f.internal.mainMenu.isEmergencyTarget = () => false;
+  f.internal.canInteract = () => true;
+  f.internal.interaction.releaseCapture = vi.fn();
+  f.internal.interaction.direct.releaseCapture = vi.fn();
+  const reset = new THREE.Mesh();
+  f.internal.interaction.hit.mockReturnValue({object: reset, point: new THREE.Vector3()});
+  const resetBox = vi.fn();
+  Object.assign(f.client, {spatial: {isResetTarget: (target: THREE.Object3D) => target === reset, resetBox, hover: vi.fn()}});
+  f.controller.onSelectStart({target: other});
+  f.controller.onSelectEnd({target: other});
+  f.controller.onSelectEnd({target: owner});
+  expect(resetBox).toHaveBeenCalledOnce();
+  expect(f.internal.interaction.releaseCapture).toHaveBeenCalledWith(owner);
+  expect(f.internal.interaction.direct.releaseCapture).toHaveBeenCalledWith(owner);
+  expect(f.controller.gestures.spatialHold).toBeNull();
+  expect(f.client.loseInput).not.toHaveBeenCalled();
   f.controller.dispose();
 });

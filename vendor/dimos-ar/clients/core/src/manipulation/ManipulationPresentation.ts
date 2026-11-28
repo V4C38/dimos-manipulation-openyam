@@ -81,15 +81,19 @@ export interface ManipulationFacts {
   dragging: boolean;
   planning: boolean;
   executing: boolean;
+  motionExecuting?: boolean;
   resetting: boolean;
   stopped: boolean;
   stopConfirmed: boolean;
+  resumeRequestAvailable?: boolean;
   pendingControl: boolean;
   following: boolean;
   followingSettled?: boolean;
   rejection: boolean;
   status: string;
   runtimeMessage?: string | null;
+  blockedReason?: string;
+  waitingForRelease?: boolean;
   readOnly?: boolean;
   finishing?: boolean;
 }
@@ -109,10 +113,14 @@ export function deriveManipulationSnapshot(
   const hasDraft = facts.targetOffset || facts.gripperDraft;
   let activity = "Idle";
   if (facts.readOnly) activity = "Recording";
-  else if (!facts.fresh) activity = "No feedback";
   else if (facts.stopped) activity = "Stopped";
+  else if (!facts.fresh) activity = "No feedback";
   else if (facts.resetting) activity = "Resetting";
+  else if (facts.motionExecuting) activity = "Executing";
   else if (facts.executing) activity = "Moving";
+  else if (facts.blockedReason) activity = facts.blockedReason;
+  else if (facts.waitingForRelease) activity = "Waiting for target release";
+  else if (facts.planning) activity = "Planning";
   else if (facts.rejection) activity = shortManipulationStatus(facts.status);
   else if (facts.followingSettled) activity = "Idle";
   else if (facts.runtimeMessage)
@@ -135,7 +143,8 @@ export function deriveManipulationSnapshot(
     canReset: ready,
     canManipulate,
     canStop: !facts.readOnly && !facts.stopped,
-    canResume: !facts.readOnly && facts.stopped && facts.fresh && facts.stopConfirmed,
+    canResume: !facts.readOnly && facts.stopped &&
+      (facts.resumeRequestAvailable ?? (facts.fresh && facts.stopConfirmed)),
   });
 }
 
@@ -403,6 +412,7 @@ export const END_EFFECTOR_STATUS_STYLE = {
 
 export interface EndEffectorStatusInput {
   blocked: boolean;
+  blockedLabel?: string;
   fresh: boolean;
   stopped: boolean;
   moving: boolean;
@@ -413,7 +423,7 @@ function notification(input: EndEffectorStatusInput): ClientNotification | null 
   if (!input.fresh) return { key: "feedback", text: "No feedback", tone: "warning", glyph: "warning" };
   if (input.stopped) return null;
   if (input.moving) return { key: "moving", text: "Executing", tone: "neutral", glyph: "busy" };
-  if (input.blocked) return { key: "in-use", text: "Arm in use", tone: "neutral", glyph: "stop" };
+  if (input.blocked) return { key: "blocked", text: input.blockedLabel ?? "Executing", tone: "neutral", glyph: "stop" };
   if (input.rejection) return { key: `ik:${input.rejection.message}`, text: input.rejection.message,
     tone: "warning", glyph: "warning" };
   return null;

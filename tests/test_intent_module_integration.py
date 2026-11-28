@@ -1,6 +1,9 @@
 """Admission crosses the live module's agent/native reservation and stream ports."""
 
+from dataclasses import replace
 import json
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,13 +11,16 @@ import numpy as np
 import pytest
 
 from openyam_coordinator_agentic.intent_module import ManipulationIntentModule
-from openyam_coordinator_agentic.manipulation_intent import PublicationNotStarted
+from openyam_coordinator_agentic.manipulation_intent import HeldObject, PublicationNotStarted
 
 
 @pytest.fixture
 def intent_module(monkeypatch):
     module = ManipulationIntentModule()
-    module._task_runtime = SimpleNamespace(ar_task_reserve=Mock(), ar_task_retire=Mock())
+    module._task_runtime = SimpleNamespace(
+        ar_task_reserve=Mock(), ar_task_retire=Mock(),
+        ar_reconcile_empty_payload=Mock(return_value=False),
+    )
     module._task_agent = SimpleNamespace(ar_agent_reserve_task=Mock(), ar_agent_release_task=Mock())
     module._spatial_presenter = SimpleNamespace(ar_publish_spatial_task=Mock())
     published = []
@@ -70,6 +76,51 @@ def test_actual_intent_rpc_reserves_once_and_publishes_only_immutable_reference(
     assert module.ledger.resolve(accepted["task_id"]).native_destination[0][3] == 0
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_heartbeat_retires_the_task_and_releases_agent_slot(intent_module, expired):
+    from dataclasses import replace
+
+    module, _ = intent_module
+    staged, admission = _admission()
+    task_id = module.ar_spatial_admit(staged, admission)["task_id"]
+    gateway = module._gateways[task_id]
+    module._task_runtime.ar_task_heartbeat = Mock(return_value=False)
+    if expired:
+        gateway.context = replace(gateway.context, deadline=time.monotonic() - 1)
+
+    module.ar_spatial_heartbeat("xr-a", "epoch", time.monotonic() + 5)
+
+    progress = module.ledger.snapshot()[0]
+    assert progress.outcome == "cancelled"
+    assert not progress.uncertain
+    assert module.ar_spatial_quiescent()
+    module._task_runtime.ar_task_retire.assert_called_once_with(gateway.context)
+    module._task_agent.ar_agent_release_task.assert_called_once_with(task_id)
+
+
+@pytest.mark.parametrize(("held", "empty"), [(False, False), (True, False), (True, True)])
+def test_confirmed_native_resume_reconciles_only_verified_uncertainty(intent_module, held, empty):
+    module, _ = intent_module
+    staged, admission = _admission()
+    task_id = module.ar_spatial_admit(staged, admission)["task_id"]
+    module._gateways[task_id].retire()
+    module.ledger.finish(task_id, "failed", "Effect status unknown", uncertain=True)
+    if held:
+        intent = module.ledger.resolve(task_id)
+        module._held = replace(HeldObject.after_closure(intent, np.eye(4), 1), state="uncertain")
+    module._task_runtime.ar_reconcile_empty_payload.return_value = empty
+
+    module.ar_spatial_resolve_stopped_motion()
+
+    assert module.ledger.snapshot()[0].uncertain is (held and not empty)
+    if held and not empty:
+        assert module._held is not None
+    else:
+        assert module._held is None
+        next_task = module.ar_spatial_admit({**staged, "target_revision": 2}, admission)
+        assert next_task["status"] == "accepted"
+
+
 def test_actual_failed_publication_releases_agent_and_native_but_does_not_reconsume(
     intent_module,
     monkeypatch,
@@ -113,3 +164,27 @@ def test_ambiguous_stream_failure_keeps_reservations_and_same_consumed_task(
     assert state.outcome == "delivery_uncertain" and state.uncertain
     staged["target_revision"] = 2
     assert module.ar_spatial_admit(staged, admission)["status"] == "busy"
+
+def test_manual_execute_dispatches_the_fenced_workflow_once_without_agent_input(intent_module):
+    from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+
+    module, published = intent_module
+    finished = threading.Event()
+    module._task_runtime.ar_task_retire.side_effect = lambda context: finished.set()
+    run = Mock(return_value=(WorkflowOutcome.ok("Placed"), None))
+    module._task_workflow = SimpleNamespace(run_accepted_intent=run)
+    staged, admission = _admission()
+    admission["mode"] = "manual"
+
+    accepted = module.ar_spatial_admit(staged, admission)
+    assert accepted["status"] == "accepted"
+    assert finished.wait(2)
+    assert module.ar_spatial_admit(staged, admission) == accepted
+    run.assert_called_once()
+    intent, context, held = run.call_args.args
+    assert held is None
+    assert intent.task_id == context.task_id == accepted["task_id"]
+    assert module.ar_spatial_admission_status("epoch", "observed-a", 1)["outcome"] == "completed"
+    module._task_runtime.ar_task_reserve.assert_called_once()
+    module._task_agent.ar_agent_reserve_task.assert_not_called()
+    assert published == []

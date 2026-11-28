@@ -250,6 +250,10 @@ it("uses one contextual emergency control below a narrower Stop and includes the
   expect(emergency.enabled).toBe(true);
   applyRenderer(r, { state: { ...state, stopped: true, stop_confirmed: false }, now: 1.2 });
   expect(emergency.enabled).toBe(false);
+  applyRenderer(r, { state: { ...state, available: false, stopped: true }, fresh: false,
+    snapshot: { canResume: true }, now: 1.3 });
+  expect(emergency.enabled).toBe(true);
+  expect(emergency.text).toBe("Resume operation");
   r.dispose();
 });
 

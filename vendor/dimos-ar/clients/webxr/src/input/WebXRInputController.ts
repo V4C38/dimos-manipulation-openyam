@@ -6,6 +6,7 @@ import * as xb from "xrblocks";
 
 import { reportDiagnostic } from "../diagnostics/Diagnostics";
 import type { WebXRManipulationController } from "../manipulation/WebXRManipulationController";
+import type { WebXRSpatialController } from "../manipulation/WebXRSpatialController";
 import type { WebXRNavigationController } from "../navigation/WebXRNavigationController";
 import type { WebXRRobotPresenter } from "../presentation/WebXRRobotPresenter";
 import type { WebXRUIPresenter } from "../presentation/WebXRUIPresenter";
@@ -17,6 +18,8 @@ import type { JoystickAxes } from "@dimos-ar-client/navigation/NavigationCommand
 
 import type { ScrollableTextView } from "../presentation/TextViews";
 import { MainMenuView } from "../presentation/MainMenuView";
+import type { SpatialScanStatus } from "@dimos-ar-client/spatial/SpatialController";
+import type { WorkbenchCameraMarker } from "../presentation/WorkbenchCameraMarker";
 
 import { WebXRNavigationMap, type NavigationMapPorts } from "../navigation/WebXRNavigationMap";
 import { InteractionSoundController } from "../presentation/InteractionSoundController";
@@ -28,7 +31,9 @@ import { worldMarkerHover } from "@dimos-ar-client/presentation/WorldPresentatio
 
 /** Platform input depends on commands and the facts it presents, never the composition root. */
 export interface WebXRInputPorts {
-  spatial?: { owns(target: THREE.Object3D): boolean; begin(target: THREE.Object3D, position: Vec3, orientation: [number,number,number,number]): boolean; hold(position: Vec3, orientation: [number,number,number,number]): void; end(normal: boolean): void };
+  workbenchCamera?: Pick<WorkbenchCameraMarker, "markerTarget" | "panelHoverTarget" | "touchTargets" | "ownsTarget" | "canInteract" | "setActivationGuard" |
+    "hover" | "toggleSelection" | "beginPanel" | "holdPanel" | "endPanel">;
+  spatial?: Pick<WebXRSpatialController, "owns" | "canInteract" | "begin" | "hold" | "end" | "hover" | "grabbedTarget" | "resetBox" | "isResetTarget" | "suspend">;
   manipulation: Pick<WebXRManipulationController, "owns" | "action" | "begin" | "beginPanel" | "hold"> & {
     interaction: Pick<WebXRManipulationController["interaction"], "dragging" | "retainingFeedback" | "setSpeedScale" | "speedScale">;
     renderer: Pick<WebXRManipulationController["renderer"],
@@ -47,7 +52,12 @@ export interface WebXRInputPorts {
     "dismissAlignmentReview" | "restartLocalization">;
   speech: Pick<AgentDraftSession, "snapshot" | "beginRecording" | "setDraft" | "submitTyped">;
   originStore: { readonly hasTrackingOrigin: boolean; readonly T_map_tracking?: { readonly shared_frame_id: string; readonly odom_reference_id: string; readonly orientation: readonly number[] } | null };
-  session: { view(): { capabilities: { navigation: { available: boolean } } | null } };
+  session: {
+    view(): { capabilities: { navigation: { available: boolean } } | null };
+    readonly spatialScanAvailable?: boolean;
+    readonly spatial?: { readonly scanStatus: SpatialScanStatus };
+    scanObjects?(): void;
+  };
   joystick: { loseInput(): void };
   navigationMapPorts?: NavigationMapPorts;
   navigationMapAvailable?(): boolean;
@@ -65,17 +75,20 @@ export interface WebXRInputPorts {
   aimNavigation(from: Vec3, direction: Vec3, planes: readonly FloorPlane[], sourceId?: string): void;
   loseInput(completeDictation?: boolean): void;
   emergencyStop(): void;
+  resumeOperation(): void;
   cancelNavigation(): void;
 }
 
 type InputSource = xb.SelectEvent["target"];
 type PrimaryGesture =
   | { kind: "navigationMap"; source: InputSource; target: THREE.Object3D; direct: boolean }
+  | { kind: "mapControl"; source: InputSource }
   | { kind: "navigation"; source: InputSource; fromMarker: boolean }
   | { kind: "spatial"; source: InputSource }
   | { kind: "arm"; source: InputSource }
   | { kind: "armPanel"; source: InputSource; grip: boolean }
   | { kind: "panel"; source: InputSource; grip: boolean }
+  | { kind: "workbenchPanel"; source: InputSource }
   | { kind: "slider"; source: InputSource; object: THREE.Object3D; drag: xb.FreestandingSlider }
   | { kind: "scroll"; source: InputSource; view: ScrollableTextView; startY: number; offset: number; bar: boolean }
   | { kind: "ui"; source: InputSource };
@@ -87,9 +100,11 @@ type TouchContact = { object: THREE.Mesh; point: THREE.Vector3; distance: number
 export class WebXRInputSession {
   private primary: PrimaryGesture | null = null;
   get navigationMapHold() { return this.primary?.kind === "navigationMap" ? this.primary : null; }
+  get mapControlHold() { return this.primary?.kind === "mapControl" ? this.primary.source : null; }
   get worldHold() { return this.primary?.kind === "navigation" ? this.primary.source : null; }
   get holdFromMarker() { return this.primary?.kind === "navigation" && this.primary.fromMarker; }
   get panelHold() { return this.primary?.kind === "panel" ? this.primary.source : null; }
+  get workbenchPanelHold() { return this.primary?.kind === "workbenchPanel" ? this.primary.source : null; }
   get panelGrip() { return this.primary?.kind === "panel" && this.primary.grip; }
   get spatialHold() { return this.primary?.kind === "spatial" ? this.primary.source : null; }
   get manipulationHold() { return this.primary?.kind === "arm" || this.primary?.kind === "armPanel" ? this.primary.source : null; }
@@ -98,7 +113,7 @@ export class WebXRInputSession {
   get speedDrag() { return this.primary?.kind === "slider" ? this.primary.drag : null; }
   get scrollHold() { return this.primary?.kind === "scroll" ? this.primary : null; }
   get hasActiveGesture() { return this.primary !== null; }
-  get uiGrab() { return !!this.primary && ["ui", "slider", "scroll", "panel", "navigationMap"].includes(this.primary.kind); }
+  get uiGrab() { return !!this.primary && ["ui", "slider", "scroll", "panel", "workbenchPanel", "navigationMap"].includes(this.primary.kind); }
   private secondaryPressed = false;
   private readonly pressEdges = new ManipulationPressEdges();
   private readonly manipulationCapture = new ManipulationInputCapture();
@@ -123,6 +138,11 @@ export class WebXRInputSession {
   transferMap(source: InputSource, target: THREE.Object3D, direct: boolean): void {
     this.capture.transfer(source);
     this.primary = { kind: "navigationMap", source, target, direct };
+  }
+  cancelSpatial(): void {
+    if (this.primary?.kind !== "spatial") return;
+    this.primary = null;
+    this.capture.cancel();
   }
   cancelNavigation(): void {
     if (this.primary?.kind !== "navigation") return;
@@ -188,7 +208,8 @@ export class PanelInputPresenter {
   private palmOpened = false;
   private session: XRSession | null = null;
   constructor(private readonly ui: WebXRInputPorts["ui"], private readonly menu: () => MainMenuView | null,
-    private readonly holdingPanel: () => boolean, private readonly captured: () => boolean) {}
+    private readonly holdingPanel: () => boolean, private readonly captured: () => boolean,
+    private readonly holdingMap: () => boolean = () => false) {}
   detachAnchor(): void { this.menuAnchor.detach(); this.palmOpened = false; }
   offsetForNavigationMapResize(deltaRadius: number): void {
     const menu = this.menu();
@@ -240,7 +261,7 @@ export class PanelInputPresenter {
       if (!this.holdingPanel()) this.setupPlacement.update(this.menu()!.panel, new THREE.Vector3(p.x, p.y, p.z), new THREE.Quaternion(q.x, q.y, q.z, q.w), deltaS, setupOpening);
     } else {
       if (visible && !this.menuWasVisible && !this.menuAnchor.source) this.placeMenuInFront(p, q);
-      if (visible && this.menuAnchor.source && !this.holdingPanel()) {
+      if (visible && this.menuAnchor.source && !this.holdingPanel() && !this.holdingMap()) {
         const pose = this.anchorPose(this.menuAnchor.source, frame, reference);
         if (pose && this.menu()) this.menuAnchor.update(pose.position, new THREE.Vector3(p.x, p.y, p.z), this.menu()!.panel, deltaS, pose.orientation);
       }
@@ -324,6 +345,7 @@ export class WebXRInputController {
   private detectedSurfaces: FloorPlane[] = [];
   private readonly placementBlocker = new THREE.Object3D();
   private touchDispatch = false;
+  private readonly retiredSpatialPresses = new WeakSet<InputSource>();
   private readonly handStyle = new WebXRHandStyle();
   private readonly navigationFloor = new THREE.Mesh(
     new THREE.PlaneGeometry(40, 40),
@@ -350,7 +372,8 @@ export class WebXRInputController {
       tracking(): boolean;
       microphone?: BrowserMicrophonePermission;
     }) {
-    this.panels = new PanelInputPresenter(client.ui, () => this.mainMenu, () => this.gestures.panelHold !== null, () => this.gestures.owner !== null);
+    this.panels = new PanelInputPresenter(client.ui, () => this.mainMenu, () => this.gestures.panelHold !== null, () => this.gestures.owner !== null,
+      () => this.gestures.navigationMapHold !== null || this.gestures.mapControlHold !== null);
   }
 
   setEnabled(enabled: boolean): void { this.interaction?.setEnabled(enabled); }
@@ -387,8 +410,16 @@ export class WebXRInputController {
     registerRayTarget(this.navigationFloor);
     markRayAmbient(this.navigationFloor);
     this.scene.add(this.navigationFloor);
+    const canActivateControl = (id: number, target: THREE.Object3D) =>
+      (this.touchDispatch || !this.input.controllers.some(source => source.userData.id === id && this.gestures.ownsTouch(source))) &&
+      this.gestures.activate(id, target);
+    client.workbenchCamera?.setActivationGuard((id, target) => {
+      if (!canActivateControl(id, target)) return false;
+      this.sound.play("activate");
+      return true;
+    });
     this.mainMenu = new MainMenuView({
-      canActivate: (id, target) => (this.touchDispatch || !this.input.controllers.some(source => source.userData.id === id && this.gestures.ownsTouch(source))) && this.gestures.activate(id, target),
+      canActivate: canActivateControl,
       onSetup: () => client.ui.nextSetup(),
       onBack: () => client.ui.previousSetup(),
       onRetry: () => client.ui.retryConnection(),
@@ -411,11 +442,12 @@ export class WebXRInputController {
       onLocalize: () => client.ui.restartLocalization(),
       onRealign: () => client.realign(),
       onEstop: () => {
-        if (client.ui.snapshot().resumeOperation) client.manipulation.action("resume");
+        if (client.ui.snapshot().resumeOperation) client.resumeOperation();
         else client.emergencyStop();
       },
       onAgentText: text => client.speech.submitTyped(text),
       onDraft: text => client.speech.setDraft(text),
+      onScanObjects: () => client.session.scanObjects?.(),
       onSound: () => this.sound.toggle(), soundEnabled: () => this.sound.enabled,
       onActivate: () => this.sound.play("activate"),
     });
@@ -430,7 +462,7 @@ export class WebXRInputController {
       captured: controller => this.mapSecondHand?.source === controller ||
         this.gestures.owner === controller && this.gestures.hasActiveGesture,
       unobstructed: (object, origin, point) => {
-        if (this.mainMenu?.ownsTarget(object) || this.map?.owns(object)) return true;
+        if (this.mainMenu?.ownsTarget(object) || this.map?.owns(object) || this.client.workbenchCamera?.ownsTarget(object)) return true;
         const direction = point.clone().sub(origin).normalize();
         const hit = navigationSurfaceHits(origin.toArray() as [number, number, number], direction.toArray() as [number, number, number], this.detectedSurfaces, this.client.robot.floorWorldY() ?? 0)[0];
         return !hit || new THREE.Vector3(...hit.position).distanceTo(origin) + 0.02 >= point.distanceTo(origin);
@@ -442,7 +474,9 @@ export class WebXRInputController {
     if (!this.session) return;
     const { position: p, orientation: q } = viewer.transform;
     const snap = this.panels.update(this.session, frame, reference, p, q, deltaS);
-    this.mainMenu?.apply(snap, this.client.speech.snapshot(), this.trackingState.microphone);
+    const session = this.client.session;
+    this.mainMenu?.apply(snap, this.client.speech.snapshot(), this.trackingState.microphone,
+      session.spatialScanAvailable ? session.spatial?.scanStatus : undefined);
     this.mainMenu?.updateCameraPreview(this.client.cameraPreview(), deltaS);
     if (this.map && this.mainMenu) {
       const selected = this.client.isRobotSelected();
@@ -510,6 +544,20 @@ export class WebXRInputController {
       return hit && this.canInteract(controller, hit.object, hit.point) ? hit.object : undefined;
     });
     const hoverTargets = this.interaction.hoverTargets(this.client.robot.collider);
+    const spatial = this.client.spatial;
+    if (spatial) {
+      spatial.hover(this.interaction.hoverTargets(undefined,
+        (controller, target, point) => spatial.owns(target) && this.canInteract(controller, target, point, true)));
+    }
+    const camera = this.client.workbenchCamera;
+    if (camera) {
+      const panelHovered = this.interaction.hoveringButton(camera.panelHoverTarget) ||
+        camera.touchTargets.some(target => this.interaction.hoveringButton(target));
+      camera.hover(this.interaction.hoverTargets(camera.markerTarget), panelHovered, deltaS);
+      const source = this.gestures.workbenchPanelHold;
+      if (source) camera.holdPanel(source.getWorldPosition(new THREE.Vector3()).toArray(),
+        source.getWorldQuaternion(new THREE.Quaternion()).toArray(), deltaS, this.panelRay(source));
+    }
     const manipulationHovered = actionableHits.find(hit => hit && this.client.manipulation.owns(hit));
     this.client.manipulation.renderer.hoveredLink = manipulationHovered?.userData.manipulationLink ?? null;
     this.client.manipulation.renderer.hoveredAction = manipulationHovered?.userData.manipulationAction ?? null;
@@ -569,7 +617,8 @@ export class WebXRInputController {
     }
     if (this.gestures.spatialHold) {
       const source = this.gestures.spatialHold;
-      this.client.spatial?.hold(source.getWorldPosition(new THREE.Vector3()).toArray() as Vec3, source.getWorldQuaternion(new THREE.Quaternion()).toArray() as [number,number,number,number]);
+      if (!this.client.spatial?.grabbedTarget) this.retireSpatialGrip(source);
+      else this.client.spatial.hold(source.getWorldPosition(new THREE.Vector3()).toArray() as Vec3, source.getWorldQuaternion(new THREE.Quaternion()).toArray() as [number,number,number,number]);
     }
     if (this.gestures.manipulationHold) {
       const source = this.gestures.manipulationHold;
@@ -587,6 +636,7 @@ export class WebXRInputController {
     this.interaction.updateCapturedEndpoints();
     const touchTargets: THREE.Mesh[] = [];
     this.mainMenu?.panel.traverse(object => { if (object instanceof THREE.Mesh && object.userData.touchButton) touchTargets.push(object); });
+    touchTargets.push(...(this.client.workbenchCamera?.touchTargets ?? []));
     for (const source of this.input.controllers) {
       const tip = source.visible && source.userData.connected === true ? this.interaction.direct.indexTip(source) : null;
       if (!this.gestures.ownsTouch(source) && source.userData.selected === true) continue;
@@ -603,14 +653,23 @@ export class WebXRInputController {
     return id;
   }
 
-  private canInteract(controller: xb.SelectEvent["target"], object: THREE.Object3D, point: THREE.Vector3): boolean {
+  private canInteract(controller: xb.SelectEvent["target"], object: THREE.Object3D, point: THREE.Vector3, spatialHover = false): boolean {
     if (!this.tracking) return false;
+    if (object.userData.manipulationAction === "resume") {
+      return this.client.manipulation.owns(object) && object.userData.interactionEnabled !== false;
+    }
+    if (object.userData.resumeOperation === true && this.mainMenu?.ownsTarget(object)) {
+      return this.mainMenu.canInteract(object, point);
+    }
     const secondaryMap = this.gestures.navigationMapHold && this.gestures.owner !== controller &&
       this.map?.owns(object);
     const secondaryGripper = this.gestures.manipulationHold && this.gestures.manipulationHold !== controller && !!controller.inputSource?.hand && object.userData.manipulationAction === "gripper";
-    if (this.gestures.owner && this.gestures.owner !== controller && !secondaryGripper && !secondaryMap && !["estop", "stop"].includes(object.userData.manipulationAction) && !this.mainMenu?.isEmergencyTarget(object) && !(object === this.navigationFloor && this.client.isRobotSelected())) return false;
+    const secondaryBoxReset = this.gestures.spatialHold && this.gestures.spatialHold !== controller &&
+      this.client.spatial?.isResetTarget(object);
+    if (this.gestures.owner && this.gestures.owner !== controller && !secondaryGripper && !secondaryMap && !secondaryBoxReset && !["estop", "stop"].includes(object.userData.manipulationAction) && !this.mainMenu?.isEmergencyTarget(object) && !(object === this.navigationFloor && this.client.isRobotSelected())) return false;
     if (this.mainMenu?.ownsTarget(object)) return this.mainMenu.canInteract(object, point);
     if (this.map?.owns(object)) return this.map.canInteract(object, point);
+    if (this.client.workbenchCamera?.ownsTarget(object)) return this.client.workbenchCamera.canInteract(object);
     if (object !== this.navigationFloor) {
       const origin = controller.getWorldPosition(new THREE.Vector3());
       const direction = point.clone().sub(origin).normalize();
@@ -622,7 +681,7 @@ export class WebXRInputController {
     if (!this.client.originStore.hasTrackingOrigin) return false;
     if (isDescendant(object, this.client.navigation.marker.object)) return this.markerControlsEnabled() && object.userData.rayDisabled !== true;
     if (object === this.navigationFloor) return this.client.navigationControlsEnabled() && this.client.isRobotSelected() && point.distanceTo(controller.getWorldPosition(new THREE.Vector3())) <= FLOOR_AIM_RANGE_M;
-    if (this.client.spatial?.owns(object)) return object.userData.rayDisabled !== true;
+    if (this.client.spatial?.owns(object)) return this.client.spatial.canInteract(object, spatialHover);
     if (this.client.manipulation.owns(object)) return this.client.controlsEnabled() && object.userData.interactionEnabled !== false;
     return isDescendant(object, this.client.navigation.marker.object) && object.userData.rayDisabled !== true;
   }
@@ -655,9 +714,14 @@ export class WebXRInputController {
       return;
     }
     if (!hit || !this.canInteract(event.target, hit.object, hit.point)) return;
+    if (hit.object.userData.manipulationAction === "resume") {
+      this.client.resumeOperation();
+      return;
+    }
     if (hit.object.userData.manipulationAction === "stop") {
       this.clearInput("stop");
       this.client.manipulation.action("stop");
+      this.client.spatial?.suspend();
       return;
     }
     if (hit.object.userData.manipulationAction === "gripper" && this.gestures.manipulationHold &&
@@ -665,6 +729,12 @@ export class WebXRInputController {
       if (this.gestures.pressGripper(event.target, this.navigationSourceId(event.target))) {
         this.client.manipulation.action("gripper");
       }
+      return;
+    }
+    const spatialGrab = this.gestures.spatialHold;
+    if (spatialGrab && spatialGrab !== event.target && this.client.spatial?.isResetTarget(hit.object)) {
+      this.retiredSpatialPresses.add(event.target);
+      this.retireSpatialGrip(spatialGrab);
       return;
     }
     if (!this.gestures.authorize(event.target, hit?.object)) return;
@@ -685,9 +755,33 @@ export class WebXRInputController {
       } else this.clearInput("cancelled");
       return;
     }
-    if (this.client.spatial?.owns(hit.object)) {
-      const started = this.client.spatial.begin(hit.object,event.target.getWorldPosition(new THREE.Vector3()).toArray() as Vec3,event.target.getWorldQuaternion(new THREE.Quaternion()).toArray() as [number,number,number,number]);
-      this.gestures.begin({kind: started ? "spatial" : "ui", source: event.target}); return;
+    const spatial = this.client.spatial;
+    if (spatial?.owns(hit.object)) {
+      const started = spatial.begin(
+        hit.object,
+        event.target.getWorldPosition(new THREE.Vector3()).toArray(),
+        event.target.getWorldQuaternion(new THREE.Quaternion()).toArray(),
+      );
+      this.gestures.begin({ kind: started ? "spatial" : "ui", source: event.target });
+      const grabbedTarget = spatial.grabbedTarget;
+      if (started && grabbedTarget) {
+        this.interaction.retargetCapture(event.target, grabbedTarget);
+        this.interaction.updateCapturedEndpoints();
+      }
+      return;
+    }
+    const camera = this.client.workbenchCamera;
+    if (camera?.ownsTarget(hit.object)) {
+      const source = event.target;
+      if (hit.object === camera.markerTarget) {
+        camera.toggleSelection();
+        this.gestures.begin({ kind: "ui", source });
+        return;
+      }
+      const moving = camera.beginPanel(hit.object, source.getWorldPosition(new THREE.Vector3()).toArray(),
+        source.getWorldQuaternion(new THREE.Quaternion()).toArray(), this.panelRay(source));
+      this.gestures.begin({ kind: moving ? "workbenchPanel" : "ui", source });
+      return;
     }
     if (hit.object.userData.manipulationSpeedSlider) {
       const thumb = hit.object.userData.sliderThumb as THREE.Object3D | undefined;
@@ -709,7 +803,15 @@ export class WebXRInputController {
       const action = hit.object.userData.manipulationAction;
       if (action) { this.client.manipulation.action(action); this.gestures.begin({ kind: "ui", source: event.target }); }
       else if (hit.object.userData.manipulationLink) { this.client.toggleRobotSelection(); this.gestures.begin({ kind: "ui", source: event.target }); }
-      else if (this.client.manipulation.begin(event.target.getWorldPosition(new THREE.Vector3()).toArray() as [number, number, number], event.target.getWorldQuaternion(new THREE.Quaternion()).toArray() as [number, number, number, number])) { this.gestures.begin({ kind: "arm", source: event.target }); this.gestures.beginArmCapture(this.navigationSourceId(event.target)); }
+      else {
+        if (this.client.manipulation.begin(
+          event.target.getWorldPosition(new THREE.Vector3()).toArray() as Vec3,
+          event.target.getWorldQuaternion(new THREE.Quaternion()).toArray() as [number, number, number, number],
+        )) {
+          this.gestures.begin({ kind: "arm", source: event.target });
+          this.gestures.beginArmCapture(this.navigationSourceId(event.target));
+        }
+      }
       return;
     }
     const ray = this.mainMenu?.ownsTarget(hit.object) ? this.panelRay(event.target) : this.gestureRay(event.target);
@@ -798,6 +900,7 @@ export class WebXRInputController {
   onSelectEnd(event: xb.SelectEvent): void {
     if (!this.touchDispatch) this.gestures.physicalPinch(event.target, false);
     this.gestures.observePress(this.navigationSourceId(event.target), false);
+    if (this.retiredSpatialPresses.delete(event.target)) return;
     if (this.gestures.releaseGripper(event.target, this.navigationSourceId(event.target))) {
       return;
     }
@@ -843,6 +946,21 @@ export class WebXRInputController {
   }
 
   private dispatchTouch(source: xb.SelectEvent["target"], contact: { object: THREE.Mesh; point: THREE.Vector3; distance: number }, start: boolean, cancelled: boolean): void {
+    if (this.map?.isPokeControl(contact.object)) {
+      const eligible = this.tracking && this.session?.visibilityState === "visible" &&
+        this.client.ui.menuOpen && this.client.isRobotSelected() && this.map.canInteract(contact.object, contact.point);
+      if (start) {
+        if (eligible && !this.gestures.owner && this.gestures.authorize(source, contact.object)) {
+          this.gestures.begin({ kind: "mapControl", source });
+        }
+      } else if (this.gestures.mapControlHold === source) {
+        if (!cancelled && eligible && this.gestures.activate(source.userData.id ?? -1, contact.object)) {
+          this.map.activateControl(contact.object, performance.now());
+        }
+        this.clearInput(cancelled || !eligible ? "cancelled" : "release");
+      }
+      return;
+    }
     if (contact.object.userData.manipulationAction === "gripper" && source.inputSource?.hand &&
         this.gestures.manipulationHold && this.gestures.manipulationHold !== source) {
       const id = this.navigationSourceId(source);
@@ -890,6 +1008,14 @@ export class WebXRInputController {
     return this.interaction.direct.ray(controller) ?? this.interaction.smoothedRay(controller);
   }
 
+  private retireSpatialGrip(source: InputSource): void {
+    this.retiredSpatialPresses.add(source);
+    this.client.spatial?.resetBox();
+    this.interaction.releaseCapture(source);
+    this.interaction.direct.releaseCapture(source);
+    this.gestures.cancelSpatial();
+  }
+
   private clearInput(reason: InputEndReason = "cancelled"): void {
     this.mapSecondHand = null;
     const abortMap = this.gestures.navigationMapHold !== null ||
@@ -900,6 +1026,7 @@ export class WebXRInputController {
         this.interaction?.direct.cancel();
         this.interaction?.releaseCaptures();
         this.mainMenu?.endManipulation();
+        this.client.workbenchCamera?.endPanel();
         if (abortMap) this.map?.abort(reason !== "release");
       },
       notifyDomain: complete => this.client.loseInput(complete),
@@ -911,6 +1038,8 @@ export class WebXRInputController {
     this.clearInput("suspend");
     this.map?.suspend();
     this.client.robot.setHovered(false);
+    this.client.spatial?.hover([]);
+    this.client.workbenchCamera?.hover([]);
     this.client.navigation.marker.setHovered(false);
     this.sound.setActive(false);
     this.navigationFloor.visible = false;

@@ -1,4 +1,5 @@
 import { SPATIAL_CLIENT_FEATURES } from "@dimos-ar-client/spatial/SpatialProtocol";
+import type { SpatialStatus } from "@dimos-ar-client/spatial/SpatialController";
 import { WebXRSpatialController } from "./manipulation/WebXRSpatialController";
 import { isSelectionEligible, isManualControlEnabled } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 import type { ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
@@ -28,6 +29,7 @@ import { navigationSurfaceHits, type FloorPlane } from "./input/WebXRInteraction
 import { WebXRARMarkerPresenter } from "./presentation/WebXRARMarkerPresenter";
 import { WebXRLidarRenderer } from "./sensors/WebXRLidarRenderer";
 import { WebXRRobotPresenter } from "./presentation/WebXRRobotPresenter";
+import { WorkbenchCameraMarker } from "./presentation/WorkbenchCameraMarker";
 import { WebXRRouteRenderer } from "./navigation/WebXRNavigationRenderer";
 import type { NavigationMapPorts } from "./navigation/WebXRNavigationMap";
 import { WebXRUIPresenter } from "./presentation/WebXRUIPresenter";
@@ -49,6 +51,7 @@ export interface DimOSWebXRClientDeps {
 export class DimOSWebXRClient {
   private readonly alignmentWarning = new AlignmentWarning();
   readonly notifications = new ViewerNotificationPresenter();
+  private lastSpatialStatus: Readonly<SpatialStatus> | null = null;
   private stopFeedbackRemaining = 0;
   private localizationBaseline: {origin: ClientTrackingOrigin; reference: string | undefined; hello: unknown} | null = null;
   readonly speech: AgentDraftSession;
@@ -57,6 +60,7 @@ export class DimOSWebXRClient {
   readonly originStore: ClientTrackingOriginStore;
   readonly ui: WebXRUIPresenter;
   readonly robot: WebXRRobotPresenter;
+  readonly workbenchCamera: WorkbenchCameraMarker;
   readonly lidar: WebXRLidarRenderer;
   readonly route: WebXRRouteRenderer;
   readonly previewRoute: WebXRRouteRenderer;
@@ -119,6 +123,11 @@ export class DimOSWebXRClient {
       isSelected: () => this.isRobotSelected(), select: () => this.setRobotSelected(true),
     });
     this.robot = new WebXRRobotPresenter();
+    this.workbenchCamera = new WorkbenchCameraMarker(
+      () => this.session.scanObjects(),
+      () => this.session.clearObjects(),
+      active => this.session.setWorkbenchDepthHover(active),
+    );
     this.lidar = new WebXRLidarRenderer();
     this.route = new WebXRRouteRenderer();
     this.previewRoute = new WebXRRouteRenderer();
@@ -146,6 +155,12 @@ export class DimOSWebXRClient {
       if (view.connection !== prev?.connection || view.lastError !== prev?.lastError) {
         reportDiagnostic("connection", { phase: view.connection, error: view.lastError });
       }
+      if (view.connection === "ready" && prev?.connection !== "ready") {
+        this.manipulation.resetPanel();
+        this.workbenchCamera.resetPanel();
+      } else if (prev?.connection === "ready" && view.connection !== "ready") {
+        this.workbenchCamera.hide();
+      }
       this.ui.onSessionView(view, prev, this.clock.now());
       if (view.connection !== "ready" && !this.manipulation.interaction.retainingFeedback) {
         this.loseInput();
@@ -158,9 +173,13 @@ export class DimOSWebXRClient {
     });
     this.unsubscribeOutbound = this.session.subscribeOutbound((message) => {
       this.alignmentWarning.observe(message);
-      if (message.type === "spatial_intent_result" || message.type === "spatial_task") {
+      if (message.type === "interaction_result" && message.status !== "accepted" &&
+          (message.request_id.startsWith("spatial-grab-") || message.request_id.startsWith("spatial-release-"))) {
         const status = this.session.spatial.status;
-        if (status) this.notifications.show({key: "spatial-task", text: status.text, tone: status.tone, glyph: status.glyph, priority: 75, durationS: status.terminal ? 6 : 30});
+        if (status?.text.startsWith("Could not move box:")) {
+          this.notifications.show({ key: "spatial-edit", text: status.text,
+            tone: status.tone, glyph: status.glyph, priority: 75, durationS: 6 });
+        }
       }
       if (message.type === "localization_context" && message.rebase) {
         this.markers.rebase(message.rebase);
@@ -210,7 +229,23 @@ export class DimOSWebXRClient {
     this.speech.tickSession(now, view, this.ui.setupCompleted, this.ui.operatingMode);
     const visibleDeltaS = this.lastTickAt === null ? 0 : Math.min(0.1, Math.max(0, now - this.lastTickAt));
     this.stopFeedbackRemaining = Math.max(0, this.stopFeedbackRemaining - visibleDeltaS);
-    this.spatial.tick(visibleDeltaS, this.ui.setupCompleted && view.connection === "ready" && view.hasTrackingOrigin);
+    this.spatial.tick(
+      visibleDeltaS,
+      this.ui.setupCompleted && view.connection === "ready" && view.hasTrackingOrigin,
+      cameraPose.position,
+    );
+    const spatialStatus = this.session.spatial.status;
+    const previousSpatialStatus = this.lastSpatialStatus;
+    if (spatialStatus?.text !== previousSpatialStatus?.text ||
+        spatialStatus?.tone !== previousSpatialStatus?.tone ||
+        spatialStatus?.glyph !== previousSpatialStatus?.glyph ||
+        spatialStatus?.terminal !== previousSpatialStatus?.terminal) {
+      this.lastSpatialStatus = spatialStatus;
+      if (spatialStatus && !spatialStatus.text.startsWith("Could not move box:")) {
+        this.notifications.show({ key: "spatial-task", text: spatialStatus.text, tone: spatialStatus.tone,
+          glyph: spatialStatus.glyph, priority: 75, durationS: spatialStatus.terminal ? 6 : 30 });
+      } else this.notifications.clear("spatial-task");
+    }
     this.manipulation.renderer.debugEnabled = this.ui.debugEnabled;
     this.manipulation.tick(this.controlsEnabled() && view.hasTrackingOrigin);
     this.navigation.tick(now, visibleDeltaS);
@@ -220,6 +255,20 @@ export class DimOSWebXRClient {
     this.lastTickAt = now;
     this.applyView(deltaS);
     this.markers.update(cameraPose.position, deltaS);
+    const localized = this.ui.setupCompleted && view.connection === "ready" && view.hasTrackingOrigin;
+    this.workbenchCamera.apply(
+      view.hello?.workbench_camera ?? null,
+      view.pose,
+      localized ? this.originStore.T_map_tracking : null,
+      cameraPose.position,
+      this.session.spatialScanAvailable
+        ? this.session.spatial.scanStatus : undefined,
+      this.session.spatial.cameraView,
+      this.ui.debugEnabled,
+      this.session.workbenchDepth,
+      this.session.workbenchClearAvailable,
+      this.session.spatial.clearStatus.pending,
+    );
     this.ui.cameraStatus = this.camera.previewFrame() ? "Capturing · " + this.camera.previewFrame()!.width + " × " + this.camera.previewFrame()!.height : "Not capturing";
     const ui = this.ui.snapshot();
     this.robot.setDebug(this.ui.debugEnabled);
@@ -316,10 +365,26 @@ export class DimOSWebXRClient {
     try {
       this.navigation.cancelDrag();
       this.session.requestEstop();
+      this.spatial.suspend();
       this.stopFeedbackRemaining = 0.35;
       this.notifications.show({ text: "Emergency stop requested", tone: "danger", glyph: "stop", priority: 100 });
     } catch {
       this.notifications.show({ text: "Stop request failed", tone: "danger", glyph: "stop", priority: 100 });
+    }
+  }
+
+  resumeOperation(): void {
+    const safety = this.session.view().state?.safety;
+    const report = (text: string) => this.notifications.show({
+      key: "arm-resume", text, tone: "warning", glyph: "warning", priority: 90,
+    });
+    try {
+      this.manipulation.action("resume");
+      if (safety?.stopped && !safety.can_resume) {
+        report(safety.resume_reason ?? "Waiting for stop confirmation");
+      }
+    } catch {
+      report("Resume request failed");
     }
   }
 
@@ -343,8 +408,9 @@ export class DimOSWebXRClient {
   }
 
   controlsEnabled(): boolean {
+    // Arm controls stay visible in Agent mode. ClientCore mediates command authority.
     return isManualControlEnabled(this.session.view(), this.ui.setupCompleted,
-      this.ui.alignmentReview?.pending === true, this.ui.setupCelebrating, this.ui.operatingMode);
+      this.ui.alignmentReview?.pending === true, this.ui.setupCelebrating, "manual");
   }
 
   loseInput(completeDictation = false): void {
@@ -358,6 +424,7 @@ export class DimOSWebXRClient {
 
   suspend(): void {
     this.lastTickAt = null;
+    this.workbenchCamera.hide();
     this.spatial.suspend();
     this.speech.stop();
     this.loseInput();
@@ -367,22 +434,23 @@ export class DimOSWebXRClient {
     this.robot.setHovered(false);
   }
 
-  resumeTracking(): void {
+  resumeTracking(connect = true): void {
     this.episode.resume();
-    if (this.session.view().connection === "disconnected") this.session.start();
+    if (connect && this.session.view().connection === "disconnected") this.session.start();
   }
 
-  recoverUnknownTrackingReset(): void {
+  recoverUnknownTrackingReset(reconnect = true): void {
     this.suspend();
     this.episode.resetTrackingReference();
-    this.session.restartPreservingTrackingOrigin();
+    if (reconnect) this.session.restartPreservingTrackingOrigin();
+    else this.session.stop();
   }
 
-  invalidateTracking(): void {
+  invalidateTracking(preserveConnection = false): void {
     const step = this.ui.setupCompleted ? "localization" : this.ui.wizardStep;
     this.suspend();
     // Retire the socket so a result from the old reference space cannot restore alignment.
-    this.session.stop();
+    if (!preserveConnection) this.session.stop();
     this.originStore.clear();
     this.episode.resetTrackingReference();
     this.navigation.reset();
@@ -445,6 +513,7 @@ export class DimOSWebXRClient {
     this.route.dispose(); this.previewRoute.dispose();
     this.lidar.dispose();
     this.robot.dispose();
+    this.workbenchCamera.dispose();
     this.episode.dispose();
     this.session.stop();
     this.camera.dispose();

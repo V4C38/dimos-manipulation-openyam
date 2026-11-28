@@ -98,6 +98,31 @@ def test_atomic_final_pose_and_duplicate_release(fixture):
     assert acquire(owner).code == "lease_retired"
 
 
+def test_releasing_a_canonical_arm_pose_preserves_its_checked_revision(fixture):
+    owner, _ = fixture
+    assert acquire(
+        owner,
+        kind="manipulation_planning",
+        group_id="arm",
+        position=(1.0, 2.0, 0.0),
+        orientation=(1.0, 2.0, 3.0, 4.0),
+    ).status == "accepted"
+    target = owner.target
+    packet = InteractionRequest(
+        "release-arm",
+        "release",
+        owner.epoch,
+        lease_id=owner.authority.lease_id,
+        sequence=1,
+        position=target.position,
+        orientation=target.orientation,
+    )
+    assert owner.handle("a", packet).status == "accepted"
+    assert owner.target.revision == target.revision
+    assert owner.target.orientation == target.orientation
+    assert owner.target.sequence == packet.sequence
+
+
 def test_disconnect_isolated_and_shared_target_retained(fixture):
     owner, _ = fixture
     acquire(owner)

@@ -17,6 +17,7 @@ import {
 import { registerRayTarget } from "../input/WebXRInteraction";
 import { disposeTextResources } from "./SceneResources";
 import { indicatorMaterial } from "./PoseIndicatorMaterial";
+import { PoseGizmo } from "./PoseGizmo";
 import { MarkerCorrectionRenderer } from "./MarkerCorrectionRenderer";
 
 import { deriveRobotMarkerApplyInput, projectRobotPose, robotFloorOffset, getRobotActivityState, robotTitleText, type RobotMarkerApplyInput } from "@dimos-ar-client/robot/RobotPresentation";
@@ -30,7 +31,7 @@ export type RobotFeedback = {
 
 export class WebXRRobotPresenter {
   readonly object: THREE.Group;
-  private readonly gizmo = new THREE.Group();
+  private readonly gizmo = new PoseGizmo("RobotPoseGizmo");
   private readonly indicator: THREE.Mesh<
     THREE.SphereGeometry,
     THREE.ShaderMaterial
@@ -66,39 +67,6 @@ export class WebXRRobotPresenter {
   constructor() {
     this.object = new THREE.Group();
     this.object.name = "WebXRRobotPresenter";
-    this.gizmo.name = "RobotPoseGizmo";
-    this.gizmo.scale.setScalar(0.8);
-    for (const [axis, color] of [
-      // DimOS +X forward (red), +Y left (green), +Z up (blue).
-      [new THREE.Vector3(0, 0, -1), 0xff0000],
-      [new THREE.Vector3(-1, 0, 0), 0x00ff00],
-      [new THREE.Vector3(0, 1, 0), 0x0000ff],
-    ] as const) {
-      const material = new THREE.MeshBasicMaterial({
-        color,
-        depthTest: false,
-        depthWrite: false,
-        toneMapped: false,
-      });
-      const shaft = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.006, 0.006, 0.19, 12),
-        material,
-      );
-      shaft.position.copy(axis).multiplyScalar(0.095);
-      shaft.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis);
-      const tip = new THREE.Mesh(
-        new THREE.ConeGeometry(0.02, 0.055, 16),
-        material,
-      );
-      tip.position.copy(axis).multiplyScalar(0.215);
-      tip.quaternion.copy(shaft.quaternion);
-      for (const part of [shaft, tip]) {
-        part.renderOrder = 5;
-        part.raycast = () => {};
-        this.gizmo.add(part);
-      }
-    }
-    this.gizmo.visible = false;
     this.indicator = new THREE.Mesh(
       new THREE.SphereGeometry(0.03, 32, 16),
       indicatorMaterial(),

@@ -1,7 +1,7 @@
 import type { ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
 import { sameTrackingReference, type ClientTrackingOrigin as MutableClientTrackingOrigin, clientTrackingToMapPose } from "@dimos-ar-client/localization/ClientTracking";
-import { ARM_PANEL_STYLE } from "@dimos-ar-client/presentation/ControlPanelPresentation";
-import { updatePanelGesture, type PanelGesture } from "../presentation/PanelInteraction";
+import type { PanelGesture } from "../presentation/PanelInteraction";
+import { beginRobotPanelGesture, moveRobotPanelGesture } from "../presentation/RobotMiniPanel";
 import * as THREE from "three";
 import { ManipulationGesture } from "@dimos-ar-client/manipulation/ManipulationInput";
 import { ManipulationController, type ManipulationControlAction, ManipulationInteraction } from "@dimos-ar-client/manipulation/ManipulationController";
@@ -29,17 +29,7 @@ export class WebXRManipulationController {
     if (zone === "left" || zone === "right") return;
     this.lastPanelUpdate = this.now();
     this.renderer.detachPanel();
-    const panel = this.renderer.panel;
-    panel.updateWorldMatrix(true,true);
-    const normal = new THREE.Vector3(0,0,1).applyQuaternion(panel.getWorldQuaternion(new THREE.Quaternion()));
-    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal,panel.getWorldPosition(new THREE.Vector3()));
-    const origin = new THREE.Vector3(...(ray?.origin ?? position));
-    const direction = ray ? new THREE.Vector3(...ray.direction) : new THREE.Vector3(0,0,-1).applyQuaternion(new THREE.Quaternion(...orientation));
-    const start = new THREE.Ray(origin,direction).intersectPlane(plane,new THREE.Vector3());
-    if (!start) return;
-    const resize = false;
-    const anchor = panel.localToWorld(new THREE.Vector3(0,0,0));
-    this.panelGesture={plane,start,position:panel.position.clone(),anchor,span:start.clone().sub(anchor),scale:panel.scale.x,distance:start.distanceTo(origin),resize,rotation:panel.quaternion.clone(),controllerInverse:new THREE.Quaternion(...orientation).invert(),zone};
+    this.panelGesture = beginRobotPanelGesture(this.renderer.panel, position, orientation, zone, ray);
   }
   constructor(
     private readonly session: ARModuleSession,
@@ -75,8 +65,8 @@ export class WebXRManipulationController {
   }
   hold(position: Vec3, orientation: Quat, ray?: {origin: Vec3; direction: Vec3}): void {
     if (this.panelGesture) {
-      const direction = ray?.direction ?? new THREE.Vector3(0,0,-1).applyQuaternion(new THREE.Quaternion(...orientation)).toArray() as Vec3;
-      updatePanelGesture(this.renderer.panel,this.panelGesture,ray?.origin ?? position,direction,new THREE.Quaternion(...orientation),Math.max(0, this.now() - this.lastPanelUpdate),ARM_PANEL_STYLE.defaultScale,ARM_PANEL_STYLE.defaultScale,this.renderer.viewerPosition);
+      moveRobotPanelGesture(this.renderer.panel, this.panelGesture, position, orientation,
+        Math.max(0, this.now() - this.lastPanelUpdate), this.renderer.viewerPosition, ray);
       this.lastPanelUpdate = this.now();
       return;
     }
@@ -93,9 +83,13 @@ export class WebXRManipulationController {
   }
   suspend(): void { this.end(); this.core.suspend(); }
   interrupt(): void { this.panelGesture = null; this.gesture.end(); this.core.suspend(); }
+  resetPanel(): void {
+    this.panelGesture = null;
+    this.renderer.resetPanel();
+  }
   action(action: ManipulationControlAction | "pin" | "recalibrate"): void {
     if (action === "recalibrate") { if (this.renderer.controlsView.buttons.get(action)?.enabled) this.renderer.controlsView.onRecalibrate?.(); return; }
-    if (action === "pin") { this.panelGesture = null; this.renderer.resetPanel(); return; }
+    if (action === "pin") { this.resetPanel(); return; }
     this.core.action(action);
   }
   tick(enabled: boolean): void {

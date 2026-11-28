@@ -101,6 +101,9 @@ class BulkAssetStore:
             from dimos.ar.replication.spatial_objects import validate_cloud
             data = _parts({k: v for k, v in value.items() if k != "points"},
                           {"points": validate_cloud(value.get("points"))})
+        elif kind == "camera_depth":
+            from dimos.ar.replication.spatial_objects import validate_camera_depth
+            data = _parts({}, {"points": validate_camera_depth(value.get("points"))})
         else:
             raise ValueError("unknown bulk asset kind")
         ref = {"epoch": self.epoch, "id": identity, "revision": revision}
@@ -145,11 +148,25 @@ class BulkAssetStore:
                     value = {field: body.pop(field)}
                     revision = hashlib.sha256(dumps(value).encode()).hexdigest()
                     body[ref_field] = self.put(kind, kind, revision, value, pin_slot=kind)
+        if body.get("type") == "workbench_camera_view" and "depth_points" in body:
+            value = {"points": body.pop("depth_points")}
+            revision = hashlib.sha256(dumps(value).encode()).hexdigest()
+            body["depth_ref"] = self.put(
+                "camera_depth", "camera_depth", revision, value, pin_slot="camera_depth"
+            )
         if body.get("type") == "motion_preview" and "trajectory" in body:
-            trajectory = {"trajectory": body.pop("trajectory"), "plan_id": body["plan_id"]}
+            plan = body.pop("trajectory")
+            trajectory = {
+                key: plan[key] for key in ("plan_id", "joint_names", "duration", "trajectory")
+            }
+            if trajectory["plan_id"] != body["plan_id"]:
+                raise ValueError("motion preview plan identity mismatch")
             revision = hashlib.sha256(dumps(trajectory).encode()).hexdigest()
-            body["trajectory_ref"] = self.put("trajectory", str(body["plan_id"]), revision,
-                                               trajectory, pin_slot="motion_preview")
+            # Polling the full plan must not supersede the preview bytes mid-transfer.
+            asset_id = f"motion-preview:{body['plan_id']}"
+            body["trajectory_ref"] = self.put(
+                "trajectory", asset_id, revision, trajectory, pin_slot="motion_preview"
+            )
         model = body.get("model")
         if isinstance(model, dict):
             revision = str(model["revision"])
@@ -252,6 +269,7 @@ class BulkPeer:
         self._latest: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._lidar: tuple[dict[str, Any], bytes] | None = None
         self.navigation_map_request: NavigationMapRequest | None = None
+        self._workbench_depth: tuple[dict[str, Any], bytes] | None = None
         self._navigation_map: tuple[dict[str, Any], bytes] | None = None
         self._last_navigation_map: tuple[dict[str, Any], bytes] | None = None
         self._acknowledged_map_grid: str | None = None
@@ -266,7 +284,7 @@ class BulkPeer:
 
     @property
     def busy(self) -> bool:
-        return self._current or bool(self._assets) or self._lidar is not None or self._navigation_map is not None
+        return self._current or bool(self._assets) or self._lidar is not None or self._navigation_map is not None or self._workbench_depth is not None
 
     def enqueue(self, asset: BulkAsset) -> None:
         key = asset.kind, asset.ref["id"]
@@ -293,6 +311,14 @@ class BulkPeer:
                 header["source_generation"] = source_generation
             self._lidar = (header, data)
             self._wake.set()
+
+    def workbench_depth(self, header: dict[str, Any], data: bytes) -> None:
+        if 0 < len(data) <= 2_048 * 12 and len(data) % 12 == 0:
+            self._workbench_depth = (header, data)
+            self._wake.set()
+
+    def clear_workbench_depth(self) -> None:
+        self._workbench_depth = None
 
     def set_navigation_map(self, request: NavigationMapRequest) -> None:
         current = self.navigation_map_request
@@ -331,6 +357,9 @@ class BulkPeer:
         await self._send(dumps({"type": "bulk_binary_begin", "kind": kind, "epoch": self.epoch,
                                "id": self._serial, "total_bytes": len(payload), **header}) + "\n")
         for chunk in binary_chunks(self._serial, payload):
+            if kind == "workbench_depth" and self._assets:
+                # A retained trajectory may preempt this optional sample.
+                break
             await self._send(chunk)
 
     async def consume(self, size: int) -> None:
@@ -359,7 +388,8 @@ class BulkPeer:
 
     async def run(self) -> None:
         while True:
-            if not self._assets and self._lidar is None and self._navigation_map is None:
+            if (not self._assets and self._lidar is None and self._navigation_map is None
+                    and self._workbench_depth is None):
                 self._wake.clear()
                 await self._wake.wait()
             self._current = True
@@ -383,6 +413,12 @@ class BulkPeer:
                     else:
                         payload = payload[header["width"] * header["height"]:]
                     await self._send_binary("navigation_map", {**header, "grid_included": included}, payload)
+                elif self._workbench_depth is not None and (
+                    self._lidar is None or self._last_sensor != "workbench_depth"
+                ):
+                    (header, payload), self._workbench_depth = self._workbench_depth, None
+                    self._last_sensor = "workbench_depth"
+                    await self._send_binary("workbench_depth", header, payload)
                 elif self._lidar is not None:
                     (header, payload), self._lidar = self._lidar, None
                     self._last_sensor = "lidar"

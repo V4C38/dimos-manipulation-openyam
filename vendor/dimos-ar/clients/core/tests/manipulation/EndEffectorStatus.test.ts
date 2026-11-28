@@ -21,7 +21,7 @@ it("keeps a repeated semantic warning visible without restarting its animation",
 it("derives blocking before advisory failure and preserves the separate stopped notification", () => {
   const status = new EndEffectorStatus();
   expect(status.sample({ ...ready, blocked: true, rejection: { message: "IK failed" } }, 1)
-    .notification?.text).toBe("Arm in use");
+    .notification?.text).toBe("Executing");
   expect(status.sample({ ...ready, blocked: true, moving: true }, 2).notification?.text).toBe("Executing");
   expect(status.sample({ ...ready, fresh: false, blocked: true }, 3).notification?.text).toBe("No feedback");
   status.sample({ ...ready, stopped: true }, 4);

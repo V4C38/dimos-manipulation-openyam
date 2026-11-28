@@ -1,6 +1,7 @@
 """A marker takeover fences native agent work before granting human authority."""
 
 import asyncio
+from dataclasses import replace
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from dimos.ar.replication.interaction import InteractionRequest
+from dimos.ar.robot.capabilities import CapabilitySet
 from dimos.ar.websocket.protocol import decode_inbound
 from test_support.module import _module_with_localization
 
@@ -42,9 +44,66 @@ def fixture():
     return module, owner, request, entered, release, calls
 
 
+def test_idle_agent_admits_manual_arm_and_fences_agent_input():
+    module, owner, request, _entered, _release, _calls = fixture()
+    owner.set_agent_busy(False)
+    assert module._interaction_controller.agent_input_available
+    request = replace(request, action="acquire", kind="manipulation_planning", group_id="arm")
+    result = owner.handle("human", request)
+    assert result.status == "accepted"
+    assert owner.mode == "agent"
+    assert owner.authorized("human", owner.epoch, result.lease_id, kind="manipulation_planning")
+    assert not module._interaction_controller.agent_input_available
+
+
+def test_manual_arm_takeover_reserves_and_grants_arm_authority():
+    _module, owner, request, _entered, _release, _calls = fixture()
+    request = replace(request, kind="manipulation_following", group_id="arm")
+    assert owner.snapshot()["arm_takeover_available"]
+    assert owner.reserve_takeover("human", request) is None
+    result = owner.complete_takeover("human", request)
+    assert result.status == "accepted"
+    assert owner.mode == "manual"
+    assert owner.authority is not None
+    assert owner.authority.kind == "manipulation_following"
+
+
+def test_following_release_fences_agent_input_but_preserves_manual_regrab():
+    module, owner, request, _entered, _release, _calls = fixture()
+    owner.set_agent_busy(False)
+    service = Mock(following_retirement_pending=False)
+    module._manipulation_service = service
+
+    def revoke(*_args, following_retirement):
+        service.following_retirement_pending = following_retirement
+
+    service.revoke.side_effect = revoke
+    request = replace(request, action="acquire", kind="manipulation_following", group_id="arm")
+    grant = owner.handle("human", request)
+    assert grant.status == "accepted"
+    controller = module._interaction_controller
+    controller.handle_request(replace(
+        request, request_id="arm-release", action="release", lease_id=grant.lease_id, sequence=0,
+    ), "human")
+    assert owner.authority is None and owner.following_tail is None and not owner.motion_busy
+    assert not controller.agent_input_available
+    service.following_retirement_pending = False
+    assert controller.agent_input_available
+    service.following_retirement_pending = True
+    regrab = owner.handle("human", replace(request, request_id="regrab", acquisition_id="new"))
+    assert regrab.status == "accepted" and owner.mode == "agent"
+
+
 @pytest.mark.asyncio
-async def test_takeover_reserves_agent_preemption_then_atomically_grants_manual_lease():
+@pytest.mark.parametrize("arm_acquire", [False, True])
+async def test_takeover_reserves_agent_preemption_then_atomically_grants_manual_lease(arm_acquire):
     module, owner, request, entered, release, calls = fixture()
+    if arm_acquire:
+        module._capabilities = CapabilitySet.from_supported(
+            frozenset(), localization_available=False, agent_available=True,
+            manipulation_available=True,
+        )
+        request = replace(request, action="acquire", kind="manipulation_following", group_id="arm")
     controller = module._interaction_controller
     try:
         controller.handle_request(request, "human")
@@ -55,8 +114,8 @@ async def test_takeover_reserves_agent_preemption_then_atomically_grants_manual_
         sent = len(module._ws_server.interaction_sent)
         controller.handle_request(request, "human")
         assert len(module._ws_server.interaction_sent) == sent
-        controller.handle_request(InteractionRequest(
-            "competing", "takeover", owner.epoch, kind="live", acquisition_id="other-gesture"
+        controller.handle_request(replace(
+            request, request_id="competing", acquisition_id="other-gesture",
         ), "other")
         assert json.loads(module._ws_server.interaction_sent[-1][1])["status"] == "busy"
         release.set()

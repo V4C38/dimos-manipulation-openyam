@@ -8,6 +8,7 @@ import { MainMenuView } from "../src/presentation/MainMenuView";
 import { PanelHeightAnimation } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 import { RUNTIME_FOOTER_GAP, RUNTIME_LAYOUTS, SETUP_LAYOUTS } from "../src/presentation/PanelPresentation";
 import type { WebXRUISnapshot } from "../src/presentation/WebXRUIPresenter";
+import type { SpeedSlider } from "../src/presentation/SpeedSlider";
 import type { GlassSurface } from "../src/presentation/SurfaceMaterials";
 
 const views: MainMenuView[] = [];
@@ -201,4 +202,29 @@ it.each([true, false])("allocates complete two-line localization status space (p
   const bottom = title.position.y - title.rangeY * title.scale.y / 2;
   const bodyTop = body.position.y + body.rangeY * body.scale.y / 2;
   expect(bottom - bodyTop).toBeGreaterThan(0.015 / 0.76);
+});
+
+it("keeps the main movement speed slider compact and round with a separate hit area", () => {
+  const f = harness();
+  f.internals.page = "sensors";
+  f.apply({ manipulationAvailable: true });
+  f.settle();
+  const slider = f.view.panel.getObjectByName("Movement speed slider") as SpeedSlider;
+  const track = slider.getObjectByName("Movement speed track") as GlassSurface;
+  const trackScale = track.getWorldScale(new THREE.Vector3());
+  const thumbScale = slider.thumb.getWorldScale(new THREE.Vector3());
+  const hitScale = slider.hit.getWorldScale(new THREE.Vector3());
+  const thumb = slider.thumb.geometry as THREE.CylinderGeometry;
+  const hit = slider.hit.geometry as THREE.PlaneGeometry;
+
+  const layoutScale = track.geometry.parameters.width * trackScale.x / 0.43;
+  expect(track.geometry.parameters.height * trackScale.y).toBeCloseTo(0.009 * layoutScale, 5);
+  expect(thumb.parameters.radiusTop * 2 * thumbScale.x).toBeCloseTo(0.036 * layoutScale, 5);
+  expect(thumbScale.y).toBeCloseTo(thumbScale.x, 5);
+  expect(hit.parameters.height * hitScale.y).toBeCloseTo(0.05 * layoutScale, 5);
+  expect(slider.thumb.renderOrder).toBeGreaterThan(track.renderOrder);
+  slider.setValue(0.05);
+  expect(slider.thumb.position.x).toBeCloseTo(-slider.width / 2);
+  slider.setValue(1);
+  expect(slider.thumb.position.x).toBeCloseTo(slider.width / 2);
 });

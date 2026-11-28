@@ -37,6 +37,7 @@ from dimos.ar.replication.presence import ClientPresence, decode_cues
 from dimos.ar.replication.spatial_objects import (
     MotionPreviewReceiptRequest,
     SpatialIntentRequest,
+    SpatialScanRequest,
 )
 from dimos.ar.robot.capabilities import (
     NAVIGATION_INPUT_NAMES,
@@ -227,6 +228,7 @@ class ClientError:
 Inbound = (
     InteractionRequest
     | SpatialIntentRequest
+    | SpatialScanRequest
     | MotionPreviewReceiptRequest
     | ClientError
     | ManipulationRequest
@@ -317,7 +319,13 @@ def decode_inbound(text: str) -> Inbound:
         raise ValueError("hello_request is handled during handshake, not in the message loop")
 
     if msg_type == "spatial_intent_request":
+        # Includes a read-only status lookup for an unresolved Execute.
         return SpatialIntentRequest.decode(data)
+
+    if msg_type == "spatial_scan_request":
+        # Catalog commands and transient live-depth subscriptions are read-only
+        # workbench operations, handled independently of arm authority.
+        return SpatialScanRequest.decode(data)
 
     if msg_type == "motion_preview_receipt_request":
         return MotionPreviewReceiptRequest.decode(data)
@@ -645,6 +653,8 @@ class HelloBody:
     nav_map: Capability = Capability(False, "navigation map not available on this source")
     server_info: dict[str, str] | None = None
     source: dict[str, Any] | None = None
+    server_features: tuple[str, ...] = ()
+    workbench_camera: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -668,6 +678,8 @@ class Hello:
     nav_map: Capability = Capability(False, "navigation map not available on this source")
     server_info: dict[str, str] | None = None
     source: dict[str, Any] | None = None
+    server_features: tuple[str, ...] = ()
+    workbench_camera: dict[str, Any] | None = None
 
 
 def _capability_wire(cap: Capability) -> dict[str, Any]:
@@ -702,6 +714,8 @@ def encode_hello(hello: Hello) -> str:
             **({"speech_transcription_reason": hello.speech_transcription_reason}
                if hello.speech_transcription_reason is not None else {}),
             **({"source": hello.source} if hello.source else {}),
+            **({"server_features": list(hello.server_features)} if hello.server_features else {}),
+            **({"workbench_camera": hello.workbench_camera} if hello.workbench_camera else {}),
             "localization": hello.localization,
             "odom_reference_id": hello.odom_reference_id,
             "shared_frame_id": hello.shared_frame_id,

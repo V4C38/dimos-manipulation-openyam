@@ -23,7 +23,11 @@ from dimos.ar.manipulation.protocol import ManipulationRequest
 from dimos.ar.navigation.types import NavGoalRequest, NavJoystickRequest
 from dimos.ar.replication.interaction import InteractionRequest
 from dimos.ar.replication.presence import ClientPresence, PresenceRelay
-from dimos.ar.replication.spatial_objects import MotionPreviewReceiptRequest, SpatialIntentRequest
+from dimos.ar.replication.spatial_objects import (
+    MotionPreviewReceiptRequest,
+    SpatialIntentRequest,
+    SpatialScanRequest,
+)
 from dimos.ar.robot.capabilities import CapabilityName
 from dimos.ar.timing_diagnostics import LatencyHistogram, TimingSummary
 from dimos.ar.websocket.bulk import (
@@ -186,6 +190,7 @@ class WebSocketServer:
         on_suspend: Callable[[str, float], None] | None = None,
         on_interaction_request: Callable[[InteractionRequest, str], None] | None = None,
         on_spatial_intent_request: Callable[[SpatialIntentRequest, str], None] | None = None,
+        on_spatial_scan_request: Callable[[SpatialScanRequest, str], None] | None = None,
         on_motion_preview_receipt: Callable[[MotionPreviewReceiptRequest, str], None] | None = None,
         on_manipulation_request: Callable[[ManipulationRequest, str, float], None] | None = None,
         on_localization_progress: Callable[
@@ -219,6 +224,7 @@ class WebSocketServer:
         self._on_disconnect = on_disconnect
         self._on_interaction_request = on_interaction_request
         self._on_spatial_intent_request = on_spatial_intent_request
+        self._on_spatial_scan_request = on_spatial_scan_request
         self._on_motion_preview_receipt = on_motion_preview_receipt
         self._on_manipulation_request = on_manipulation_request
         self._closing_tasks: set[asyncio.Task[None]] = set()
@@ -727,6 +733,8 @@ class WebSocketServer:
                 nav_map=body.nav_map,
                 server_info=body.server_info,
                 source=body.source,
+                server_features=body.server_features,
+                workbench_camera=body.workbench_camera,
                 localization=body.localization,
                 odom_reference_id=body.odom_reference_id,
                 shared_frame_id=body.shared_frame_id,
@@ -910,7 +918,7 @@ class WebSocketServer:
                     subscription_id, grid_id = decode_navigation_map_grid_ack(request)
                     peer.acknowledge_navigation_map_grid(subscription_id, grid_id)
                 elif request.get("type") == "bulk_get":
-                    if request.get("kind") not in {"model", "trajectory", "route", "spatial_objects", "spatial_cloud"} or any(
+                    if request.get("kind") not in {"model", "trajectory", "route", "spatial_objects", "spatial_cloud", "camera_depth"} or any(
                         not isinstance(request.get(field), str)
                         or not 1 <= len(request[field]) <= 256
                         for field in ("epoch", "id", "revision")
@@ -1093,9 +1101,13 @@ class WebSocketServer:
                 suppressed_count=inbound.suppressed_count,
             )
             return
-        if isinstance(inbound, (SpatialIntentRequest, MotionPreviewReceiptRequest)):
+        if isinstance(inbound, (SpatialIntentRequest, SpatialScanRequest, MotionPreviewReceiptRequest)):
             connection = self._connection(client_id)
-            feature = "object_placement" if isinstance(inbound, SpatialIntentRequest) else "motion_preview"
+            feature = {
+                SpatialIntentRequest: "object_placement",
+                SpatialScanRequest: "spatial_objects",
+                MotionPreviewReceiptRequest: "motion_preview",
+            }[type(inbound)]
             if (connection is None or connection.websocket is not websocket
                     or feature not in connection.client_features
                     or connection.spatial_feature_revision != 1):
@@ -1103,6 +1115,9 @@ class WebSocketServer:
             if isinstance(inbound, SpatialIntentRequest):
                 if self._on_spatial_intent_request is not None:
                     self._on_spatial_intent_request(inbound, client_id)
+            elif isinstance(inbound, SpatialScanRequest):
+                if self._on_spatial_scan_request is not None:
+                    self._on_spatial_scan_request(inbound, client_id)
             elif self._on_motion_preview_receipt is not None:
                 self._on_motion_preview_receipt(inbound, client_id)
             return
@@ -1185,14 +1200,18 @@ class WebSocketServer:
         return self.prepare_outbound(payload)
 
     async def _encode_bulk(
-        self, operation: Callable[..., dict[str, Any]], value: Any
+        self, operation: Callable[..., dict[str, Any]], value: Any,
+        still_current: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         result = await self._encoder.run(lambda: operation(value))
-        self._publish_refs(result)
+        if still_current is None or still_current():
+            self._publish_refs(result)
         return result
 
-    async def prepare_outbound_async(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._encode_bulk(self.prepare_outbound, payload)
+    async def prepare_outbound_async(
+        self, payload: dict[str, Any], still_current: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        return await self._encode_bulk(self.prepare_outbound, payload, still_current)
 
     def _publish_refs(self, payload: dict[str, Any]) -> None:
         for field, kind in (
@@ -1201,6 +1220,7 @@ class WebSocketServer:
             ("route_ref", "route"),
             ("objects_ref", "spatial_objects"),
             ("cloud_ref", "spatial_cloud"),
+            ("depth_ref", "camera_depth"),
             ("trajectory_ref", "trajectory"),
         ):
             ref = payload.get(field)

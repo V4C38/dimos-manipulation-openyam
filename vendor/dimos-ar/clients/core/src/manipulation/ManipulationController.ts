@@ -12,6 +12,7 @@ export interface ManipulationRequest {
   episode: number;
   epoch: string | null;
   lease: string | null;
+  targetRevision?: number;
   group: string;
   pose: ManipulationPose | null;
   speed: number;
@@ -110,6 +111,7 @@ type DraftState = {
   target: ManipulationPose | null;
   solution: Record<string, number> | null;
   plan: ManipulationPlan | null;
+  retiredPlanId: string | null;
   speedScale: number;
   desiredGripper: number | null;
   rejection: ManipulationRejection | null;
@@ -123,7 +125,7 @@ class ManipulationDraft {
     generation: 0, planGeneration: -1, lastEvaluation: -Infinity, evaluatedGeneration: -1,
     planQueued: false, offset: false, discardedSharedRevision: null, tailGeneration: null,
     rejectionRevision: 0, plannedGeneration: -1, plannedJoints: null, releasedGeneration: null,
-    rejectedTarget: null, target: null, solution: null, plan: null, speedScale: .5,
+    rejectedTarget: null, target: null, solution: null, plan: null, retiredPlanId: null, speedScale: .5,
     desiredGripper: null, rejection: null, valid: null,
   };
   get view(): ReadonlyFacts<DraftState> { return this.state; }
@@ -202,7 +204,10 @@ class ManipulationDraft {
     this.state.rejection = null;
   }
 
-  retirePlan(): void { this.state.plan = null; }
+  retirePlan(): void {
+    if (this.state.plan) this.state.retiredPlanId = this.state.plan.plan_id;
+    this.state.plan = null;
+  }
   abandonPlanning(): void { this.state.plan = null; this.state.planQueued = false; }
   cancelQueuedPlan(): void { this.state.planQueued = false; }
   requestPlan(): void { this.state.plan = null; this.state.planQueued = true; }
@@ -215,12 +220,12 @@ class ManipulationDraft {
     this.state.lastEvaluation = now;
   }
 
-  advisoryTimedOut(generation: number, message: string): boolean {
-    if (generation !== this.state.generation || !this.state.target) return false;
-    this.state.evaluatedGeneration = this.state.generation;
-    this.state.planQueued = false;
-    this.rejectTarget(message);
-    return true;
+  requestTimedOut(request: ManipulationRequest, message: string): boolean {
+    if (request.generation !== this.state.generation || !this.state.target) return false;
+    if (request.action === "plan") this.state.planQueued = false;
+    else this.state.evaluatedGeneration = this.state.generation;
+    this.recordRejection(message);
+    return request.action === "plan";
   }
 
   adoptCanonical(pose: ManipulationPose): void {
@@ -235,10 +240,15 @@ class ManipulationDraft {
     if (shared.settings.speed_scale !== undefined && updateSpeed) this.state.speedScale = shared.settings.speed_scale;
     if (shared.settings.gripper !== undefined) this.state.desiredGripper = shared.settings.gripper;
     const plan = manipulation?.plan;
-    if (!shared.settling && plan && plan.target_revision === shared.rawTarget?.revision && (!plan.group_id || plan.group_id === group)) {
+    const currentRevision = shared.rawTarget?.revision;
+    if (this.state.plan?.target_revision !== currentRevision) this.state.plan = null;
+    // Correlated plan replies can arrive before the next native snapshot.
+    if (!this.state.plan && !this.state.planQueued && !busy && !shared.settling &&
+        plan && plan.plan_id !== this.state.retiredPlanId && plan.target_revision === currentRevision &&
+        (!plan.group_id || plan.group_id === group)) {
       this.state.plan = plan;
       this.state.planGeneration = this.state.generation;
-    } else if (!busy) this.state.plan = null;
+    }
     const evaluation = manipulation?.evaluation;
     if (evaluation?.group_id === group && evaluation.target_revision === shared.rawTarget?.revision) {
       this.state.valid = null;
@@ -319,7 +329,7 @@ class ManipulationDraft {
       if (request.pose && joints) this.rememberValid(result.pose ?? request.pose, joints, request.order, result.sample_pose ?? request.pose, observed);
       if (current) this.state.rejectedTarget = null;
     }
-    const rejected = current && ["evaluate", "plan"].includes(result.action) &&
+    const rejected = current && result.action === "plan" &&
       (result.status === "infeasible" || ["ik_failed", "joint_limit", "collision"].includes(result.code ?? ""));
     if (rejected) {
       this.state.rejectedTarget = this.state.target;
@@ -331,7 +341,7 @@ class ManipulationDraft {
       this.clearRejection();
       return { restoreReleased: false, failed: false };
     }
-    this.rejectTarget(shortManipulationStatus(result.code || result.message || "IK failed"), result.failed_joints);
+    this.recordRejection(shortManipulationStatus(result.code || result.message || "IK failed"), result.failed_joints);
     this.state.evaluatedGeneration = this.state.generation;
     return { restoreReleased: false, failed: true };
   }
@@ -498,15 +508,26 @@ class ManipulationFollowSession {
   }
 }
 
+interface ExecuteAfterPlan {
+  generation: number;
+  epoch: string | null;
+  targetRevision?: number;
+  pose: ReadonlyFacts<ManipulationPose> | null;
+}
+
 /** Local execution correlation only; observed robot execution remains a session fact. */
 class ManipulationExecutionIntent {
   private readonly state: { generation: number | null; operation: string | null;
-    latch: { at: number; operation: string | null } | null; afterPlan: boolean } = {
-      generation: null, operation: null, latch: null, afterPlan: false,
+    latch: { at: number; operation: string | null } | null; afterPlan: ExecuteAfterPlan | null } = {
+      generation: null, operation: null, latch: null, afterPlan: null,
     };
   get view(): ReadonlyFacts<typeof this.state> { return this.state; }
-  cancelAutomaticExecution(): void { this.state.afterPlan = false; }
-  awaitPlan(pending: boolean): void { this.state.afterPlan = pending; }
+  cancelAutomaticExecution(): void { this.state.afterPlan = null; }
+  awaitPlan(target: ExecuteAfterPlan): void { this.state.afterPlan = target; }
+  rebase(convert: (pose: ManipulationPose) => ManipulationPose): void {
+    const target = this.state.afterPlan;
+    if (target?.pose) target.pose = convert(target.pose);
+  }
   begin(generation: number, at: number): void {
     this.state.latch = { at, operation: null };
     this.state.generation = generation;
@@ -515,7 +536,7 @@ class ManipulationExecutionIntent {
     this.state.latch = null;
     this.state.generation = null;
     this.state.operation = null;
-    this.state.afterPlan = false;
+    this.state.afterPlan = null;
   }
 
   observe(state: ARModuleSessionState["manipulation"], pending: boolean, draftGeneration: number,
@@ -532,7 +553,7 @@ class ManipulationExecutionIntent {
     }
     if (state?.execution === "aborted" && this.state.operation !== null &&
       state.operation_id === this.state.operation && !pending) {
-      this.state.afterPlan = false;
+      this.state.afterPlan = null;
       this.state.generation = null;
       this.state.operation = null;
       return "aborted";
@@ -579,7 +600,13 @@ export class ManipulationInteraction {
   private set groupId(value: string | null) { this._groupId = value; }
   get target(): ReadonlyFacts<ManipulationPose> | null { return this.draft.view.target; }
   get solution(): Readonly<Record<string, number>> | null { return this.draft.view.solution; }
-  get plan(): ReadonlyFacts<ManipulationPlan> | null { return this.draft.view.plan; }
+  get plan(): ReadonlyFacts<ManipulationPlan> | null {
+    const plan = this.draft.view.plan;
+    if (!plan || this.draft.view.planGeneration !== this.draft.view.generation) return null;
+    const target = this.session.collaboration.snapshot("manipulation", this.groupId ?? undefined).rawTarget;
+    return target && plan.target_revision === target.revision &&
+      (!plan.group_id || plan.group_id === this.groupId) ? plan : null;
+  }
   private _status: string = "";
   get status(): string { return this._status; }
   private set status(value: string) { this._status = value; }
@@ -656,7 +683,7 @@ export class ManipulationInteraction {
       state?.observations?.[this.groupId ?? ""]?.pose,
       this.draft.view.offset,
     );
-    const planning = this.draft.view.planQueued || this.hasPending("evaluate", "plan");
+    const planning = this.draft.view.planQueued || this.hasPending("plan");
     const executing =
       this.execution.view.latch !== null ||
       this.hasPending("execute") ||
@@ -672,9 +699,29 @@ export class ManipulationInteraction {
     const shared = this.session.collaboration.snapshot("manipulation", this.groupId ?? undefined);
     const sharedDraft = !!this.target && shared.rawTarget?.phase === "draft" &&
       shared.rawTarget.revision !== this.draft.view.discardedSharedRevision && !this.followingTail;
-    return Object.freeze({ blocked: shared.blocked, sharedDraft, ...deriveManipulationSnapshot({
+    const held = this.session.spatial?.heldObject;
+    const blocked = !!held || shared.blocked && !shared.canTakeover && !shared.takeoverPending;
+    const authorityKind = shared.authority?.kind;
+    const spatialActivity = this.session.spatial?.activity;
+    let blockedReason: string | undefined;
+    if (blocked) {
+      if (held) {
+        blockedReason = held.state === "uncertain" ? "Grip unconfirmed" : "Object held";
+      } else if (authorityKind === "manipulation_planning" || authorityKind === "navigation_planning") {
+        blockedReason = "Planning";
+      } else if (authorityKind === "object_placement") {
+        blockedReason = "Positioning object";
+      } else if (authorityKind) {
+        blockedReason = "Executing";
+      } else {
+        blockedReason = spatialActivity;
+      }
+    } else if (!this.available || !this.feedbackAvailable) {
+      blockedReason = "Arm unavailable";
+    }
+    return Object.freeze({ blocked, sharedDraft, ...deriveManipulationSnapshot({
       readOnly: this.readOnly,
-      available: this.available && this.feedbackAvailable && !shared.blocked,
+      available: this.available && this.feedbackAvailable && !blocked,
       fresh,
       selected: this.selected,
       targetOffset: offset,
@@ -683,15 +730,21 @@ export class ManipulationInteraction {
       finishing: this.finishing,
       planning,
       executing,
+      motionExecuting: state?.execution === "executing" || spatialActivity === "Executing",
       resetting,
       stopped,
       stopConfirmed: safety ? safety.can_resume : state?.stop_confirmed === true && state?.protection?.state !== "fault" && (state?.protection?.state !== "paused" || state.protection.resumable === true),
+      resumeRequestAvailable: safety?.stopped && view.capabilities?.estop
+        ? view.connection === "ready" && view.capabilities.estop.available : undefined,
       pendingControl: this.hasPending("cancel", "resume", "gripper"),
       following: this.following,
       followingSettled: this.followingAtTarget,
       rejection: this.rejection !== null,
       status: this.status,
       runtimeMessage: state?.message,
+      waitingForRelease: shared.settling || !this.dragging && shared.pending &&
+        !this.transientAuthority && !this.reconcilingTarget,
+      blockedReason,
     }), retainingFeedback: this.retainingFeedback});
   }
   private updateOffset(): void {
@@ -708,7 +761,7 @@ export class ManipulationInteraction {
       return;
     const next = Math.max(0.05, Math.min(1, value));
     if (next === this.speedScale) return;
-    this.draft.changeSpeed(next, this.selected && !this.dragging);
+    this.draft.changeSpeed(next, this.selected && !this.dragging && this.snapshot().targetOffset);
     if (this.target) this.publishSettings();
     this.execution.cancelAutomaticExecution();
   }
@@ -723,7 +776,7 @@ export class ManipulationInteraction {
     private readonly session: Pick<
       ARModuleSession,
       "view" | "sendText" | "subscribeOutbound"
-    > & Partial<Pick<ARModuleSession, "assetTransferDeadline" | "requestResumeOperation">> & { collaboration: InteractionAuthorityPort },
+    > & Partial<Pick<ARModuleSession, "assetTransferDeadline" | "requestResumeOperation" | "spatial">> & { collaboration: InteractionAuthorityPort },
     private readonly now: () => number,
   ) {
     if (!session.collaboration) throw new Error("Manipulation requires interaction authority");
@@ -744,6 +797,7 @@ export class ManipulationInteraction {
     this.draft.rebase(convert);
     this.requests.rebase(convert);
     this.follow.rebase(convert);
+    this.execution.rebase(convert);
     const payload = this.deferredNative?.payload;
     if (payload?.position && payload.orientation) Object.assign(payload, convert({ position: payload.position, orientation: payload.orientation }));
   }
@@ -936,8 +990,7 @@ export class ManipulationInteraction {
         request.action === "execute"
           ? "Execution response timed out; checking robot state"
           : "Request timed out";
-      if (["plan", "evaluate"].includes(request.action) && this.draft.advisoryTimedOut(request.generation, this.status)) {
-        // Advisory failures retire planning intent without ending a held gesture.
+      if (["plan", "evaluate"].includes(request.action) && this.draft.requestTimedOut(request, this.status)) {
         this.execution.cancelAutomaticExecution();
       }
     }
@@ -947,8 +1000,10 @@ export class ManipulationInteraction {
     }
     this.updateOffset();
     const intent = this.snapshot();
+    const shared = this.session.collaboration.snapshot("manipulation", this.groupId ?? undefined);
     if (
       !intent.hasDraft &&
+      !shared.settling && !shared.pending &&
       !this.dragging &&
       !intent.executing &&
       !intent.resetting
@@ -958,7 +1013,7 @@ export class ManipulationInteraction {
     }
     if (
       this.draft.view.planQueued && !this.dragging &&
-      !this.snapshot().blocked &&
+      !shared.blocked && !shared.settling && !shared.pending &&
       this.selected &&
       this.feedbackAvailable &&
       this.feedbackFresh &&
@@ -967,7 +1022,6 @@ export class ManipulationInteraction {
       !intent.resetting &&
       !this.hasPending("plan", "cancel", "resume")
     ) {
-      this.draft.consumePlanIntent();
       if (this.target) {
         this.status = "Planning";
         this.send("plan", {
@@ -981,7 +1035,7 @@ export class ManipulationInteraction {
     }
     if (
       this.selected &&
-      !this.snapshot().blocked &&
+      !shared.blocked && (!shared.settling || this.dragging) &&
       this.target &&
       intent.targetOffset &&
       this.draft.view.planGeneration !== this.draft.view.generation &&
@@ -1011,13 +1065,15 @@ export class ManipulationInteraction {
         this.ensureAuthority(this.follow.view.gesture === "following" ? "manipulation_following" : "manipulation_planning");
       }
       const shared = collaboration.snapshot("manipulation", this.groupId);
-      if (!shared.pending && !shared.ownsAuthority) this.reconcilingTarget = false;
+      if (!shared.pending && !shared.ownsAuthority && !shared.settling) this.reconcilingTarget = false;
       if (shared.ownsAuthority) this.follow.authorityRestored();
-      if (this.lastDenial !== collaboration.denialRevision || shared.blocked || this.follow.view.gesture !== null && !shared.ownsAuthority && !shared.pending && !this.follow.view.recoveringAuthority) {
+      const denied = this.lastDenial !== collaboration.denialRevision;
+      if (denied || shared.blocked && !shared.takeoverPending || this.follow.view.gesture !== null && !shared.ownsAuthority && !shared.pending && !this.follow.view.recoveringAuthority) {
         this.follow.authorityLost();
         this.deferredNative = null;
         this.draft.cancelQueuedPlan();
         this.execution.cancelAutomaticExecution();
+        if (denied) this.status = "Arm control request rejected";
       }
       this.lastDenial = collaboration.denialRevision;
       if (this.transientAuthority && this.deferredNative &&
@@ -1038,7 +1094,7 @@ export class ManipulationInteraction {
         const request = this.deferredNative; this.deferredNative = null;
         this.send(request.action, request.payload);
       }
-      if (this.deferredNative && shared.ownsAuthority) {
+      if (this.deferredNative && shared.ownsAuthority && !shared.settling && !shared.pending) {
         const request = this.deferredNative; this.deferredNative = null;
         if ((request.action === "plan" || request.action === "evaluate") && this.target)
           request.payload = { ...request.payload, ...this.target, speed_scale: this.speedScale };
@@ -1050,7 +1106,7 @@ export class ManipulationInteraction {
   end(complete = true, reason = complete ? "input released" : "interrupted"): void {
     this.traceCaptureEnd(reason);
     if (complete && this.follow.view.gesture === null) return;
-    const failed = this.draft.view.rejectedTarget === this.target || this.rejection?.pose === this.target;
+    const failed = this.draft.view.rejectedTarget === this.target;
     if (complete && failed && this.target) this.restoreValidTarget();
     const planOnRelease = this.follow.view.gesture === "planning" && !!this.target;
     if (planOnRelease) {
@@ -1069,7 +1125,7 @@ export class ManipulationInteraction {
       this.session.collaboration.cancel(["manipulation_planning", "manipulation_following"]);
       this.reconcilingTarget = false;
     }
-    if (planOnRelease && complete && this.snapshot().hasDraft && this.feedbackFresh && this.draft.view.planGeneration !== this.draft.view.generation) {
+    if (planOnRelease && complete && this.snapshot().hasDraft && this.draft.view.planGeneration !== this.draft.view.generation) {
       this.draft.queueReleasedPlan();
       this.status = "Planning";
     }
@@ -1114,15 +1170,21 @@ export class ManipulationInteraction {
       this.send("gripper", { value: this.desiredGripper });
       return;
     }
-    if (!this.plan || this.draft.view.planGeneration !== this.draft.view.generation) {
-      this.requestPlan();
-      this.execution.awaitPlan(this.draft.view.planQueued || this.hasPending("plan"));
+    const plan = this.plan;
+    if (!plan) {
+      if (!this.draft.view.planQueued && !this.hasPending("plan")) this.requestPlan();
+      if (this.draft.view.planQueued || this.hasPending("plan")) {
+        const collaboration = this.session.collaboration;
+        const shared = collaboration.snapshot("manipulation", this.groupId ?? undefined);
+        const canonical = shared.settling || shared.pending ? null : shared.rawTarget;
+        this.execution.awaitPlan({
+          generation: this.draft.view.generation, epoch: collaboration.raw()?.epoch ?? null,
+          targetRevision: canonical?.revision, pose: canonical ?? this.target,
+        });
+      }
       return;
     }
-    this.status = "Moving";
-    this.draft.consumePlanIntent();
-    this.execution.begin(this.draft.view.generation, this.serverNow());
-    this.send("execute", { plan_id: this.plan.plan_id });
+    this.send("execute", { plan_id: plan.plan_id });
   }
   cancel(reason = "cancel requested"): void {
     this.discard(reason);
@@ -1214,7 +1276,7 @@ export class ManipulationInteraction {
     // could replace it while it is still interpolating or awaiting a final ACK.
     const initial = !targetDependent ? undefined
       : shared.rawTarget ? undefined : this.target ?? measured ?? undefined;
-    return collaboration.begin(kind, `manipulation:${this.groupId}`, initial, this.sharedSettings());
+    return collaboration.begin(kind, `manipulation:${this.groupId}`, initial, this.sharedSettings(), shared.canTakeover === true);
   }
   private authorityFields() {
     const collaboration = this.session.collaboration;
@@ -1251,8 +1313,27 @@ export class ManipulationInteraction {
     if (this.session.view().hello?.source?.read_only || this.session.view().manipulation?.read_only) return;
     if (!this.groupId || this.session.view().connection !== "ready") return;
     const collaboration = this.session.collaboration;
+    const shared = collaboration.snapshot("manipulation", this.groupId);
+    const checked = action === "plan" || action === "execute";
+    if (checked || action === "gripper" && this.selected) {
+      if (this.snapshot().stopped) return;
+      if (shared.settling || shared.pending || !this.feedbackFresh || !this.feedbackAvailable) {
+        this.deferredNative = { action, payload };
+        return;
+      }
+      if (action === "execute" && this.plan?.plan_id !== payload.plan_id) {
+        this.draft.retirePlan();
+        this.execution.cancelAutomaticExecution();
+        this.status = "Target changed. Preview the current target";
+        if (shared.ownsAuthority && this.transientAuthority) {
+          collaboration.release(shared.rawTarget ?? undefined, ["manipulation_planning"]);
+          this.transientAuthority = false;
+        }
+        return;
+      }
+    }
     const unownedCancel = action === "cancel" && collaboration.raw()?.authority === null;
-    if (!unownedCancel && !collaboration.snapshot("manipulation", this.groupId).ownsAuthority) {
+    if (!unownedCancel && !shared.ownsAuthority) {
       if (action === "release") { collaboration.cancel(["manipulation_planning", "manipulation_following"]); return; }
       if (!this.ensureAuthority(this.follow.view.gesture === "following" ? "manipulation_following" : "manipulation_planning",
           ["plan", "evaluate", "execute", "gripper", "acquire", "update"].includes(action))) return;
@@ -1260,8 +1341,7 @@ export class ManipulationInteraction {
       this.deferredNative = { action, payload };
       return;
     }
-    if (["plan", "execute"].includes(action) || action === "gripper" && this.selected) {
-      const shared = collaboration.snapshot("manipulation", this.groupId);
+    if (checked || action === "gripper" && this.selected) {
       const desired = this.target ?? this.session.view().manipulation?.observations?.[this.groupId]?.pose;
       const canonical = shared.rawTarget;
       const agrees = desired && canonical && !poseChanged(desired, canonical, 1e-6, 1e-6) &&
@@ -1272,6 +1352,12 @@ export class ManipulationInteraction {
         this.deferredNative = { action, payload }; return;
       }
     }
+    if (action === "plan") this.draft.consumePlanIntent();
+    if (action === "execute") {
+      this.status = "Moving";
+      this.draft.consumePlanIntent();
+      this.execution.begin(this.draft.view.generation, this.serverNow());
+    }
     const id = `manipulation-${++this.sequence}`;
     this.requests.track(id, {
       action,
@@ -1279,7 +1365,8 @@ export class ManipulationInteraction {
       generation: this.draft.view.generation,
       episode: this.follow.view.episode,
       epoch: collaboration.raw()?.epoch ?? null,
-      lease: collaboration.snapshot("manipulation", this.groupId).authority?.lease_id ?? null,
+      lease: shared.authority?.lease_id ?? null,
+      targetRevision: shared.rawTarget?.revision,
       group: this.groupId,
       speed: this.speedScale,
       gripper: this.desiredGripper,
@@ -1328,19 +1415,36 @@ export class ManipulationInteraction {
            (!shared.rawTarget || poseChanged(this.target, shared.rawTarget, 1e-6, 1e-6)))) return;
     if (result.action === "plan" &&
         (!shared.ownsAuthority || shared.authority?.lease_id !== request.lease)) return;
+    if (result.action === "evaluate" && this.plan) return;
     if (result.action === "plan" && (request.generation !== this.draft.view.generation ||
         request.speed !== this.speedScale || request.gripper !== this.desiredGripper ||
-        shared.settling)) return;
+        shared.settling || request.targetRevision !== shared.rawTarget?.revision ||
+        result.plan_id && result.target_revision !== request.targetRevision)) {
+      if (request.generation === this.draft.view.generation) {
+        this.execution.cancelAutomaticExecution();
+        this.status = "Target changed. Preview the current target";
+        if (this.transientAuthority) {
+          this.session.collaboration.release(shared.rawTarget ?? undefined, ["manipulation_planning"]);
+          this.transientAuthority = false;
+        }
+      }
+      return;
+    }
     if (result.action === "release") {
       if (result.status !== "released" && result.code !== "retired") {
         this.follow.stopGesture();
         this.status = "Following release failed";
       }
     }
-    if (result.action === "release" && !this.follow.view.feedbackHeld || this.transientAuthority && !this.follow.view.gesture) {
+    const sharedWithCheckedRequest = result.action === "evaluate" &&
+      (this.draft.view.planQueued || this.hasPending("plan", "execute"));
+    if (result.action === "release" && !this.follow.view.feedbackHeld ||
+        this.transientAuthority && !this.follow.view.gesture && !sharedWithCheckedRequest) {
       if (["reset_joints", "resume", "cancel", "prepare_shutdown"].includes(result.action))
         this.session.collaboration.cancel(["manipulation_planning", "manipulation_following"]);
-      else this.session.collaboration.release(this.target ?? undefined, ["manipulation_planning", "manipulation_following"]);
+      else this.session.collaboration.release(
+        (result.action === "plan" ? shared.rawTarget : this.target) ?? undefined,
+        ["manipulation_planning", "manipulation_following"]);
       this.transientAuthority = false;
     }
     if (result.action === "release") return;
@@ -1362,18 +1466,26 @@ export class ManipulationInteraction {
       this.restoreValidTarget();
       return;
     }
-    if (advisory.failed) this.execution.cancelAutomaticExecution();
+    if (advisory.failed && result.action === "plan") this.execution.cancelAutomaticExecution();
     if (result.action === "plan") { this.acceptPlan(result, request); return; }
-    if (result.action === "execute" && this.execution.accept(result, this.serverNow())) this.draft.retirePlan();
+    if (result.action === "execute") {
+      if (this.execution.accept(result, this.serverNow()) || result.code === "retired") this.draft.retirePlan();
+    }
     if (result.action === "gripper" && result.status === "completed") this.draft.completeGripper();
     if (result.action === "acquire" && !result.token) this.follow.acceptAcquire(undefined);
   }
   private acceptPlan(result: ManipulationResult, request: ManipulationRequest): void {
     const accepted = this.draft.acceptPlan(result, request, this.observedJoints(), !this.dragging && this.snapshot().hasDraft);
+    const execution = this.execution.view.afterPlan;
     if (accepted === "failed") this.execution.cancelAutomaticExecution();
-    if (accepted === "current" && this.execution.view.afterPlan) {
+    if (accepted === "current" && execution) {
       this.execution.cancelAutomaticExecution();
-      this.execute();
+      const plan = this.plan;
+      if (plan && execution.epoch === request.epoch && execution.generation === request.generation &&
+          (execution.targetRevision === undefined || execution.targetRevision === request.targetRevision) &&
+          execution.pose && request.pose && poseCoordinatesEqual(execution.pose, request.pose)) {
+        this.send("execute", { plan_id: plan.plan_id });
+      } else this.status = "Target changed. Preview the current target";
     }
   }
 

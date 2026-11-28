@@ -300,6 +300,9 @@ export class WebXRDirectInteraction {
   isDirect(controller: Controller): boolean { return this.captures.get(controller)?.direct ?? this.hovered.has(controller); }
   hasLostCapture(): boolean { return [...this.captures].some(([source, capture]) => capture.direct && !this.points.has(source)); }
   releaseCapture(controller: Controller): void { this.captures.delete(controller); }
+  isCapturedTarget(controller: Controller, target: THREE.Object3D): boolean {
+    return this.captures.get(controller)?.target === target;
+  }
 
   resolve(controller: Controller, scene: THREE.Object3D | undefined, eligible: (object: THREE.Object3D, point: THREE.Vector3) => boolean): THREE.Intersection | undefined {
     const capture = this.captures.get(controller);
@@ -542,6 +545,11 @@ export class XRBlocksRayInteraction {
     this.dragDirections.delete(controller);
   }
 
+  retargetCapture(controller: Controller, object: THREE.Object3D): void {
+    const anchor = this.anchors.get(controller);
+    if (anchor) anchor.object = object;
+  }
+
   releaseCapture(controller: Controller): void { this.anchors.delete(controller); this.dragDirections.delete(controller); }
   releaseCaptures(): void { this.anchors.clear(); this.dragDirections.clear(); }
 
@@ -610,7 +618,33 @@ export class XRBlocksRayInteraction {
     input.raycaster.far = RAY_LENGTH_M;
   }
 
-  hoverTargets(preserveCapturedHoverFor?: THREE.Object3D): THREE.Object3D[] {
+  hoveringButton(target: THREE.Mesh): boolean {
+    if (!this.enabled || !rayTargetVisible(target)) return false;
+    target.updateWorldMatrix(true, false);
+    for (const controller of this.input.controllers) {
+      if (!controller.visible || controller.userData.connected !== true) continue;
+      if (this.policy.captured(controller) && this.anchors.get(controller)?.object !== target &&
+          !this.direct.isCapturedTarget(controller, target)) continue;
+      const main = this.hit(controller);
+      if (main?.object === target) return true;
+      const finger = this.direct.indexTip(controller);
+      if (finger && closestPoint(target, finger).distanceTo(finger) <= .025) return true;
+      const ray = this.ray(controller);
+      const raycaster = new THREE.Raycaster(new THREE.Vector3(...ray.origin),
+        new THREE.Vector3(...ray.direction).normalize(), 0, RAY_LENGTH_M);
+      raycaster.layers.set(INTERACTION_LAYER);
+      const hit = raycaster.intersectObject(target, false)[0];
+      if (!hit || !this.policy.unobstructed(target, raycaster.ray.origin, hit.point)) continue;
+      if (main && main.distance < hit.distance - .005) continue;
+      return true;
+    }
+    return false;
+  }
+
+  hoverTargets(
+    preserveCapturedHoverFor?: THREE.Object3D,
+    eligible = this.policy.eligible,
+  ): THREE.Object3D[] {
     const targets: THREE.Object3D[] = [];
     for (const controller of this.input.controllers) {
       if (!controller.visible || controller.userData.connected !== true) continue;
@@ -618,7 +652,7 @@ export class XRBlocksRayInteraction {
       // A selection press can retain its real hover; manipulation still suppresses it.
       if (this.policy.captured(controller) && (!preserveCapturedHoverFor ||
         hit?.object !== preserveCapturedHoverFor || this.anchors.get(controller)?.object !== preserveCapturedHoverFor)) continue;
-      if (hit && rayTargetVisible(hit.object) && this.policy.eligible(controller, hit.object, hit.point)) targets.push(hit.object);
+      if (hit && rayTargetVisible(hit.object) && eligible(controller, hit.object, hit.point)) targets.push(hit.object);
     }
     return targets;
   }

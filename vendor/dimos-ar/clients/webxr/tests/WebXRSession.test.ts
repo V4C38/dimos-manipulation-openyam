@@ -140,12 +140,12 @@ function fixture(recognition: RecognitionPort | null = null, synthesis: Synthesi
   cleanup.push(() => client.dispose());
   client.start();
   const tick = (axes: { x: number; y: number } | null = null) => client.tick({ position: [...pose.position], orientation: [...pose.orientation] }, axes);
-  function connect(capabilities = hello.capabilities) {
+  function connect(capabilities = hello.capabilities, extra: Partial<Hello> = {}) {
     client.resumeTracking();
     const socket = sockets[sockets.length - 1];
     socket.open();
     expect(client.ui.snapshot().connectionText).toBe("Connecting…");
-    socket.receive({ ...hello, capabilities, robot: { ...hello.robot,  } }); socket.receive(state);
+    socket.receive({ ...hello, capabilities, ...extra }); socket.receive(state);
     socket.receive({ type: "pose", position: [2, 0, 0.33], orientation: [0, 0, 0, 1], ts: 10 });
     return socket;
   }
@@ -161,6 +161,23 @@ function submitAlignment(client: DimOSWebXRClient, timestamp: number) {
   }], 15);
 }
 async function settle() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
+
+it("announces local preview transitions once even without a server message", () => {
+  const f = fixture();
+  const show = vi.spyOn(f.client.notifications, "show");
+  f.client.session.spatial.status = {
+    text: "Planning pickup preview", tone: "neutral", glyph: "busy", terminal: false,
+  };
+  f.tick();
+  f.tick();
+  expect(show.mock.calls.filter(([notice]) => notice.key === "spatial-task")).toHaveLength(1);
+
+  f.client.session.spatial.status = {
+    text: "Pickup preview complete", tone: "success", glyph: "check", terminal: true,
+  };
+  f.tick();
+  expect(show).toHaveBeenLastCalledWith(expect.objectContaining({ key: "spatial-task", glyph: "check" }));
+});
 
 describe("WebXR complete ARModule session", () => {
   it("localizes from a retained setup prompt, navigates, arrives, and recomposes on realignment", async () => {
@@ -337,15 +354,37 @@ describe("WebXR complete ARModule session", () => {
   });
 
   it("retries handshake through the existing session and restores post-setup settings", () => {
-    const f = fixture(); const socket = f.connect(); submitAlignment(f.client, 9); socket.result();
+    const cameraInfo: Partial<Hello> = {
+      workbench_camera: { position: [0.2, -0.1, 0.3], orientation: [0, 0, 0, 1] },
+      server_features: ["spatial_scan", "workbench_depth"],
+    };
+    const f = fixture(); const socket = f.connect(hello.capabilities, cameraInfo); submitAlignment(f.client, 9); socket.result();
     f.client.ui.nextSetup(); f.tick();
+    const arm = f.client.manipulation.renderer;
+    arm.detachPanel();
+    arm.panel.position.set(2, 3, 4);
+    const marker = f.client.workbenchCamera;
+    marker.toggleSelection();
+    expect(marker.isSelected()).toBe(true);
+    expect(socket.commands("spatial_scan_request").at(-1)).toMatchObject({ action: "depth", enabled: true });
+    const camera = marker.object;
+    const cameraPanel = camera.getObjectByName("Workbench camera mini panel")!;
+    camera.attach(cameraPanel);
+    cameraPanel.position.set(2, 3, 4);
     socket.onclose?.(new Event("close"));
     expect(f.client.ui.snapshot().connectionText).toBe("Reconnecting…");
+    expect(marker.isSelected()).toBe(false);
     f.advance(2); f.tick();
     const next = f.sockets[1]; expect(next).toBeDefined();
-    next.open(); next.receive({ ...hello, time_sync: { ts_client: 12, ts_server: 12 } }); next.receive(state); f.tick();
+    next.open(); next.receive({ ...hello, ...cameraInfo, time_sync: { ts_client: 12, ts_server: 12 } }); next.receive(state); f.tick();
     expect(f.client.session.view().connection).toBe("ready");
     expect(next.commands("lidar_settings_request").at(-1)?.enabled).toBe(true);
+    expect(arm.panel.parent).toBe(arm.baseMarker);
+    expect(arm.panel.position.toArray()).toEqual([0, -.13, 0]);
+    expect(cameraPanel.parent?.name).toBe("Workbench camera dock");
+    expect(cameraPanel.position.toArray()).toEqual([0, -.13, 0]);
+    expect(marker.isSelected()).toBe(false);
+    expect(next.commands("spatial_scan_request")).toHaveLength(0);
   });
 });
 

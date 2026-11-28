@@ -55,6 +55,17 @@ describe("DimOSWebXRClient", () => {
     expect(() => client.ui.completeSetup()).toThrow("setup requires localization_result");
     client.restartSetup();
     expect(client.ui.setupCompleted).toBe(false);
+
+    const status = { text: "Pickup cancelled", terminal: true, tone: "warning", glyph: "warning" } as const;
+    const pose = { position: [0, 0, 0], orientation: [0, 0, 0, 1] } as const;
+    client.session.spatial.status = status;
+    client.tick({ position: [...pose.position], orientation: [...pose.orientation] }, null, false);
+    expect(client.notifications.center.snapshot().notification?.text).toBe(status.text);
+    client.notifications.center.tick(6);
+    client.session.spatial.status = { ...status };
+    client.tick({ position: [...pose.position], orientation: [...pose.orientation] }, null, false);
+    expect(client.notifications.center.snapshot().notification).toBeNull();
+
     client.dispose();
     expect(client.session.view().connection).toBe("disconnected");
   });

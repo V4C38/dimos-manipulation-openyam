@@ -174,7 +174,7 @@ class InteractionCoordinator:
         self._cancelled: dict[str, OrderedDict[str, None]] = {}
         self._acquisitions: dict[str, OrderedDict[str, str]] = {}
         self._retired: list[tuple[Authority, str]] = []
-        self._staged_objects: dict[str, tuple[str, SharedTarget]] = {}
+        self._staged_objects: dict[str, tuple[str, SharedTarget, str]] = {}
         # Consumed revisions are independent of the bounded transport request cache.
         self._consumed_objects: dict[tuple[str, str, int], str] = {}
         self._object_admissions: dict[tuple[str, str, int], tuple[str, dict[str, Any]]] = {}
@@ -246,6 +246,10 @@ class InteractionCoordinator:
             "epoch": self.epoch,
             "revision": self._revision,
             "motion_busy": self.motion_busy or self._agent_busy,
+            "arm_takeover_available": (
+                self._mode == "agent" and self._agent_busy and not self.motion_busy
+                and self._authority is None and self.following_tail is None
+            ),
             "following_tail": copy.deepcopy(self.following_tail),
             "mode": self._mode,
             "authority": self._authority.wire() if self._authority is not None else None,
@@ -285,10 +289,10 @@ class InteractionCoordinator:
         for key, target in self._targets.items():
             position, orientation = transform_pose(matrix, target.position, target.orientation)
             self._targets[key] = replace(target, position=position, orientation=orientation)
-        for object_id, (actor, _target) in self._staged_objects.items():
+        for object_id, (actor, _target, acquisition) in self._staged_objects.items():
             updated = self._targets.get(("object", object_id))
             if updated is not None:
-                self._staged_objects[object_id] = (actor, updated)
+                self._staged_objects[object_id] = (actor, updated, acquisition)
         self.preview = None
         self._preview_aim = None
         if self.active_goal is not None:
@@ -345,7 +349,9 @@ class InteractionCoordinator:
         return bool(
             (
                 self._mode == "manual"
-                or (authority is not None and authority.kind == "object_placement")
+                or (authority is not None and authority.kind in {
+                    "object_placement", "manipulation_planning", "manipulation_following",
+                })
             )
             and client_id in self._clients
             and epoch == self.epoch
@@ -583,9 +589,9 @@ class InteractionCoordinator:
         self._arm_stop_pending = True
         self._update_manipulation_busy(previous_busy)
 
-    def reserve_manipulation_resume(self) -> int:
-        # Resume is a discrete native transition with a new admission even when
-        # the stop did not change a target or the robot-wide busy projection.
+    def reserve_manipulation_admission(self) -> int:
+        # A new command for a released target must follow its lease tombstone
+        # even when the target and robot-wide motion state have not changed.
         self._revision += 1
         return self._revision
 
@@ -599,14 +605,14 @@ class InteractionCoordinator:
     def reserve_takeover(
         self, client_id: str, request: InteractionRequest
     ) -> InteractionResult | None:
-        """Reserve one preemptive navigation grab before any native effects."""
+        """Reserve one preemptive grab before native agent quiescence."""
         previous = self.preflight(client_id, request)
         if previous is not None:
             return previous
         acquisition = request.acquisition_id or request.request_id
         if acquisition in self._cancelled[client_id]:
             return self._result(request, "stale", "acquisition_cancelled")
-        if request.kind != "live":
+        if request.kind not in {"live", "manipulation_planning", "manipulation_following"}:
             return self._result(request, "rejected", "invalid_kind")
         if (
             self._mode != "agent"
@@ -728,6 +734,9 @@ class InteractionCoordinator:
                 and self._authority.acquisition_id == acquisition
             ):
                 self._retire("cancelled_acquisition")
+            for object_id, (actor, target, staged_acquisition) in tuple(self._staged_objects.items()):
+                if actor == client_id and staged_acquisition == acquisition and request.epoch is not None:
+                    self.reset_object_target(object_id, target.revision, client_id, request.epoch)
             result = self._result(request, "accepted", "acquisition_cancelled")
         elif request.action == "mode":
             result = self._change_mode(request)
@@ -775,7 +784,9 @@ class InteractionCoordinator:
                 return self._result(request, "accepted", "already_acquired", known)
             return self._result(request, "stale", "acquisition_retired")
         if (
-            (self._mode != "manual" and request.kind != "object_placement")
+            (self._mode != "manual" and request.kind not in {
+                "object_placement", "manipulation_planning", "manipulation_following",
+            })
             or self._takeover is not None
             or self.motion_busy
             or self._agent_busy
@@ -914,7 +925,9 @@ class InteractionCoordinator:
         if authority.kind == "object_placement" and target is not None:
             target = replace(target, phase="staged")
             self._targets[("object", authority.object_id)] = target
-            self._staged_objects[authority.object_id or ""] = (authority.client_id, target)
+            self._staged_objects[authority.object_id or ""] = (
+                authority.client_id, target, authority.acquisition_id
+            )
         if authority.kind in {"live", "navigation_planning"} and target is not None:
             if commit is not None and not commit(target, authority.kind):
                 return self._result(request, "rejected", "native_unavailable", authority.lease_id)
@@ -932,7 +945,6 @@ class InteractionCoordinator:
         norm = math.hypot(*orientation)
         if norm < 1e-6:
             raise ValueError("target orientation must be nonzero")
-        orientation = tuple(v / norm for v in orientation)  # type: ignore[assignment]
         domain: Literal["navigation", "manipulation", "object"] = (
             "object"
             if self._authority.kind == "object_placement"
@@ -943,6 +955,9 @@ class InteractionCoordinator:
         group = self._authority.object_id if domain == "object" else self._authority.group_id
         self._active_target_key = (domain, group)
         previous = self._targets.get(self._active_target_key)
+        # Reapplying an already canonical quaternion on release must keep the checked revision.
+        if previous is None or orientation != previous.orientation:
+            orientation = tuple(v / norm for v in orientation)  # type: ignore[assignment]
         phase: Literal["draft", "live", "committed", "staged"] = (
             "draft" if self._authority.kind.endswith("planning") or domain == "object" else "live"
         )
@@ -1049,6 +1064,19 @@ class InteractionCoordinator:
 
     def consumed_object_task(self, object_id: str, target_revision: int, epoch: str) -> str | None:
         return self._consumed_objects.get((epoch, object_id, target_revision))
+
+    def reset_object_target(
+        self, object_id: str, target_revision: int, actor_session: str, epoch: str
+    ) -> bool:
+        target = self.staged_object(object_id, target_revision, actor_session, epoch)
+        if target is None:
+            return False
+        del self._staged_objects[object_id]
+        self._targets[("object", object_id)] = replace(
+            target, revision=target.revision + 1, phase="draft"
+        )
+        self._revision += 1
+        return True
 
     def consume_object_target(
         self, object_id: str, target_revision: int, actor_session: str, epoch: str, task_id: str

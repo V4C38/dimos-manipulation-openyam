@@ -5,6 +5,10 @@ import type { ClientNotification } from "@dimos-ar-client/presentation/Notificat
 import { GlassSurface } from "./SurfaceMaterials";
 import { syncText, UI_FONT_REGULAR, disposeTextResources } from "./SceneResources";
 
+const LINE_HEIGHT_EM = 1.16;
+const MAX_LINES = 2;
+const LINE_TOLERANCE_M = 0.001;
+
 export class NotificationPill {
   readonly object = new THREE.Group();
   private readonly plate: GlassSurface;
@@ -80,6 +84,10 @@ export class NotificationPill {
     this.text.color = 0xffffff;
     this.text.position.set(this.iconX + (layout.textOffsetM ?? 0.029), 0, 0.006);
     this.text.maxWidth = layout.widthM / 2 - (layout.rightPaddingM ?? 0.017) - this.text.position.x;
+    this.text.lineHeight = LINE_HEIGHT_EM;
+    this.text.overflowWrap = "break-word";
+    const textHalfHeight = layout.heightM / 2 - 0.006;
+    this.text.clipRect = [-0.003, -textHalfHeight, this.text.maxWidth + 0.003, textHalfHeight];
     this.ring.position.set(this.iconX, 0, 0.009);
     this.object.traverse((node) => {
       node.raycast = () => {};
@@ -97,8 +105,9 @@ export class NotificationPill {
     this.object.visible = true;
     if (this.lastText !== current.text) {
       this.lastText = current.text;
-      this.text.text = current.text;
-      syncText(this.text);
+      const message = current.text.replace(/\s+/g, " ").trim();
+      this.text.text = message;
+      if (typeof Worker !== "undefined") this.text.sync(() => this.fitText(current.text, message));
     }
     this.plate.setOpacity(opacity);
     for (const material of Array.isArray(this.text.material)
@@ -171,7 +180,28 @@ export class NotificationPill {
       stroke.material.opacity = opacity;
     });
   }
+
+  private fitText(original: string, message: string): void {
+    const info = this.text.textRenderInfo;
+    const carets = info?.caretPositions;
+    const lineHeight = LINE_HEIGHT_EM * this.text.fontSize;
+    if (this.lastText !== original || this.text.text !== message || !info || !carets?.length ||
+        info.blockBounds[3] - info.blockBounds[1] <= MAX_LINES * lineHeight + LINE_TOLERANCE_M) return;
+    // Troika reports each character's left/right advance and bottom/top caret Y.
+    // Reserve one em for the ellipsis on the last line that fits the pill.
+    const bottom = carets[2] - (MAX_LINES - 1) * lineHeight - LINE_TOLERANCE_M;
+    const right = this.text.maxWidth - this.text.fontSize;
+    let end = 0;
+    for (let i = 0; i < carets.length; i += 4) {
+      if (carets[i + 2] < bottom) break;
+      if (Math.max(carets[i], carets[i + 1]) <= right) end = i / 4 + 1;
+    }
+    this.text.text = message.slice(0, end).replace(/[\uD800-\uDBFF]$/, "").trimEnd() + "…";
+    syncText(this.text);
+  }
+
   dispose(): void {
+    this.lastText = "";
     this.object.removeFromParent();
     this.triangle.geometry.dispose();
     this.triangle.material.dispose();

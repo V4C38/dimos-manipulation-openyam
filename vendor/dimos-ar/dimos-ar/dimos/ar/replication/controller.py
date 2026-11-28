@@ -1,4 +1,4 @@
-"""Application interaction orchestration, separate from DimOS stream wiring.
+"""Application interaction orchestration, separate from dimOS stream wiring.
 
 The coordinator owns replicated facts; this controller owns asynchronous mode
 changes, native input admission, and delivery. Native services keep their own
@@ -97,6 +97,19 @@ class InteractionController:
         return self._native_mode_uncertain
 
     @property
+    def following_retirement_pending(self) -> bool:
+        manipulation = self._ports.manipulation()
+        return manipulation is not None and manipulation.following_retirement_pending is True
+
+    @property
+    def arm_quiescent(self) -> bool:
+        return (
+            not self._state.motion_busy
+            and self._state.following_tail is None
+            and not self.following_retirement_pending
+        )
+
+    @property
     def agent_input_available(self) -> bool:
         return (
             not self._closed
@@ -105,6 +118,7 @@ class InteractionController:
             and not self._native_mode_uncertain
             and self._state.mode == "agent"
             and self._state.authority is None
+            and self.arm_quiescent
         )
 
     def stop_agent(self) -> None:
@@ -206,7 +220,8 @@ class InteractionController:
             self._native_sequences.pop(authority.lease_id, None)
             if authority.kind.startswith("manipulation_") and manipulation is not None:
                 manipulation.revoke(
-                    self._state.epoch, authority.lease_id, self._state.revision, reason
+                    self._state.epoch, authority.lease_id, self._state.revision, reason,
+                    following_retirement=authority.kind == "manipulation_following",
                 )
             if authority.kind == "joystick":
                 self._ports.cancel_joystick()
@@ -220,7 +235,11 @@ class InteractionController:
     def handle_request(self, request: InteractionRequest, client_id: str) -> None:
         if self._closed:
             return
-        if request.action == "takeover" and request.source_id == NAVIGATION_MAP_SOURCE:
+        arm = request.kind in {"manipulation_planning", "manipulation_following"}
+        arm_acquisition = arm and request.action == "acquire"
+        if request.source_id == NAVIGATION_MAP_SOURCE and (
+            request.action == "takeover" or arm_acquisition
+        ):
             self._interaction_reply(request, client_id, "rejected", "invalid_map_acquisition")
             return
         if self._ports.operation_stopped() and request.action in {"acquire", "takeover", "confirm", "mode"}:
@@ -245,17 +264,27 @@ class InteractionController:
                             goal_ts=request.goal_ts, epoch=request.epoch)
             self._ports.send(client_id, encode_text(result.wire()))
             return
-        if request.action == "takeover":
-            if self._state.takeover_pending(client_id, request.request_id):
-                return
+        if (request.action == "takeover" or arm_acquisition) and self._state.takeover_pending(
+            client_id, request.request_id
+        ):
+            return
+        if request.action == "takeover" or (
+            arm_acquisition and self._state.mode == "agent" and self._state.agent_busy
+        ):
             capabilities = self._ports.capabilities()
-            if (
-                not capabilities.supports(CapabilityName.AGENT)
-                or not capabilities.supports_navigation(NAV_GOAL)
-            ):
-                self._interaction_reply(request, client_id, "rejected", "navigation_unavailable")
+            available = (
+                capabilities.supports(CapabilityName.MANIPULATION) if arm
+                else capabilities.supports_navigation(NAV_GOAL)
+            )
+            if not capabilities.supports(CapabilityName.AGENT) or not available:
+                self._interaction_reply(
+                    request, client_id, "rejected",
+                    "manipulation_unavailable" if arm else "navigation_unavailable",
+                )
                 return
-            if self.mode_task is not None or self._native_mode_uncertain:
+            if self.mode_task is not None or self._native_mode_uncertain or (
+                arm and not self.arm_quiescent
+            ):
                 self._interaction_reply(request, client_id, "busy", "robot_busy")
                 return
             previous = self._state.reserve_takeover(client_id, request)
@@ -278,7 +307,11 @@ class InteractionController:
             and (request.mode != self._state.mode or self._native_mode_uncertain)
             and self._ports.capabilities().supports(CapabilityName.AGENT)
         ):
-            if self.mode_task is not None or not self._state.mode_change_available:
+            if (
+                self.mode_task is not None
+                or not self._state.mode_change_available
+                or (request.mode == "agent" and not self.arm_quiescent)
+            ):
                 self._interaction_reply(request, client_id, "busy", "robot_busy")
                 return
             if self._ports.agent_control() is None:
@@ -294,6 +327,9 @@ class InteractionController:
         ):
             self._interaction_reply(request, client_id, "busy", "robot_busy")
             return
+        manipulation_acquire = request.kind in {
+            "manipulation_planning", "manipulation_following", "object_placement"
+        }
         if (
             request.action == "mode"
             and request.mode == "agent"
@@ -310,7 +346,7 @@ class InteractionController:
         elif request.action == "acquire" and (
             not self._ports.capabilities().supports(
                 CapabilityName.MANIPULATION
-                if request.kind is not None and request.kind.startswith("manipulation_")
+                if manipulation_acquire
                 else CapabilityName.NAVIGATION
             )
         ):
@@ -318,7 +354,7 @@ class InteractionController:
                 "type": "interaction_result",
                 "request_id": request.request_id,
                 "status": "rejected",
-                "code": "navigation_unavailable",
+                "code": "manipulation_unavailable" if manipulation_acquire else "navigation_unavailable",
                 "epoch": self._state.epoch,
                 "revision": self._state.revision,
             }
@@ -371,7 +407,10 @@ class InteractionController:
                 "target_changed",
             )
         if (
-            request.action == "acquire"
+            (request.action == "acquire" or (
+                request.action == "takeover"
+                and request.kind in {"manipulation_planning", "manipulation_following"}
+            ))
             and result.status == "accepted"
             and result.code == "acquired"
             and manipulation is not None
@@ -449,7 +488,11 @@ class InteractionController:
                 self._state.confirm_native_manual()
                 self._interaction_reply(request, client_id, "rejected", "operation_stopped")
             else:
+                previous_target = self._state.target
                 result = self._state.complete_takeover(client_id, request)
+                self._reconcile_manipulation_authority(
+                    request, result, previous_target, self._ports.manipulation()
+                )
                 self._ports.send(client_id, encode_text(result.wire()))
             self.broadcast(force=True)
             self._ports.broadcast_state()
@@ -603,10 +646,10 @@ class InteractionController:
 
     def handle_manipulation(
         self, request: ManipulationRequest, client_id: str, clock_offset: float
-    ) -> None:
+    ) -> bool:
         service = self._ports.manipulation()
         if self._closed or service is None:
-            return
+            return False
         self._state.poll()
         self.drain_retirements()
         admitted: ManipulationRequest | dict[str, Any]
@@ -617,9 +660,13 @@ class InteractionController:
         ):
             admitted = {"status": "rejected", "code": "busy"}
         else:
-            admitted = admit_manipulation(request, client_id, self._state)
+            admitted = admit_manipulation(
+                request, client_id, self._state,
+                following_retirement_pending=self.following_retirement_pending,
+            )
         if isinstance(admitted, ManipulationRequest):
             service.submit(admitted, client_id, clock_offset)
+            return True
         else:
             self._ports.send(
                 client_id,
@@ -633,3 +680,4 @@ class InteractionController:
                     }
                 ),
             )
+        return False

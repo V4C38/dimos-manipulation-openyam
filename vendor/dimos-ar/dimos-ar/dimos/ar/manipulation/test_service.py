@@ -476,7 +476,7 @@ async def test_emergency_stop_uses_the_service_task_owner():
     "message,code",
     [
         ("Pink IK did not converge within the iteration budget", "ik_failed"),
-        ("Pink IK candidate violates DimOS joint limits", "joint_limit"),
+        ("Pink IK candidate violates dimOS joint limits", "joint_limit"),
         (
             "Pink IK solver failed: QP solver did not find a solution to the differential IK problem",
             "ik_failed",
@@ -654,6 +654,57 @@ async def test_hung_snapshot_has_one_actual_call_and_stop_stays_independent():
     await asyncio.sleep(0)
     assert not rpc._inflight
     rpc.close()
+
+
+@pytest.mark.asyncio
+async def test_following_retirement_waits_for_post_revocation_idle_feedback():
+    old_snapshot, release_snapshot = asyncio.Event(), asyncio.Event()
+    saw_tail, saw_idle = asyncio.Event(), asyncio.Event()
+
+    class Runtime:
+        tail = None
+
+        def ar_manipulation_snapshot(self):
+            return {"available": True, "following": False, "following_tail": self.tail}
+
+        def ar_manipulation_revoke(self, *_args):
+            self.tail = {"generation": 1}
+
+    runtime = Runtime()
+
+    async def prepare(body):
+        if not old_snapshot.is_set():
+            old_snapshot.set()
+            await release_snapshot.wait()
+        return body
+
+    def observe(snapshot):
+        if snapshot["following_tail"]:
+            saw_tail.set()
+        else:
+            saw_idle.set()
+
+    service = ManipulationService(
+        runtime, lambda *_: None, lambda _: None, on_snapshot=observe,
+        prepare_outbound=prepare,
+    )
+    service._quiescent = True
+    service.start()
+    try:
+        await asyncio.wait_for(old_snapshot.wait(), 1)
+        service.revoke("epoch", "lease", 1, "released", following_retirement=True)
+        assert service.following_retirement_pending
+        await asyncio.wait_for(asyncio.gather(*tuple(service._tasks)), 1)
+        release_snapshot.set()
+        await asyncio.wait_for(saw_tail.wait(), 1)
+        assert not saw_idle.is_set()
+        assert service.following_retirement_pending
+        runtime.tail = None
+        await asyncio.wait_for(saw_idle.wait(), 1)
+        assert not service.following_retirement_pending
+    finally:
+        release_snapshot.set()
+        await service.close()
 
 
 @pytest.mark.asyncio

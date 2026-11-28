@@ -14,6 +14,6 @@ export VIRTUAL_ENV="${INTEGRATION_ENV}"
 DIMOS_ALLOW_MISSING_COCKPIT=1 GIT_LFS_SKIP_SMUDGE=1 uv pip install --python "${INTEGRATION_ENV}/bin/python" \
   "dimos[planning] @ git+https://github.com/dimensionalOS/dimos.git@${DIMOS_REVISION}" \
   -e "${INTEGRATION_ROOT}/vendor/dimos-ar/dimos-ar[dev,unitree,manipulation]" \
-  -e "${INTEGRATION_ROOT}" pytest pytest-asyncio ruff mypy
-"${INTEGRATION_ENV}/bin/python" "${INTEGRATION_ROOT}/tools/prepare-runtime-data.py"
+  -e "${INTEGRATION_ROOT}[perception]" pytest pytest-asyncio ruff mypy
+"${INTEGRATION_ENV}/bin/python" "${INTEGRATION_ROOT}/tools/prepare-runtime-data.py" --with-perception
 "${INTEGRATION_ENV}/bin/python" "${INTEGRATION_ROOT}/tools/prepare-model-assets.py"

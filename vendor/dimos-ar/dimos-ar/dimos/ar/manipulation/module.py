@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from typing import Any
 
 from pydantic import Field
@@ -12,7 +13,9 @@ from dimos.ar.manipulation.planner_worker import PlanningWorkerSpec
 from dimos.ar.manipulation.runtime import ManipulationRuntime
 from dimos.core.core import rpc
 from dimos.manipulation.manipulation_module import ManipulationModule, ManipulationModuleConfig
+from dimos.manipulation.planning.groups.models import PlanningGroup
 from dimos.msgs.sensor_msgs.JointState import JointState
+from dimos.robot.assets.model import RobotModel
 from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
@@ -21,6 +24,7 @@ logger = setup_logger()
 class ARManipulationModuleConfig(ManipulationModuleConfig):  # type: ignore[misc]
     planning_worker_spec: PlanningWorkerSpec | None = None
     following_tasks: dict[str, str] = Field(default_factory=dict)
+    display_model: RobotModel | None = None
     model_asset_url: str | None = None
     model_visual_profile: str | None = None
     gripper_joint_names: list[str] = Field(default_factory=list)
@@ -44,6 +48,9 @@ class ARManipulationModule(ManipulationModule):  # type: ignore[misc]
         self._watchdog_thread: threading.Thread | None = None
         self._closing = False
         self._shutdown_lock = threading.Lock()
+
+    def _get_group_gripper_measurement(self, group: PlanningGroup) -> tuple[float, float | None]:
+        return time.time(), self._get_group_gripper_position(group)
 
     @rpc
     def build(self) -> None:
@@ -157,8 +164,8 @@ class ARManipulationModule(ManipulationModule):  # type: ignore[misc]
         self._runtime.reserve_task(context)
 
     @rpc
-    def ar_task_heartbeat(self, context: Any) -> None:
-        self._runtime.heartbeat_task(context)
+    def ar_task_heartbeat(self, context: Any) -> bool:
+        return self._runtime.heartbeat_task(context)
 
     @rpc
     def ar_task_retire(self, context: Any) -> None:
@@ -171,6 +178,10 @@ class ARManipulationModule(ManipulationModule):  # type: ignore[misc]
     @rpc
     def ar_task_command(self, context: Any, action: str, body: dict[str, Any]) -> Any:
         return self._runtime.task_command(context, action, body)
+
+    @rpc
+    def ar_reconcile_empty_payload(self, group: str, object_id: str, revision: int) -> bool:
+        return self._runtime.reconcile_empty_payload(group, object_id, revision)
 
     @rpc
     def ar_manipulation_command(self, client_id: str, request: dict[str, Any]) -> dict[str, Any]:

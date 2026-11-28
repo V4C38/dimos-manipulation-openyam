@@ -17,8 +17,6 @@ button:active:not(:disabled) { transform: scale(.985); }
 button:disabled { opacity: .45; cursor: default; }
 #status, #microphone-status { min-height: 22px; margin: 20px 0 0; color: var(--dimos-color-muted, #aeaeb2); font-size: 13px; line-height: 1.5; }
 #status:empty, #microphone-status:empty { display: none; }
-#microphone-setup { margin-top: 12px; }
-#enable-microphone { color: var(--dimos-color-ink, #fff); background: var(--dimos-color-control, #3a3a3c); }
 #microphone-status { margin-top: 8px; }
 @media (max-width: 520px) { .landing-panel { padding: 24px; } }
 @media (prefers-reduced-motion: reduce) { select, button { transition: none; } }
@@ -30,6 +28,11 @@ header, label, .connection-panel h2, .robot-status, .feature-heading, .feature-e
 .robot-status { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--dimos-color-muted); font-size: 12px; }
 .robot-status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dimos-color-faint); transition: background .18s ease; }
 [data-connection="ready"] .robot-status-dot { background: #30d158; }
+.connection-actions { display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: 8px; margin-top: 16px; }
+#auto-connect { display: inline-flex; align-items: center; gap: 7px; width: auto; padding-inline: 10px; white-space: nowrap; background: var(--dimos-color-control, #3a3a3c); color: var(--dimos-color-ink, #fff); font-size: 12px; }
+#auto-connect::before { content: ""; width: 18px; height: 10px; border: 1px solid currentColor; border-radius: 6px; color: var(--dimos-color-faint, #79797c); background: radial-gradient(circle, currentColor 3px, transparent 3.5px) left center / 8px 8px no-repeat; }
+#auto-connect[aria-checked="true"] { border-color: #30d15880; }
+#auto-connect[aria-checked="true"]::before { color: #30d158; background-position: right center; }
 .feature-heading { margin: 24px 0 12px; font-size: 11px; font-weight: 600; color: var(--dimos-color-faint); }
 .feature-list { display: grid; gap: 10px; margin: 0; padding: 0 8px; list-style: none; }
 .feature-list li { display: flex; align-items: center; gap: 12px; font-size: 14px; }

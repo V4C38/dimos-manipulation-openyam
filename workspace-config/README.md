@@ -4,22 +4,23 @@
 through `OPENYAM_WORKSPACE_CONFIG` at startup. `yam_collision.urdf` and its
 `yam_collision.manifest.json` are the verified collision model;
 `collision-meshes/` holds its finger-sweep meshes. Keep these files together.
-The existing finger collision sweeps include a 20 mm distal extension. The grasp
-capture band now ends at their approximately 166.84 mm distal extent, measured
-from the gripper body. Its length remains 96.002 mm. The TCP stays at 120 mm;
-it is a datum inside the fingertip envelope, not the physical fingertip.
+The existing finger collision sweeps include a 20 mm distal extension. The
+76.002 mm grasp capture band ends at the manufacturer fingertips, approximately
+146.84 mm from the gripper body. The TCP datum sits 120 mm from the body and
+26.84 mm proximal to the fingertips.
 Generated grasp +Z is gripper −Z and generated X is gripper Y, with a shared
 body origin. `grasp_frame_to_tcp` encodes this convention. The grasp module
-checks capture depth against the loaded collision geometry during construction.
-These changes retain the existing collision model; the contact-band width and
-thickness and the physical meaning of the extension have not been remeasured.
+validates capture depth against both manufacturer jaw meshes during construction
+and uses the extended sweeps for clearance.
 
 `calibrate_workspace.py` finds the AprilTag in the fixed RGB-D camera stream and
 uses its measured position relative to the arm axis. In arm coordinates +X is
-forward, +Y is left, and +Z is up. The active calibration places the tag center
-120 mm right of the arm axis (Y=-0.120 m), measured center-to-center. The tag and arm
-datum are 20 mm above the bench; the bench top is Z=-0.020 m. No wrist camera,
-arm motion, or plate-edge selection is involved.
+forward, +Y is left, and +Z is up. The local AR launcher's OpenYAM Bench AprilTag
+profile places the tag center 60 mm right of the arm axis (Y=-0.060 m), measured
+center-to-center. The saved RGB-D pose comes from 35 live observations of that
+tag after the camera was moved, with a mean reprojection error of 0.218 pixels.
+The tag and arm datum are 20 mm above the bench. The bench top is Z=-0.020 m.
+No wrist camera, arm motion, or plate-edge selection is involved.
 When the RGB-D stream is already running, use:
 
 ```bash
@@ -41,6 +42,10 @@ close is followed by a separate vertical lift.
 The collision model uses Git HEAD's manufacturer joint geometry. Earlier
 joint-zero offsets proved to create a false collision at the folded arm pose;
 their historical values remain in the calibration records, not the active model.
+An opt-in profile can apply measured offsets through `planning_joint_zero_offsets_rad`.
+These offsets rotate joint origins in the planning model while preserving the
+controller's encoder coordinates and joint limits. Verify the folded pose and
+the operating region with the corrected collision model before deploying it.
 The `arm_control` gains improve tracking of commanded poses.
 Grasp runs log `OpenYAM grasp perception`, `OpenYAM grasp target`, and
 `OpenYAM grasp tracking` records in the DimOS run's `main.jsonl`. These include
@@ -49,6 +54,28 @@ before and after the absolute Cartesian approach. `reached_minus_target_m` is in
 target frame (normally world). It exposes tracking error, but cannot measure
 errors in joint zeros, the physical TCP, or camera-to-base calibration. A small
 AprilTag fit residual alone does not establish absolute arm accuracy.
+
+On the November 28 bench run, the fixed RGB-D frame matched the modeled arm
+base with a 4.1 mm median surface residual. The nominal distal model had
+32–38 mm median surface residuals across four poses. A joint-origin fit to three
+poses reduced the fourth pose's median residual from 32.4 mm to 2.3 mm, but
+produced a link 2/link 5 overlap in the folded collision model. The active
+profile therefore leaves the joint origins at their manufacturer values.
+Allowing joint 4's origin to translate in the fit also reproduced the held-out
+wrist pose, but still predicted 12 mm or more of link 2/link 5 overlap in the
+recorded folded startup state. Check full-arm clearance when comparing fits
+with similar wrist residuals.
+An offline fit that used the folded RGB-D frame and minimum mesh clearance
+constraints reduced the held-out wrist residual to 3.8 mm median. It passed
+the five recorded collision checks and generated a 1,078-sample apple
+pick-and-place preview from measured reset. The fit remains a trial until
+its physical TCP alignment and closed-gripper behavior are verified.
+The first live approach with that fit reduced the measured distal surface
+residual from 32.5 mm (manufacturer origins) to 3.2 mm at the attained joint
+state. Encoder feedback still placed the settled TCP 9.8 mm from commanded
+contact, and the capture check kept the jaws open.
+Validate any replacement calibration against both independently measured wrist
+poses and the folded collision geometry before enabling it.
 Object tracking retains stable IDs, but replaces each object's grasp point cloud
 with its latest observation so retry scans cannot retain an object's old position.
 The folded zero-joint `home_joints` match Git HEAD's power-off-safe resting pose.
@@ -60,16 +87,31 @@ The folded zero-joint `home_joints` match Git HEAD's power-off-safe resting pose
   Object clouds retain 2 mm voxels. Frames older than 2 seconds or RGB/depth
   skew above 30 ms are rejected. Points within 3 mm of/below the bench are removed
   from object geometry; no depth or calibration offset is applied.
-- `graspgenx` requests 800 samples with confidence at least 0.7, one inference
+- `graspgenx` requests 1,600 samples with confidence at least 0.55, one inference
   pass, and no early top-K limit. The additional GraspGenX outlier removal is off;
   scene registration still performs its configured outlier removal. The pinned
   upstream model/checkpoints and their diffusion settings remain in use.
+  Offline inference on recorded apple views found usable candidates below 0.7.
+  These proposals go through the same fit, insertion, and native planning checks.
 - `grasp_quality` accepts a continuous 0–60° cone from top-down and smoothly
   favors vertical approaches. It requires fit before clipping to the jaw opening,
   capture coverage, opposing normal support, and spatial/orientation diversity.
   Collision meshes are checked against the support plane, scene points along
   insertion, and object/palm intersections. Full-stroke finger hulls are used
   conservatively against the scene, while intended finger/object contact is allowed.
+  Within valid grasps, ranking favors up to 12 mm of modeled bench clearance
+  to leave room for tracking error at contact.
+- WebXR preview and pickup retry the same proposals with the September bench
+  approach policy if the strict filter retains nothing at either standoff. The
+  fallback accepts top (0–45°) and lateral (60–90°) approaches and ranks lateral
+  grasps at half weight. It uses capture support and span when the depth view
+  lacks opposing surface normals. Model confidence, jaw fit, support-plane and
+  insertion collision checks, and measured contact and hold checks still apply.
+  When collision rejects every proposal, the task also checks shallower contacts
+  on the original insertion lines and small tool rotations at the best recovered
+  contact. If these still fail, it tries small depth changes with the grasp centered
+  up to 12 mm toward the observed surface median. The same capture and collision
+  checks run on each new pose.
 - Up to 20 planning options undergo transit and complete insertion planning.
   For each ranked contact, try the generated orientation and its 180° rotation
   about TCP Z, first with 60 mm axial standoff, then with 40 mm if needed.
@@ -81,25 +123,28 @@ The folded zero-joint `home_joints` match Git HEAD's power-off-safe resting pose
   0.03 rad per joint of the checked transit start. During selection, pregrasp and
   insertion states must retain 0.05 rad clearance from joint limits; the folded home
   waypoint is exempt from this grasp-selection preference.
-  Pink IK uses up to ten attempts of 300 iterations, a 0.05 rad inward posture
-  target near joint limits, and 2 mm / 1° convergence tolerances (also bounded
+  Pink IK tries measured joints and a base-aligned seed before sampling other
+  joint configurations. The bench uses up to ten attempts of 120 iterations,
+  a 0.05 rad inward posture target near joint limits, and 2 mm / 1° convergence
+  tolerances (also bounded
   by the endpoint limits). These are planning settings, not controller gains.
   Final approaches retain robot/self/bench collision checks and use absolute
   Cartesian targets at 40 mm/s with 0.15 m/s² acceleration. A 0.005 rad joint-path
   blend allowance avoids the severe corner slowdown seen with zero blending.
   The planner collision-checks the resulting trajectory; approaches exceeding
   8 seconds are rejected before execution. Planned endpoints must be within
-  3 mm / 2°. Ordinary moves require three distinct fresh encoder observations
-  within 5 mm / 3°. Tracking failure cancels motion.
+  3 mm / 2°. Bench transit confirmation requires fresh, stationary encoder
+  feedback within 15 mm / 3°. The absolute insertion is replanned from the
+  reached state. Tracking failure cancels motion.
   Cartesian waypoint zero is computed from the exact joint state passed to the
   planner. Using the requested pregrasp instead caused false start-pose errors
   even when IK was within 1 mm. Contact execution uses the same single snapshot
   to avoid a mismatch when new feedback arrives during planning setup.
-- Final contact must settle within 5 mm / 3° and only proceeds if the attained pose passes
+- Final contact requires fresh stationary feedback within 3° of the planned
+  orientation. Closure proceeds if the attained gripper pose passes
   the object-fit, capture, opposing-contact, approach-direction, palm, scene,
   and table-clearance gates again. This is checked at the measured pose, and
-  the measured pose becomes the lift origin. Larger misses still fail; there
-  is no closure based on distance alone. `CONTACT_NOT_SUPPORTED` means this
+  the measured pose becomes the lift origin. `CONTACT_NOT_SUPPORTED` means this
   recheck failed and the jaws were kept open. This does not correct the underlying
   encoder tracking error, whose joint positions, velocities and efforts are now
   included in tracking logs. Close-command/readback events distinguish a skipped
@@ -107,13 +152,17 @@ The folded zero-joint `home_joints` match Git HEAD's power-off-safe resting pose
 - Confirmed empty closes can retry after retreating to the absolute pregrasp and
   clearing the camera view. New frames and an unambiguous nearby object match are
   required. Failed poses are excluded relative to the latest object centroid.
-  Object observations expire after 30 seconds, including planning/execution time.
+  Detections remain available for Preview. A physical pick first corroborates
+  the registered object and scene against fresh depth.
   Repeated fresh feedback samples are skipped when counting settling/hold
   observations; stale feedback still fails. Home failures include joint errors.
 - After closing, lift vertically 100 mm and require one second of sustained jaw
   obstruction without another close command. Uncertain holds prevent a new pick.
   Encoder FK and jaw obstruction are the reported evidence; neither is independent
   visual proof that the intended object was lifted.
+  After verified release, one retreat plan permits the finger-sweep links to
+  clear the placed object. Palm, arm, bench, and unrelated obstacle collisions
+  remain checked. The shared scene retains strict collision checks throughout.
 
 `get_grasp_quality_report` exposes rejection counts and retained grasp metrics.
 It also records each attempted orientation/standoff and its planning result.
@@ -328,10 +377,10 @@ a cold cache from committed local Git objects without changing the source clone.
 
 The same preparation produces `ar-assets/openyam-legacy.glb` and a provenance
 record, then copies the served asset into WebXR's public model directory. The
-GLB contains actual visual triangles baked into each URDF link frame and carries
-the native runtime's visual signature. Its `openyam_legacy` profile uses zero
-extra root correction. The AR blueprint regenerates this asset from its selected
-namespaced, bench-limited planning model so descriptor and preview agree.
+GLB simplifies visual meshes to a target of 800 triangles per link in their
+original URDF link frames. It carries the native runtime's visual signature and
+uses the `openyam_legacy` profile with zero extra root correction. The AR
+blueprint selects the namespaced, bench-limited planning model for this export.
 
 The operational `safe_home` clamps the historical zero reference through the
 shared 3° command margin. For this committed profile it is

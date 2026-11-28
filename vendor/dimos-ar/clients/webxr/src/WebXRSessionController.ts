@@ -5,7 +5,7 @@ export interface WebXRSessionPorts {
   localized(): boolean;
   setupCompleted(): boolean;
   suspend(): void;
-  reset(): void;
+  reset(reason: "start" | "replace" | "end" | "reference-reset"): void;
   resume(): void;
   recoverUnknownReset(): void;
   reviewAlignment(reason: string): void;
@@ -30,16 +30,17 @@ export class WebXRSessionController {
 
   start(session?: XRSession): void {
     if (!session || session === this.sessionValue) return;
+    const reason = this.sessionValue === null ? "start" : "replace";
     this.detach();
     this.sessionValue = session;
     session.addEventListener("visibilitychange", this.onVisibility);
     session.addEventListener("inputsourceschange", this.onInputChange);
     reportDiagnostic("session-start", { visibility: session.visibilityState });
-    this.reset();
+    this.reset(reason);
   }
 
   end(): void {
-    this.reset();
+    this.reset("end");
     this.detach();
     reportDiagnostic("session-end");
     this.ports.end();
@@ -93,12 +94,12 @@ export class WebXRSessionController {
     reportDiagnostic("tracking-suspended", { visibility: this.sessionValue?.visibilityState });
   }
 
-  private reset(): void {
+  private reset(reason: Parameters<WebXRSessionPorts["reset"]>[0]): void {
     this.pendingReview = null;
     this.lostAt = null;
     this.lastFrameTime = null;
     this.trackingValue = false;
-    this.ports.reset();
+    this.ports.reset(reason);
   }
 
   private readonly onInputChange = () => this.ports.inputSourcesChanged();
@@ -113,7 +114,7 @@ export class WebXRSessionController {
     if (localized) this.pendingReview = "reference-reset";
     if (!transform || !this.reference) {
       if (localized) { this.suspend(); this.ports.recoverUnknownReset(); }
-      else this.reset();
+      else this.reset("reference-reset");
       return;
     }
     const reference = this.reference.getOffsetReferenceSpace(transform.inverse);

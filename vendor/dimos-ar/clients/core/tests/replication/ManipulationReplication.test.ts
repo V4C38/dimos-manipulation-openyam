@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { CollaborationController } from "../../src/replication/CollaborationController";
 import { ManipulationInteraction } from "../../src/manipulation/ManipulationController";
 import type { InteractionState, Outbound } from "../../src/ClientContracts";
+import { poseCoordinatesEqual } from "../../src/localization/ClientTracking";
 
 const pose = (z: number) => ({ position: [0,0,z] as [number,number,number], orientation: [0,0,0,1] as [number,number,number,number] });
 function fixture() {
@@ -42,6 +43,7 @@ describe("manipulation shared authority", () => {
     f.state.revision++; f.collaboration.apply({ ...f.state }); f.tick();
     expect(f.core.target).toEqual(pose(.4));
     expect(f.core.snapshot()).toMatchObject({ sharedDraft: true, blocked: true, dragging: false, canExecute: false });
+    expect(f.core.snapshot().activity).toBe("Planning");
     f.state.authority = null;
     f.state.targets = [{ ...f.state.targets[0], ...pose(.6), revision: 2, sequence: 2 }];
     f.state.revision++; f.collaboration.apply({ ...f.state }); f.tick(); f.tick();
@@ -392,12 +394,80 @@ it("suspending an observer does not cancel another client's shared draft", () =>
 function ackRelease(f: ReturnType<typeof fixture>) {
   const release = f.sent.filter(c => c.type === "interaction_request" && c.action === "release").at(-1);
   expect(release).toBeDefined();
+  const previous = f.state.targets[0];
+  const unchanged = previous && poseCoordinatesEqual(previous, release) &&
+    previous.speed_scale === release.speed_scale && previous.gripper === release.gripper;
   f.state.authority = null;
-  f.state.targets = [{ ...f.state.targets[0]!, position: release.position, orientation: release.orientation,
+  f.state.targets = [{ ...previous, position: release.position, orientation: release.orientation,
     speed_scale: release.speed_scale, gripper: release.gripper,
-    revision: (f.state.targets[0]?.revision ?? 0) + 1, sequence: release.sequence, sample_ts: 100 }];
-  f.state.revision++; f.collaboration.apply({ ...f.state });
+    revision: unchanged ? previous.revision : (previous?.revision ?? 0) + 1, sequence: release.sequence, sample_ts: 100 }];
+  f.state.revision++;
+  f.collaboration.accept({ type: "interaction_result", request_id: release.request_id,
+    epoch: "robot", revision: f.state.revision, status: "accepted", code: "released" });
+  f.collaboration.apply({ ...f.state });
 }
+
+it.each(["reply", "snapshot"])("plans only after both halves of the release acknowledgement (%s arrives first)", first => {
+  const f = fixture();
+  f.core.setSelected(true); f.core.begin(); f.grant(); f.core.aim(pose(.3)); f.tick();
+  f.core.end();
+  const release = f.sent.at(-1);
+  expect(release).toMatchObject({ type: "interaction_request", action: "release" });
+  const final = { ...f.state.targets[0], ...pose(.3), revision: 2, sequence: release.sequence };
+  const state = { ...f.state, revision: f.state.revision + 1, authority: null, targets: [final] };
+  const reply = () => f.collaboration.accept({ type: "interaction_result", request_id: release.request_id,
+    epoch: "robot", revision: state.revision, status: "accepted", code: "released" });
+  if (first === "reply") reply();
+  else f.collaboration.apply(state);
+  f.tick(); f.tick();
+  expect(f.core.snapshot().activity).toBe("Waiting for target release");
+  expect(f.sent.filter(c => c.type === "interaction_request" && c.action === "acquire")).toHaveLength(1);
+  expect(f.native().filter(c => c.action === "plan" || c.action === "execute")).toEqual([]);
+  if (first === "reply") f.collaboration.apply(state);
+  else reply();
+  Object.assign(f.state, state);
+  f.tick(); f.grant("checked"); f.tick();
+  expect(f.native().at(-1)).toMatchObject({ action: "plan", position: [0, 0, .3], target_revision: 2 });
+  expect(f.native().some(c => c.action === "execute")).toBe(false);
+});
+
+it("refuses to dispatch a checked plan ID after the shared target revision changes", () => {
+  const f = fixture();
+  f.core.setSelected(true);
+  f.state.targets = [{ ...pose(.3), domain: "manipulation", group_id: "arm", revision: 1,
+    phase: "draft", speed_scale: .5, sample_ts: 100, sequence: 1 }];
+  f.state.revision++; f.collaboration.apply({ ...f.state });
+  f.view.manipulation.plan = { plan_id: "old-plan", target_revision: 1, group_id: "arm",
+    joint_names: ["j"], trajectory: [{ time: 0, positions: [0] }, { time: 1, positions: [.3] }], duration: 1 };
+  f.tick();
+  expect(f.core.plan?.plan_id).toBe("old-plan");
+  f.core.execute();
+  f.state.targets = [{ ...f.state.targets[0], ...pose(.5), revision: 2 }];
+  f.grant("new-target"); f.tick();
+  expect(f.native().filter(c => c.action === "execute")).toEqual([]);
+  expect(f.core.plan).toBeNull();
+});
+
+it("does not carry an Execute click forward to a replacement target while acquiring a plan", () => {
+  const f = fixture();
+  f.core.setSelected(true);
+  f.state.targets = [{ ...pose(.3), domain: "manipulation", group_id: "arm", revision: 1,
+    phase: "draft", speed_scale: .5, sample_ts: 100, sequence: 1 }];
+  f.state.revision++; f.collaboration.apply({ ...f.state }); f.tick();
+  f.core.execute();
+  f.tick();
+  f.state.targets = [{ ...f.state.targets[0], ...pose(.5), revision: 2 }];
+  f.grant("replacement"); f.tick();
+  const plan = f.native().find(c => c.action === "plan");
+  expect(plan).toMatchObject({ action: "plan", target_revision: 2 });
+  const acquires = f.sent.filter(c => c.type === "interaction_request" && c.action === "acquire").length;
+  f.reply(plan, { status: "planned", plan_id: "replacement-plan", target_revision: 2,
+    joint_names: ["j"], trajectory: [{ time: 0, positions: [0] }, { time: 1, positions: [.5] }], duration: 1 });
+  ackRelease(f); f.tick();
+  expect(f.core.plan?.plan_id).toBe("replacement-plan");
+  expect(f.sent.filter(c => c.type === "interaction_request" && c.action === "acquire")).toHaveLength(acquires);
+  expect(f.native().some(c => c.action === "execute")).toBe(false);
+});
 
 it("publishes selected released gripper and speed intent and preserves both through delayed snapshots", () => {
   const f = fixture(); f.core.setSelected(true); f.core.setGripper(1); f.core.setSpeedScale(.8);

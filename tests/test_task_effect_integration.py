@@ -136,3 +136,21 @@ def test_package_gateway_fences_delayed_native_rpc_after_successor_admission(mon
     replacement.command("set_gripper_position", value=1.0)
     assert effects == [("arm_gripper", "set_normalized", {"values": [1.0]})]
     assert runtime.tasks.current == successor
+
+
+def test_retired_trajectory_cannot_pass_the_final_coordinator_fence(monkeypatch):
+    from dimos.ar.manipulation.task import trajectory_task_context
+    from dimos.ar.manipulation.task_coordinator import FencedExecutionPort
+
+    coordinator, context, effects = _coordinator(monkeypatch)
+    coordinator.task_reserve(context)
+    port = FencedExecutionPort(coordinator)
+    token = trajectory_task_context.set(context)
+    try:
+        coordinator.task_retire(context)
+        response = port.task_invoke("joint_trajectory", "execute", {"trajectory": object()})
+        assert response.message == "Task retired before dispatch"
+        assert effects == []
+        assert not coordinator.task_renew(replace(context, deadline=time.monotonic() + 5))
+    finally:
+        trajectory_task_context.reset(token)

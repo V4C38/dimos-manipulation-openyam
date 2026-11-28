@@ -62,6 +62,7 @@ export function encodeHelloRequest(request: Omit<HelloRequest, "type" | "protoco
     ...(request.resume_token ? { resume_token: request.resume_token } : {}),
     ...(request.presence === undefined ? {} : { presence: request.presence }),
     ...(request.client_features === undefined ? {} : { client_features: request.client_features }),
+    ...(request.spatial_feature_revision === undefined ? {} : { spatial_feature_revision: request.spatial_feature_revision }),
     protocol_version: 2,
     ts_client: finiteNumber(request.ts_client, "ts_client"),
   } satisfies HelloRequest);
@@ -225,8 +226,11 @@ export function decodeOutboundObject(data: Record<string, unknown>): Exclude<Out
   try {
   switch (msgType) {
     case "spatial_scene":
+    case "workbench_camera_view":
     case "spatial_intent_result":
+    case "spatial_scan_result":
     case "spatial_task":
+    case "spatial_held_object":
     case "motion_preview": return decodeSpatial(data);
     case "manipulation_state":
       if (data.source_generation !== undefined) decodeSourceGeneration(data);
@@ -526,6 +530,8 @@ function decodeHello(data: Record<string, unknown>): Hello {
   return {
     type: "hello",
     ...(data.presence === undefined ? {} : { presence: requireBoolean(data, "presence") }),
+    ...(data.server_features === undefined ? {} : { server_features: decodeServerFeatures(data.server_features) }),
+    ...(data.workbench_camera === undefined ? {} : { workbench_camera: decodeWorkbenchCamera(asObject(data.workbench_camera, "workbench_camera")) }),
     ...(data.speech_transcription === undefined ? {} : { speech_transcription: requireBoolean(data, "speech_transcription") }),
     ...(data.speech_transcription_reason === undefined ? {} : { speech_transcription_reason: boundedString(data, "speech_transcription_reason", 512) }),
     ...(data.source === undefined ? {} : { source: decodeSource(asObject(data.source, "source")) }),
@@ -543,6 +549,20 @@ function decodeHello(data: Record<string, unknown>): Hello {
     robot: decodeRobot(asObject(requireKey(data, "robot"), "robot")),
     capabilities: decodeCapabilities(asObject(requireKey(data, "capabilities"), "capabilities")),
   };
+}
+
+function decodeWorkbenchCamera(data: Record<string, unknown>) {
+  const orientation = requireQuat(data, "orientation");
+  if (Math.abs(Math.hypot(...orientation) - 1) > 1e-5) throw new Error("Invalid workbench camera orientation");
+  return { position: requireVec3(data, "position"), orientation };
+}
+
+function decodeServerFeatures(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || value.length > 32 ||
+      value.some(feature => typeof feature !== "string" || !feature.length || feature.length > 128)) {
+    throw new Error("Invalid server features");
+  }
+  return value;
 }
 
 function decodeLocalizationProviders(data: Record<string, unknown>): NonNullable<Hello["localization"]> {
@@ -670,7 +690,9 @@ function decodeSafety(data: Record<string, unknown>): NonNullable<State["safety"
   if (canResume && !stopped) throw new Error("Resume requires stopped operation");
   const stopId = data.stop_id === undefined ? undefined : requireString(data, "stop_id");
   if (stopped && !stopId) throw new Error("Stopped operation requires stop_id");
-  return { stopped, can_resume: canResume, ...(stopId ? { stop_id: stopId } : {}) };
+  const reason = data.resume_reason === undefined ? undefined : requireString(data, "resume_reason");
+  return { stopped, can_resume: canResume, ...(stopId ? { stop_id: stopId } : {}),
+    ...(reason ? { resume_reason: reason } : {}) };
 }
 
 function decodeAgentState(data: Record<string, unknown>): { idle: boolean } {
@@ -1049,6 +1071,7 @@ function decodeInteractionState(data: Record<string, unknown>): InteractionState
   return { type: "interaction_state", epoch: requireString(data, "epoch"), revision: nonnegativeInteger(data, "revision"),
     mode, authority, targets, preview: data.preview == null ? null : decodeNavGoal(asObject(data.preview, "preview")),
     motion_busy: requireBoolean(data, "motion_busy"),
+    ...(data.arm_takeover_available === undefined ? {} : { arm_takeover_available: requireBoolean(data, "arm_takeover_available") }),
     following_tail: decodeFollowingTail(requireKey(data, "following_tail")),
     active_goal: data.active_goal == null ? null : decodeNavGoal(asObject(data.active_goal, "active_goal"), true) };
 }

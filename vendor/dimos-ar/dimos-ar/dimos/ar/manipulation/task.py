@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 import math
 import threading
@@ -38,6 +39,9 @@ class TaskContext:
         )
 
 
+trajectory_task_context: ContextVar[TaskContext | None] = ContextVar("trajectory_task_context", default=None)
+
+
 class TaskFence:
     """Final synchronous command boundary. Never hold this lock during waits."""
 
@@ -53,6 +57,15 @@ class TaskFence:
             if self.current is not None and self.current.identity != context.identity:
                 raise ValueError("task busy")
             self.current = context
+
+    def renew(self, context: TaskContext) -> bool:
+        with self.lock:
+            current = self.current
+            if current is None or current.identity != context.identity or time.monotonic() >= current.deadline:
+                return False
+            if context.deadline > current.deadline:
+                self.current = context
+            return True
 
     def require(self, context: TaskContext) -> None:
         with self.lock:

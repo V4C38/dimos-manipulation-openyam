@@ -6,6 +6,7 @@ from dataclasses import replace
 import io
 import json
 from pathlib import Path
+import sys
 import threading
 import tomllib
 from types import SimpleNamespace
@@ -13,8 +14,6 @@ import wave
 
 from packaging.requirements import Requirement
 import pytest
-from reactivex import operators as ops
-from reactivex.subject import Subject
 import websockets
 
 from dimos.ar.robot.capabilities import Capability, CapabilityName
@@ -62,6 +61,16 @@ async def test_cancelled_native_transcription_keeps_admission_until_completion()
         service.close()
 
 
+def _wave_recording() -> bytes:
+    data = io.BytesIO()
+    with wave.open(data, "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(8000)
+        clip.writeframes(bytes(1600))
+    return data.getvalue()
+
+
 def test_audio_dependencies_are_declared_and_real_decoder_handles_browser_audio():
     from dimos.stream.audio.decode import decode_audio_bytes
 
@@ -70,13 +79,7 @@ def test_audio_dependencies_are_declared_and_real_decoder_handles_browser_audio(
     assert "av" in dependencies
     speech = {Requirement(value).name for value in project["optional-dependencies"]["speech"]}
     assert "faster-whisper" in speech
-    data = io.BytesIO()
-    with wave.open(data, "wb") as clip:
-        clip.setnchannels(1)
-        clip.setsampwidth(2)
-        clip.setframerate(8000)
-        clip.writeframes(bytes(1600))
-    audio = decode_audio_bytes(data.getvalue())
+    audio = decode_audio_bytes(_wave_recording())
     assert audio is not None
     assert audio.sample_rate == 16000
     assert audio.channels == 1
@@ -84,31 +87,62 @@ def test_audio_dependencies_are_declared_and_real_decoder_handles_browser_audio(
     assert 1500 <= len(audio.data) <= 1700
 
 
-async def test_lazy_installed_pipeline_prepares_once_and_returns_only_current_text(monkeypatch):
-    from dimos.stream.audio import pipeline
-    import dimos.stream.audio.decode as decoder
-
-    source = Subject()
+async def test_faster_whisper_cpu_reports_lazy_failure_and_reuses_model(monkeypatch):
     models = []
+    attempts = 0
 
-    def fake_pipeline():
-        models.append("loaded")
-        return source, source.pipe(ops.map(lambda _audio: " go home "))
+    class Model:
+        def __init__(self, name, *, device, compute_type):
+            models.append((name, device, compute_type))
 
-    monkeypatch.setattr(pipeline, "whisper_pipeline", fake_pipeline)
-    monkeypatch.setattr(decoder, "decode_audio_bytes", lambda _raw: SimpleNamespace(
-        data=[0] * 160, sample_rate=16000,
-    ))
+        def transcribe(self, samples, *, language):
+            nonlocal attempts
+            attempts += 1
+            assert language == "en"
+            assert 1500 <= len(samples) <= 1700
+
+            def segments():
+                if attempts == 1:
+                    raise RuntimeError("backend library path")
+                if attempts == 2:
+                    yield SimpleNamespace(text=" go home ")
+
+            return segments(), None
+
+    monkeypatch.setitem(sys.modules, "whisper", None)
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=Model))
     service = LocalSpeechTranscriber()
     progress = []
+    recording = _wave_recording()
     try:
-        assert models == []  # No optional STT import/model work on server construction.
-        assert await service.transcribe(b"recording", progress.append) == "go home"
-        assert await service.transcribe(b"recording", progress.append) == "go home"
-        await asyncio.sleep(0)
-        assert models == ["loaded"]
-        assert progress == ["preparing", "transcribing", "transcribing"]
-        assert source.observers == []  # No retained audio/result subscriptions.
+        assert models == []
+        with pytest.raises(RuntimeError, match=r"^The local speech backend failed\."):
+            await service.transcribe(recording, progress.append)
+        assert await service.transcribe(recording, progress.append) == "go home"
+        with pytest.raises(ValueError, match="No speech was heard"):
+            await service.transcribe(recording, progress.append)
+        assert models == [("base", "cpu", "int8")]
+        assert progress == ["preparing", "transcribing", "transcribing", "transcribing"]
+    finally:
+        service.close()
+
+
+async def test_openai_whisper_keeps_precedence_and_uses_cpu(monkeypatch):
+    def load_model(name, *, device):
+        assert (name, device) == ("base", "cpu")
+
+        def transcribe(samples, *, language, fp16):
+            assert len(samples) > 0
+            assert (language, fp16) == ("en", False)
+            return {"text": " go home "}
+
+        return SimpleNamespace(transcribe=transcribe)
+
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_model=load_model))
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
+    service = LocalSpeechTranscriber()
+    try:
+        assert await service.transcribe(_wave_recording()) == "go home"
     finally:
         service.close()
 
@@ -123,12 +157,14 @@ async def test_decoded_duration_is_bounded_before_loading_a_model(monkeypatch):
     try:
         with pytest.raises(ValueError, match="30 seconds"):
             await service.transcribe(b"recording")
-        assert service._pipeline is None
+        assert service._recognize is None
     finally:
         service.close()
 
 
-async def test_bulk_dictation_returns_a_draft_while_control_remains_responsive():
+async def test_bulk_dictation_returns_a_draft_while_control_remains_responsive(monkeypatch):
+    from dimos.ar.websocket import speech
+
     entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
     commands = []
     harness = ServerHarness(
@@ -143,13 +179,16 @@ async def test_bulk_dictation_returns_a_draft_while_control_remains_responsive()
         **body.capabilities, CapabilityName.AGENT: Capability(True, None),
     })
 
-    def transcribe(recording: bytes) -> str:
-        assert recording == b"recording"
+    recording = _wave_recording()
+
+    def recognize(samples) -> str:
+        assert 1500 <= len(samples) <= 1700
         entered.set()
         assert release.wait(3)
         return "go home"
 
-    server._speech._transcribe = transcribe
+    monkeypatch.setattr(speech, "_load_cpu_recognizer", lambda: recognize)
+    monkeypatch.setattr(server._speech, "availability_error", lambda: None)
     try:
         async with AsyncExitStack() as stack:
             control = await stack.enter_async_context(websockets.connect(
@@ -167,17 +206,21 @@ async def test_bulk_dictation_returns_a_draft_while_control_remains_responsive()
             assert json.loads(await bulk.recv())["type"] == "bulk_hello"
             await bulk.send(json.dumps({
                 "type": "bulk_upload_begin", "kind": "speech", "upload_id": 3,
-                "total_bytes": 9, "request_id": "speech-one", "mime_type": "audio/webm;codecs=opus",
+                "total_bytes": len(recording), "request_id": "speech-one", "mime_type": "audio/wav",
             }))
             assert json.loads(await bulk.recv())["type"] == "bulk_upload_ready"
-            for chunk in binary_chunks(3, b"recording"):
+            for chunk in binary_chunks(3, recording):
                 await bulk.send(chunk)
             assert json.loads(await bulk.recv())["status"] == "accepted"
             assert await asyncio.to_thread(entered.wait, 1)
             await control.send(json.dumps({"type": "estop_request"}))
             assert await asyncio.to_thread(stopped.wait, 1)
             release.set()
-            result = json.loads(await asyncio.wait_for(control.recv(), 2))
+            async with asyncio.timeout(2):
+                for status in ("preparing", "transcribing"):
+                    progress = json.loads(await control.recv())
+                    assert progress["status"] == status
+                result = json.loads(await control.recv())
             assert result == {"type": "speech_transcription_result", "request_id": "speech-one",
                               "status": "completed", "text": "go home"}
             assert commands == []
@@ -234,6 +277,6 @@ async def test_missing_local_backend_is_not_advertised_or_admitted(monkeypatch):
             assert rejected["status"] == "rejected"
             assert rejected["code"] == "speech_unavailable"
             assert server._speech_tasks == {}
-            assert server._speech._pipeline is None
+            assert server._speech._recognize is None
     finally:
         harness.stop()

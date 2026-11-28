@@ -4,6 +4,8 @@ from unittest.mock import Mock
 import pytest
 
 from dimos.ar.manipulation.operation import ActiveOperation, DeferredGripper, ManipulationOperation
+from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+from dimos.msgs.sensor_msgs.JointState import JointState
 
 
 def test_near_endpoint_requires_fresh_settled_feedback_and_confirmed_stop(monkeypatch):
@@ -20,7 +22,7 @@ def test_near_endpoint_requires_fresh_settled_feedback_and_confirmed_stop(monkey
         ),
         joints=SimpleNamespace(ts=100.0),
     )
-    backend = Mock()
+    backend = Mock(endpoint_status=(False, 0.0))
     backend.get_state.return_value = SimpleNamespace(
         execution_status=SimpleNamespace(name="EXECUTING"), groups={"arm": observed}
     )
@@ -65,7 +67,7 @@ def test_final_endpoint_stall_retires_execution_without_applying_gripper(monkeyp
         ),
         joints=SimpleNamespace(ts=100.0),
     )
-    backend = Mock(endpoint_holding=True)
+    backend = Mock(endpoint_status=(True, 0.0))
     backend.get_state.return_value = SimpleNamespace(
         execution_status=SimpleNamespace(name="EXECUTING"), groups={"arm": observed}
     )
@@ -95,3 +97,118 @@ def test_final_endpoint_stall_retires_execution_without_applying_gripper(monkeyp
     backend.set_gripper_position.assert_not_called()
     backend.cancel.assert_called_once()
     assert not operation.advance(backend, stopped=False, feedback_max_age_s=0.5)
+
+
+@pytest.fixture
+def task_motion(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("dimos.ar.manipulation.operation.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("dimos.ar.manipulation.operation.time.time", lambda: clock[0])
+    target = PoseStamped(frame_id="world")
+    observed = SimpleNamespace(
+        end_effector_pose=PoseStamped(frame_id="world", position=[.009, 0, 0]),
+        joints=JointState(name=["joint"], position=[.032], ts=clock[0]),
+    )
+    backend = Mock(endpoint_status=(False, 0.0))
+    state = SimpleNamespace(execution_status=SimpleNamespace(name="EXECUTING"), groups={"arm": observed})
+    backend.get_state.return_value = state
+    backend.cancel.return_value = SimpleNamespace(status=SimpleNamespace(name="COMPLETED"))
+    operation = ManipulationOperation(plan={"duration": 1.0, "task_id": "apple"})
+    operation.begin("move", "executing")
+    operation.confirm_execution("arm", target, {"joint": 0.0}, now=clock[0])
+
+    def advance(
+        offset, *, holding=True, sample_at=None, feedback_at=None, stopped=False, status="EXECUTING",
+    ):
+        clock[0] = 100 + offset
+        backend.endpoint_status = (holding, clock[0] if sample_at is None else sample_at)
+        state.execution_status.name = status
+        if observed.joints is not None:
+            observed.joints.ts = clock[0] if feedback_at is None else feedback_at
+        return operation.advance(backend, stopped=stopped, feedback_max_age_s=.5)
+
+    return operation, backend, advance
+
+
+def test_task_motion_prefers_native_completion_while_holding(task_motion):
+    operation, backend, advance = task_motion
+    assert not advance(1.0)
+    assert not advance(1.3)
+    assert not advance(1.6)
+    assert not advance(1.9)
+    backend.cancel.assert_not_called()
+    assert advance(2.0, holding=False, status="COMPLETED")
+    assert operation.completed_id == "move"
+    backend.cancel.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["COMPLETED", "ABORTED", "UNCERTAIN", "FAULT", "TIMED_OUT"])
+def test_task_motion_bounded_fallback_requires_fresh_hold_and_confirmed_stop(task_motion, status):
+    operation, backend, advance = task_motion
+    backend.cancel.return_value.status.name = status
+    for offset in (1.0, 1.4, 1.8, 2.2, 2.49):
+        assert not advance(offset)
+    backend.cancel.assert_not_called()
+    assert advance(2.5) is (status in {"COMPLETED", "ABORTED"})
+    backend.cancel.assert_called_once()
+    assert (operation.completed_id == "move") is (status == "COMPLETED")
+    assert (operation.failed_id == "move") is (status == "ABORTED")
+
+
+@pytest.mark.parametrize("holding", [True, False])
+def test_task_motion_stale_or_missing_hold_fails_only_at_bounded_deadline(task_motion, holding):
+    operation, backend, advance = task_motion
+    # Auxiliary refresh stalls on a previously true observation, or never
+    # sees a hold at all. Either case must avoid a near-pose success.
+    for offset in (1.0, 1.4, 1.8, 2.5, 4.4):
+        assert not advance(offset, holding=holding, sample_at=101.0)
+    backend.cancel.assert_not_called()
+    assert advance(4.5, holding=holding, sample_at=101.0)
+    assert operation.failed_id == "move"
+    assert operation.gripper_error == "Trajectory completion timed out"
+    backend.cancel.assert_called_once()
+
+
+def test_task_motion_does_not_complete_or_cancel_again_while_stopped(task_motion):
+    operation, backend, advance = task_motion
+    assert not advance(1.0)
+    assert not advance(1.4)
+    assert not advance(1.8)
+    assert not advance(2.2)
+    assert not advance(2.5, stopped=True)
+    assert not advance(4.5, stopped=True)
+    assert operation.id == "move"
+    backend.cancel.assert_not_called()
+
+
+@pytest.mark.parametrize("feedback", ["stale", "missing", "outside", "duplicate", "no_target"])
+def test_task_native_completion_with_unusable_feedback_retires_without_success(task_motion, feedback):
+    operation, backend, advance = task_motion
+    observed = backend.get_state.return_value.groups["arm"]
+    feedback_at = {"stale": 101.0, "duplicate": 104.0}.get(feedback)
+    if feedback == "missing":
+        observed.joints = None
+    elif feedback == "outside":
+        observed.end_effector_pose.position.x = .04
+    elif feedback == "no_target":
+        operation.active.endpoint_pose = None
+    operation.active.final_gripper = DeferredGripper("arm", 0.0, {"joint": 0.0})
+    assert not advance(4.0, holding=False, feedback_at=feedback_at, status="COMPLETED")
+    assert not advance(4.49, holding=False, feedback_at=feedback_at, status="COMPLETED")
+    assert advance(4.5, holding=False, feedback_at=feedback_at, status="COMPLETED")
+    assert operation.failed_id == "move"
+    assert operation.gripper_error == "Endpoint feedback did not confirm arrival"
+    backend.cancel.assert_not_called()
+    backend.set_gripper_position.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["IDLE", "NO_EXECUTION", "UNCERTAIN", "FAULT"])
+def test_task_deadline_retires_confirmed_idle_without_resolving_uncertain_io(task_motion, status):
+    operation, backend, advance = task_motion
+    assert not advance(4.49, holding=False, status=status)
+    confirmed = status in {"IDLE", "NO_EXECUTION"}
+    assert advance(4.5, holding=False, status=status) is confirmed
+    assert (operation.failed_id == "move") is confirmed
+    assert operation.completed_id is None
+    assert (operation.id == "move") is not confirmed
+    backend.cancel.assert_not_called()

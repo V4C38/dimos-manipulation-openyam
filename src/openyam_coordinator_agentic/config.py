@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Annotated
 import xml.etree.ElementTree as ET
 
+import numpy as np
 from pydantic import Field, FiniteFloat, field_validator
+from scipy.spatial.transform import Rotation
 
 from dimos.manipulation.grasping.grasp_gen_x.module import RigidTransform, SweepVolumeGripperConfig
 from dimos.msgs.geometry_msgs.Quaternion import Quaternion
@@ -94,10 +96,11 @@ class OpenYamWorkspaceConfig(BaseConfig, BenchProfile):
     planning_joint_limits_rad: dict[str, tuple[FiniteFloat, FiniteFloat]] = Field(
         default_factory=dict
     )
+    planning_joint_zero_offsets_rad: dict[str, FiniteFloat] = Field(default_factory=dict)
     runtime_environment: Path | None = Field(default=None, exclude=True)
 
     def planning_model(self, model: RobotModel) -> RobotModel:
-        """Restrict the planning model to this bench's usable joint travel."""
+        """Apply bench travel limits and measured joint origins in encoder coordinates."""
         joints = {
             joint.get("name"): joint for joint in ET.fromstring(model.load().xml).findall("joint")
         }
@@ -117,7 +120,27 @@ class OpenYamWorkspaceConfig(BaseConfig, BenchProfile):
             model = model.with_joint_position_limits(
                 source_names.get(resolved_name, resolved_name), lower=lower, upper=upper
             )
-        return model
+        if not self.planning_joint_zero_offsets_rad:
+            return model
+        loaded = model.load()
+        root = ET.fromstring(loaded.xml)
+        for name, offset in self.planning_joint_zero_offsets_rad.items():
+            joint = root.find(f"./joint[@name='{name}']")
+            if joint is None:
+                joint = root.find(f"./joint[@name='arm/{name}']")
+            if joint is None or joint.get("type") != "revolute":
+                raise ValueError(f"No revolute planning joint for calibrated offset {name}")
+            axis_element = joint.find("axis")
+            origin = joint.find("origin")
+            if axis_element is None or origin is None:
+                raise ValueError(f"Calibrated planning joint {name} requires an axis and origin")
+            axis = np.fromstring(axis_element.get("xyz", ""), sep=" ")
+            rpy = np.fromstring(origin.get("rpy", "0 0 0"), sep=" ")
+            rotation = Rotation.from_euler("xyz", rpy) * Rotation.from_rotvec(axis * offset)
+            origin.set("rpy", " ".join(map(str, rotation.as_euler("xyz"))))
+        return RobotModel.from_urdf_string(
+            ET.tostring(root, encoding="unicode"), package_paths=loaded.package_paths,
+        )
 
     @field_validator("camera_quaternion_xyzw", "bench_quaternion_xyzw")
     @classmethod

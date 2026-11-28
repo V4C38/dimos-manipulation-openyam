@@ -18,7 +18,12 @@ const metadata = {
 };
 const html = readFileSync("../../launcher/app/static/index.html", "utf8");
 const script = readFileSync("../../launcher/app/static/app.js", "utf8");
-afterEach(() => { window.dispatchEvent(new Event("pagehide")); vi.unstubAllGlobals(); document.documentElement.innerHTML = ""; });
+afterEach(() => {
+  window.dispatchEvent(new Event("pagehide"));
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  document.documentElement.innerHTML = "";
+});
 
 function startLauncher() {
   Object.assign(window, { LauncherSession, replayTimeline, settingsWriter, profilesForRobot, ProfileSettingsEditor, LauncherPreferences, LaunchConfiguration, HardwareDiscovery, launcherPresentation, logConsole, markerMountEditor, sourceRequest, replayPreferenceKey });
@@ -50,6 +55,25 @@ it("shows the host IP, PIN and WebXR URL together", () => {
   expect(element("hostIp").textContent).toBe(status.host_ip);
   expect(element("pinSummary").textContent).toBe(status.pin);
   expect(element("webxrNetwork").querySelector("a")?.getAttribute("href")).toBe(status.webxr_url);
+});
+
+it("suspends the launcher clock while hidden and restores it from page cache", () => {
+  vi.useFakeTimers({
+    toFake: ["Date", "performance", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+  });
+  const { update } = launcher();
+  update({ running_since_ms: Date.now() });
+  vi.advanceTimersByTime(1000);
+  expect(element("actionElapsed").textContent).toBe("0:01");
+
+  window.dispatchEvent(new Event("pagehide"));
+  vi.advanceTimersByTime(2000);
+  expect(element("actionElapsed").textContent).toBe("0:01");
+
+  window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  expect(element("actionElapsed").textContent).toBe("0:03");
+  vi.advanceTimersByTime(1000);
+  expect(element("actionElapsed").textContent).toBe("0:04");
 });
 
 it("keeps dimOS install collapsed when switching to a blueprint with missing planner dependencies", async () => {

@@ -26,6 +26,20 @@ function fixture() {
   return { core, clock, messages, grant };
 }
 describe("robot replication", () => {
+  it("acquires arm authority in idle Agent mode", () => {
+    const { core, messages } = fixture();
+    core.apply({ ...state(1), mode: "agent" });
+    expect(core.begin("manipulation_planning", "hand", pose(1), { group_id: "arm" })).toBe(true);
+    expect(messages[0]).toMatchObject({ action: "acquire", kind: "manipulation_planning" });
+  });
+  it("requests arm takeover only when the server can interrupt the Agent turn", () => {
+    const { core, messages } = fixture();
+    core.apply({ ...state(1), mode: "agent", motion_busy: true });
+    expect(core.begin("manipulation_following", "hand", pose(1), { group_id: "arm" })).toBe(false);
+    core.apply({ ...state(2), mode: "agent", motion_busy: true, arm_takeover_available: true });
+    expect(core.begin("manipulation_following", "hand", pose(1), { group_id: "arm" }, true)).toBe(true);
+    expect(messages[0]).toMatchObject({ action: "takeover", kind: "manipulation_following" });
+  });
   it("predicts immediately while acquisition is pending without a motion credential", () => {
     const { core, messages } = fixture();
     core.begin("live", "hand", pose(0)); core.update(pose(2));
@@ -259,6 +273,9 @@ it("retains a complete released draft through snapshots before the final cumulat
   core.apply({ ...state(3), targets: [target] });
   expect(core.snapshot("manipulation", "arm")).toMatchObject({ settling: true, settings: { gripper: 1 } });
   core.apply({ ...state(4), targets: [{ ...target, gripper: 1 }] });
+  expect(core.snapshot("manipulation", "arm").settling).toBe(true);
+  core.accept({ type: "interaction_result", request_id: release.request_id, epoch: "robot", revision: 4,
+    status: "accepted", code: "released" });
   expect(core.snapshot("manipulation", "arm").settling).toBe(false);
 });
 

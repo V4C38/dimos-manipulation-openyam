@@ -408,6 +408,43 @@ async def test_five_maximum_jpegs_ignore_empty_download_budget_and_yield_to_cont
 
 
 @pytest.mark.asyncio
+async def test_polled_plan_cannot_interrupt_an_exact_preview_transfer() -> None:
+    store = BulkAssetStore()
+    plan = _plan(250)
+    preview = store.compact({"type": "motion_preview", "plan_id": plan["plan_id"], "trajectory": plan})
+    polled = store.compact({"type": "manipulation_state", "plan": plan})
+    preview_asset = store.get("trajectory", preview["trajectory_ref"])
+    polled_asset = store.get("trajectory", polled["plan_ref"])
+    assert preview_asset is not None and len(preview_asset.records) > 1
+    assert polled_asset is not None
+
+    sent: asyncio.Queue[dict] = asyncio.Queue()
+    release = asyncio.Event()
+
+    class Socket:
+        async def send(self, value: str) -> None:
+            await sent.put(json.loads(value))
+            await release.wait()
+
+    peer = BulkPeer(Socket(), store.epoch, TokenBucket(1e9, 1e9), lambda: 1, lambda: False)
+    peer.enqueue(preview_asset)
+    worker = asyncio.create_task(peer.run())
+    try:
+        first = await asyncio.wait_for(sent.get(), 1)
+        peer.enqueue(polled_asset)
+        release.set()
+        records = [first] + [
+            await asyncio.wait_for(sent.get(), 1)
+            for _ in range(len(preview_asset.records) + len(polled_asset.records) - 1)
+        ]
+        assert records == [json.loads(record) for record in (*preview_asset.records, *polled_asset.records)]
+        assert records[0]["data"]["metadata"]["plan_id"] == plan["plan_id"]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_inflight_asset_requests_deduplicate_but_new_revision_replaces() -> None:
     class Socket:
         def __init__(self):

@@ -359,6 +359,7 @@ export class ManipulationFramePresenter {
       finishing: intent.finishing === true, offset: intent.targetOffset, sharedDraft: intent.sharedDraft,
     });
     const status: EndEffectorStatusInput = { blocked: intent.blocked === true, fresh: intent.fresh,
+      blockedLabel: ["Grip unconfirmed", "Object held", "Planning"].includes(intent.activity) ? intent.activity : undefined,
       stopped: intent.stopped, moving: intent.executing || intent.resetting, rejection: input.rejection };
     return { group, observed, root, activePlan, targetVisible, displaced, playback, ...sampled, path,
       pathOpacity: manipulationPathOpacity(intent, !selected && state.following === true && !input.rejection, !!activePlan),

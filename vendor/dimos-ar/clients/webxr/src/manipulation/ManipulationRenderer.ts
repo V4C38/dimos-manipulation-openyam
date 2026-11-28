@@ -5,7 +5,6 @@ import { registerRayTarget } from "../input/WebXRInteraction";
 import { EndEffectorStatusView } from "../presentation/NotificationPill";
 import { endEffectorAngles, ARM_VISUAL_STYLE, armPointDisplacement, armLinkWeight, armLinkPresentation, ArmMeshFade, ManipulationPreviewPlayback, type ManipulationSnapshot } from "@dimos-ar-client/manipulation/ManipulationPresentation";
 
-import { ARM_PANEL_STYLE } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 import { ManipulationFramePresenter } from "@dimos-ar-client/manipulation/ArmPresentation";
 import { Text } from "troika-three-text";
 import { disposeTextResources, UI_FONT_REGULAR, syncText } from "../presentation/SceneResources";
@@ -113,7 +112,8 @@ export class ManipulationRenderer {
     1.3,
   );
   readonly path = this.pathStroke.object;
-  private pathKey = "";
+  private pathRevision: number | null = null;
+  private pathOrigin: ClientTrackingOrigin | null = null;
   private lastFrameTime = 0;
   private readonly meshFade = new ArmMeshFade();
   private readonly pointFade = new ArmMeshFade();
@@ -181,10 +181,7 @@ export class ManipulationRenderer {
     for (const { label } of this.debugNodes.values()) label.lookAt(position);
   }
   resetPanel(): void {
-    this.baseMarker.attach(this.panel);
-    this.panel.position.set(0,-0.13,0);
-    this.panel.quaternion.identity();
-    this.panel.scale.setScalar(ARM_PANEL_STYLE.defaultScale);
+    this.controlsView.miniPanel.dock(this.baseMarker);
     this.pinned = false;
   }
   detachPanel(): void { this.object.attach(this.panel); this.pinned = true; }
@@ -212,6 +209,7 @@ export class ManipulationRenderer {
       intent,
     } = input;
     const fresh = intent.fresh;
+    this.controlsView.setEmergencyMode(intent.stopped);
     const recorded = state?.read_only === true;
     this.modelRenderer.tick(now, (fresh || recorded) && !!state?.available && !!origin);
     if (intent.retainingFeedback && origin && !recorded) {
@@ -247,7 +245,7 @@ export class ManipulationRenderer {
     }
     if (this.modelRenderer.model?.revision !== state.model.revision) {
       this.modelRenderer.rebuild(state.model);
-      this.pathKey = "";
+      this.pathRevision = null;
       this.framePresenter.reset();
     }
     const model = state.model;
@@ -281,8 +279,10 @@ export class ManipulationRenderer {
         failed: input.rejection !== null, failedLink: model.joints.some(j => j.child === name && input.rejection?.failedJoints?.includes(j.name)) });
       const alpha = this.meshFade.sample(name, style.visible ? style.alpha : 0);
       const fillAlpha = this.fillFade.sample(name, style.showFill ? style.alpha : 0);
-      const pointWeight = armPointDisplacement(measured[name], preview[name]);
       ghost.visible = alpha > 0.0001;
+      this.place(ghost, composePose(rootPose, preview[name]), origin);
+      if (!ghost.visible) continue;
+      const pointWeight = armPointDisplacement(measured[name], preview[name]);
       ghost.traverse(part => {
         if (!(part instanceof THREE.Mesh)) return;
         const material = part.material as THREE.ShaderMaterial;
@@ -295,8 +295,8 @@ export class ManipulationRenderer {
             let changed = initial;
             for (let i = 0; i < starts.count; i++) {
               const previousA = initial ? 0 : weights.getX(i), previousB = initial ? 0 : weights.getY(i);
-              const nextA = this.pointFade.sampleValue(previousA, style.pointVisible ? (style.floor + Math.max(0, pointWeight(a[i*3],a[i*3+1],a[i*3+2]) - style.floor) * style.displacementBoost) : 0);
-              const nextB = this.pointFade.sampleValue(previousB, style.pointVisible ? (style.floor + Math.max(0, pointWeight(b[i*3],b[i*3+1],b[i*3+2]) - style.floor) * style.displacementBoost) : 0);
+              const nextA = Math.fround(this.pointFade.sampleValue(previousA, style.pointVisible ? (style.floor + Math.max(0, pointWeight(a[i*3],a[i*3+1],a[i*3+2]) - style.floor) * style.displacementBoost) : 0));
+              const nextB = Math.fround(this.pointFade.sampleValue(previousB, style.pointVisible ? (style.floor + Math.max(0, pointWeight(b[i*3],b[i*3+1],b[i*3+2]) - style.floor) * style.displacementBoost) : 0));
               if (nextA !== previousA || nextB !== previousB || initial) { weights.setXY(i,nextA,nextB); changed = true; }
             }
             geometry.userData.armWeightsInitialized = true;
@@ -313,7 +313,7 @@ export class ManipulationRenderer {
           let changed = false;
           for (let i = 0; i < positions.count; i++) {
             const previous = weights.getX(i);
-            const next = this.pointFade.sampleValue(previous, style.pointVisible ? (style.floor + Math.max(0, pointWeight(points[i*3],points[i*3+1],points[i*3+2]) - style.floor) * style.displacementBoost) : 0);
+            const next = Math.fround(this.pointFade.sampleValue(previous, style.pointVisible ? (style.floor + Math.max(0, pointWeight(points[i*3],points[i*3+1],points[i*3+2]) - style.floor) * style.displacementBoost) : 0));
             if (next !== previous) { weights.setX(i,next); changed = true; }
           }
           if (changed) weights.needsUpdate = true;
@@ -321,15 +321,13 @@ export class ManipulationRenderer {
           material.uniforms.uColor.value.setHex(style.color);
         }
       });
-      if (preview)
-        this.place(ghost, composePose(rootPose, preview[name]), origin);
     }
     this.handle.collider.userData.interactionEnabled = intent.canManipulate;
     this.path.visible = frame.path.visible && !!group?.tip_frame;
     this.pathStroke.setStyle(WORLD_DASH_STYLE.widthM * 0.65, frame.pathOpacity);
-    const pathKey = JSON.stringify([frame.path.revision, origin]);
-    if (pathKey !== this.pathKey) {
-      this.pathKey = pathKey;
+    if (frame.path.revision !== this.pathRevision || origin !== this.pathOrigin) {
+      this.pathRevision = frame.path.revision;
+      this.pathOrigin = origin;
       const points = frame.path.points.map(position => clientTrackingToWebxrPose(
         mapToClientTrackingPose({ position, orientation: [0, 0, 0, 1] }, origin)).position);
       this.pathStroke.setSegments(points.slice(0, -1).flatMap((point, i) => [point, points[i + 1]]), true);

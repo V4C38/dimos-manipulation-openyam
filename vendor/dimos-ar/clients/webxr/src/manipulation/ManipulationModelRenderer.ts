@@ -29,10 +29,13 @@ export function armMaterial(): THREE.ShaderMaterial {
 }
 
 
-export function visualProfile(model: ManipulationModel): { rootMeshRotationY: number } {
+export function visualProfile(model: ManipulationModel): { rootMeshRotationY: number; modelHeightM: number } {
   if (model.visual_profile !== undefined && model.visual_profile !== "openyam" && model.visual_profile !== "openyam_legacy")
     throw new Error(`Unsupported manipulation visual profile: ${model.visual_profile}`);
-  return { rootMeshRotationY: model.visual_profile === "openyam_legacy" ? 0 : Math.PI / 2 };
+  return {
+    rootMeshRotationY: model.visual_profile === "openyam_legacy" ? 0 : Math.PI / 2,
+    modelHeightM: model.visual_profile === undefined ? 0 : 0.10,
+  };
 }
 
 
@@ -71,6 +74,8 @@ export class ManipulationModelRenderer {
     if (this.disposed) return;
     this.clear();
     this.model = model;
+    // The arm meshes and their picking surfaces share a presentation-only offset.
+    this.object.position.y = visualProfile(model).modelHeightM;
     const generation = ++this.assetGeneration;
     this.load(model, generation);
   }
@@ -129,6 +134,7 @@ export class ManipulationModelRenderer {
                 ARM_VISUAL_STYLE.gapM, ARM_VISUAL_STYLE.minimumPixels);
               stroke.setSegments(points);
               stroke.setStyle(ARM_VISUAL_STYLE.widthM, ARM_VISUAL_STYLE.opacity);
+              stroke.object.material.uniforms.uColor.value.setHex(ARM_VISUAL_STYLE.color);
               stroke.object.userData.armOutline = true;
               stroke.object.raycast = () => {};
               part.add(stroke.object);
@@ -192,6 +198,7 @@ export class ManipulationModelRenderer {
     this.previewMeshes.clear();
     this.ghosts.clear();
     this.model = null;
+    this.object.position.y = 0;
     this.assetMessage = "";
     this.retryAt = null;
     this.retryAttempt = 0;

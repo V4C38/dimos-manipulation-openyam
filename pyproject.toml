@@ -15,8 +15,13 @@ dependencies = [
     "trimesh>=4.12,<5",
 ]
 
+[project.optional-dependencies]
+perception = ["ultralytics>=8.3.70"]
+
 [project.entry-points."dimos.blueprints"]
+openyam-ar-bench-scan = "openyam_coordinator_agentic.blueprints.bench_scan:openyam_ar_bench_scan"
 openyam-ar-grasp-agent = "openyam_coordinator_agentic.blueprints.ar:openyam_ar_grasp_agent"
+openyam-ar-intent-agentic = "openyam_coordinator_agentic.blueprints.ar:openyam_ar_grasp_agent"
 openyam-planner-coordinator-agent = "openyam_coordinator_agentic.blueprints.agentic:openyam_planner_coordinator_agent"
 openyam-grasp-graspgenx-agent = "openyam_coordinator_agentic.blueprints.grasp:openyam_grasp_graspgenx_agent"
 

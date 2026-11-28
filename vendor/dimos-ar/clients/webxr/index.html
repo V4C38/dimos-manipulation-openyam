@@ -15,17 +15,18 @@
       <main>
         <label for="hmd">Headset</label>
         <select id="hmd" disabled></select>
-        <button id="enter" type="button" disabled>Connect</button>
+        <button id="enter" type="button" disabled>Grant Permissions</button>
         <p id="status" role="status" aria-live="polite">Starting…</p>
-        <div id="microphone-setup" hidden>
-          <button id="enable-microphone" type="button" aria-describedby="microphone-status">Enable microphone</button>
-          <p id="microphone-status" role="status"></p>
-        </div>
+        <p id="microphone-status" role="status"></p>
       </main>
       </section>
       <aside class="landing-panel connection-panel" aria-label="Robot and available features">
         <h2 data-info="robot">Robot</h2>
-        <p class="robot-status" role="status"><span class="robot-status-dot" aria-hidden="true"></span><span data-info="status">Connecting…</span></p>
+        <p class="robot-status" role="status"><span class="robot-status-dot" aria-hidden="true"></span><span data-info="status">Disconnected</span></p>
+        <div class="connection-actions">
+          <button id="connect" type="button" disabled>Connect</button>
+          <button id="auto-connect" type="button" role="switch" aria-checked="false" disabled>Auto-connect</button>
+        </div>
         <p class="feature-heading">Available features</p>
         <ul class="feature-list" aria-label="Available features">
           <li data-feature="manipulation" hidden><span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21h16M7 21v-5l5-5-4-5 3-3 7 8-5 6v4M16 4l4-1 1 4" /></svg></span><span>Manipulation</span></li>

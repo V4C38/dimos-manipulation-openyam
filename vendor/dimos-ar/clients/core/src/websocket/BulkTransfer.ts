@@ -1,5 +1,5 @@
-import { validateSpatialObject, validateSpatialPoint } from "../spatial/SpatialProtocol";
-import type { BindableWebSocketTransport, ClientClock } from "../ClientContracts";
+import { decodeSpatial, type WorkbenchCameraView, MAX_WORKBENCH_DEPTH_POINTS, validateSpatialObject, validateSpatialObjectPoint, validateSpatialPoint } from "../spatial/SpatialProtocol";
+import type { BindableWebSocketTransport, ClientClock, Vec3 } from "../ClientContracts";
 import type { NavigationMapSnapshot } from "../ClientContracts";
 import { validateManipulationModel } from "../manipulation/ManipulationValidation";
 
@@ -14,7 +14,7 @@ export const BULK_UPLOAD_CHUNKS_PER_TICK = 16;
 const BINARY_MAGIC = 0x32425241;
 type RecordObject = Record<string, unknown>;
 export interface BulkRef { epoch: string; id: string; revision: string | number; }
-type Kind = "model" | "trajectory" | "route" | "spatial_objects" | "spatial_cloud";
+type Kind = "model" | "trajectory" | "route" | "spatial_objects" | "spatial_cloud" | "camera_depth";
 type Entry = { kind: Kind; parts: number; next: number; bytes: number; metadata: RecordObject; first: unknown[]; second: unknown[];
   lastTime: number;
   started: number; updated: number; value?: RecordObject };
@@ -56,7 +56,8 @@ function metadata(entry: Entry): void {
 }
 function item(entry: Entry, value: unknown): void {
   if (entry.kind === "spatial_objects") validateSpatialObject(value);
-  else if (entry.kind === "spatial_cloud") validateSpatialPoint(value);
+  else if (entry.kind === "spatial_cloud") validateSpatialObjectPoint(value);
+  else if (entry.kind === "camera_depth") validateSpatialPoint(value);
   else if (entry.kind === "route") vector(value, 4);
   else if (entry.kind === "trajectory") {
     const raw = object(value), time = finite(raw.time);
@@ -85,7 +86,7 @@ export class BulkTransfer {
   private uploadSerial = 0;
   private upload: { id: number; kind: "localization" | "speech"; data: Uint8Array; offset: number; started: number; admitted: boolean } | null = null;
   private lastUploadResult: BulkUploadResult | null = null;
-  private download: { id: number; bytes: Uint8Array; offset: number; started: number; shared_frame_id: string; sourceGeneration?: number; map?: NavigationMapHeader } | null = null;
+  private download: { id: number; bytes: Uint8Array; offset: number; started: number; shared_frame_id: string; sourceGeneration?: number; map?: NavigationMapHeader; depth?: RecordObject } | null = null;
   private mapGrid: { key: string; cells: NavigationMapSnapshot["cells"] } | null = null;
   private deadline = 0;
   private generation = 0;
@@ -95,7 +96,8 @@ export class BulkTransfer {
     private readonly failed: (reason: string) => void,
     private readonly navigationMap?: (snapshot: NavigationMapSnapshot) => void,
     private readonly wantsNavigationMap?: (header: NavigationMapHeader) => boolean,
-    private readonly invalidNavigationMap?: (error: unknown) => void) {}
+    private readonly invalidNavigationMap?: (error: unknown) => void,
+    private readonly workbenchDepth?: (subscription: string, ts: number, frame: WorkbenchCameraView) => void) {}
   connect(port: BindableWebSocketTransport, hello: { client_id: string; bulk_token: string; bulk_epoch: string; shared_frame_id: string }): void {
     this.reset(); this.port = port; this.epoch = hello.bulk_epoch; this.sharedFrame = hello.shared_frame_id; this.deadline = this.clock.now() + 5;
     const generation = this.generation;
@@ -170,7 +172,10 @@ export class BulkTransfer {
       this.lastUploadResult = { id, kind, status: "rejected", code: "upload_timeout" };
       this.send({ type: "bulk_upload_cancel", upload_id: id }); this.changed();
     }
-    if (this.download && start - this.download.started > 5) { this.fail("Bulk transfer timed out"); return; }
+    if (this.download && start - this.download.started > 5) {
+      if (this.download.depth) this.download = null;
+      else { this.fail("Bulk transfer timed out"); return; }
+    }
     // Fresh camera pixels have an image-age deadline; optional asset parsing follows.
     let sent = 0;
     while (this.ready && this.upload?.admitted && this.upload.offset < this.upload.data.length && (this.port?.bufferedAmount?.() ?? 0) < BULK_UPLOAD_BUFFER_BYTES && sent++ < BULK_UPLOAD_CHUNKS_PER_TICK && this.clock.now() - start < BULK_FRAME_BUDGET_S) {
@@ -200,7 +205,7 @@ export class BulkTransfer {
     let pending = false, unavailable = false, deadline: number | null = null;
     const visit = (value: RecordObject, scope = "active_goal"): RecordObject => {
       const result = { ...value };
-      for (const [field, kind] of [["model", "model"], ["plan", "trajectory"], ["route", "route"], ["trajectory", "trajectory"], ["objects", "spatial_objects"], ["cloud", "spatial_cloud"]] as const) {
+      for (const [field, kind] of [["model", "model"], ["plan", "trajectory"], ["route", "route"], ["trajectory", "trajectory"], ["objects", "spatial_objects"], ["cloud", "spatial_cloud"], ["depth", "camera_depth"]] as const) {
         const raw = result[`${field}_ref`]; if (raw == null) continue;
         const ref = reference(raw); if (ref.epoch !== this.epoch) throw new Error("Bulk reference epoch mismatch");
         const id = key(ref);
@@ -225,6 +230,7 @@ export class BulkTransfer {
           else result.plan = asset.value;
         } else if (kind === "spatial_objects") result.objects = asset.value.objects;
         else if (kind === "spatial_cloud") result.points = asset.value.points;
+        else if (kind === "camera_depth") result.depth_points = asset.value.points;
         else Object.assign(result, asset.value, value, { path_poses: asset.value.path_poses });
       }
       if (result.preview && typeof result.preview === "object") {
@@ -298,6 +304,15 @@ export class BulkTransfer {
         try { map = decodeNavigationMapHeader(raw); }
         catch (error) { this.download = null; this.dropNavigationMap(error); return; }
         if (!this.wantsNavigationMap?.(map)) { this.download = null; return; }
+      } else if (raw.kind === "workbench_depth") {
+        const size = Number(raw.total_bytes);
+        if (raw.shared_frame_id !== this.sharedFrame || typeof raw.subscription_id !== "string" ||
+            !raw.subscription_id || raw.subscription_id.length > 128 ||
+            typeof raw.depth_ts !== "number" || !Number.isFinite(raw.depth_ts) ||
+            size <= 0 || size > MAX_WORKBENCH_DEPTH_POINTS * 12 || size % 12) {
+          this.download = null;
+          return;
+        }
       } else {
         if (raw.kind !== "lidar" || Number(raw.total_bytes) < 16) throw new Error("Invalid LiDAR bulk header");
         if (raw.shared_frame_id !== this.sharedFrame) { this.download = null; return; }
@@ -307,7 +322,8 @@ export class BulkTransfer {
       }
       this.download = { id: Number(raw.id), bytes: new Uint8Array(Number(raw.total_bytes)), offset: 0,
         started: this.clock.now(), shared_frame_id: String(raw.shared_frame_id),
-        sourceGeneration: raw.source_generation as number | undefined, map };
+        sourceGeneration: raw.source_generation as number | undefined, map,
+        depth: raw.kind === "workbench_depth" ? raw : undefined };
       if (map && Number(raw.total_bytes) === 0) {
         this.download = null;
         this.finishNavigationMap(map, new Uint8Array(0));
@@ -316,7 +332,7 @@ export class BulkTransfer {
     }
     if (raw.type !== "bulk_record") throw new Error("Unknown bulk frame");
     const ref = reference(raw); if (ref.epoch !== this.epoch) throw new Error("Bulk record epoch mismatch");
-    if (!["model", "trajectory", "route", "spatial_objects", "spatial_cloud"].includes(String(raw.kind)) || !Number.isSafeInteger(raw.part) || !Number.isSafeInteger(raw.parts) || Number(raw.parts) < 1 || Number(raw.parts) > 2048 || Number(raw.part) < 0 || Number(raw.part) >= Number(raw.parts)) throw new Error("Invalid bulk record ordering");
+    if (!["model", "trajectory", "route", "spatial_objects", "spatial_cloud", "camera_depth"].includes(String(raw.kind)) || !Number.isSafeInteger(raw.part) || !Number.isSafeInteger(raw.parts) || Number(raw.parts) < 1 || Number(raw.parts) > 2048 || Number(raw.part) < 0 || Number(raw.part) >= Number(raw.parts)) throw new Error("Invalid bulk record ordering");
     const id = key(ref); let entry = this.entries.get(id);
     if (this.unavailable.has(id) || this.ignored.has(id) && Number(raw.part) !== 0) return;
     if (!entry) {
@@ -342,7 +358,10 @@ export class BulkTransfer {
     const second = entry.kind === "model" ? data.joints : undefined;
     for (const [items, destination] of [[first, entry.first], [second, entry.second]] as const) {
       if (items === undefined) continue;
-      if (!Array.isArray(items) || items.length > 2048 || destination.length + items.length > (entry.kind === "model" || entry.kind === "spatial_objects" ? 256 : entry.kind === "spatial_cloud" ? 4000 : 16384)) throw new Error("Bulk item budget exceeded");
+      const capacity = entry.kind === "model" || entry.kind === "spatial_objects" ? 256
+        : entry.kind === "spatial_cloud" ? 4000
+        : entry.kind === "camera_depth" ? MAX_WORKBENCH_DEPTH_POINTS : 16384;
+      if (!Array.isArray(items) || items.length > 2048 || destination.length + items.length > capacity) throw new Error("Bulk item budget exceeded");
       for (const value of items) { item(entry, value); destination.push(value); }
     }
     entry.next++; entry.bytes += bytes; this.cacheBytes += bytes; this.counters.records++;
@@ -354,7 +373,7 @@ export class BulkTransfer {
       if (entry.kind === "trajectory" && !entry.first.length) throw new Error("Incomplete bulk asset");
       Object.freeze(entry.first); Object.freeze(entry.second);
       entry.value = entry.kind === "model" ? { ...entry.metadata, links: entry.first, joints: entry.second }
-        : { ...entry.metadata, [entry.kind === "trajectory" ? "trajectory" : entry.kind === "spatial_objects" ? "objects" : entry.kind === "spatial_cloud" ? "points" : "path_poses"]: entry.first };
+        : { ...entry.metadata, [entry.kind === "trajectory" ? "trajectory" : entry.kind === "spatial_objects" ? "objects" : entry.kind === "route" ? "path_poses" : "points"]: entry.first };
       if (entry.kind === "model") validateManipulationModel(entry.value);
       Object.freeze(entry.value); validatedAssets.add(entry.value);
       validatedArrays.set(entry.first, { names: entry.kind === "trajectory" ? entry.metadata.joint_names as string[] : undefined, lastTime: entry.lastTime });
@@ -372,6 +391,19 @@ export class BulkTransfer {
         this.download = null;
         if (download.map) {
           this.finishNavigationMap(download.map, download.bytes);
+        } else if (download.depth) {
+          const raw = download.depth;
+          const view = new DataView(download.bytes.buffer);
+          const points: Vec3[] = [];
+          for (let offset = 0; offset < download.bytes.length; offset += 12) {
+            points.push([view.getFloat32(offset, true), view.getFloat32(offset + 4, true), view.getFloat32(offset + 8, true)]);
+          }
+          try {
+            const frame = decodeSpatial({ ...raw, type: "workbench_camera_view", depth_points: points });
+            if (frame.type === "workbench_camera_view") {
+              this.workbenchDepth?.(String(raw.subscription_id), Number(raw.depth_ts), frame);
+            }
+          } catch { this.counters.dropped++; }
         } else this.lidar(download.bytes, download.sourceGeneration);
       }
     } catch (error) { this.fail(error instanceof Error ? error.message : String(error)); }

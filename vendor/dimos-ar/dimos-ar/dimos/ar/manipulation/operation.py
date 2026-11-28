@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 logger = setup_logger()
 
+_TASK_ENDPOINT_HOLD_GRACE_S = 1.5
+
 
 @dataclass(frozen=True)
 class OperationOutcome:
@@ -108,6 +110,8 @@ class ActiveOperation:
     progress_pose: tuple[float, float] | None = None
     last_measurement_ts: float | None = None
     last_diagnostic_at: float = 0.0
+    endpoint_hold_since: float | None = None
+    last_endpoint_observed_at: float | None = None
 
 
 @dataclass
@@ -212,10 +216,40 @@ class ManipulationOperation:
         if operation is None or operation.admitting or operation.kind in {"resetting", "parking"}:
             return False
         state = backend.get_state()
-        if state.execution_status.name in {"IDLE", "UNCERTAIN"}:
+        execution = state.execution_status.name
+        task_motion = bool(self.plan and self.plan.get("task_id"))
+        if execution == "UNCERTAIN" or (task_motion and execution == "FAULT"):
             return False
-        active = state.execution_status.name in {"ACCEPTED", "EXECUTING"}
+        active = execution in {"ACCEPTED", "EXECUTING"}
         now = time.monotonic()
+        duration = 0.0 if self.plan is None else self.plan.get("duration", 0.0)
+        elapsed = None if operation.started_at is None else now - operation.started_at
+        # Allow a full trajectory at the supported 50% thermal derate,
+        # plus endpoint holding and observation slack.
+        task_timed_out = (
+            task_motion and not stopped and elapsed is not None
+            and elapsed >= 2 * duration + _TASK_ENDPOINT_HOLD_GRACE_S + 1.0
+        )
+        if execution == "IDLE" or (task_motion and execution == "NO_EXECUTION"):
+            if task_timed_out and operation.phase == "motion":
+                return self.finish("failed", "Native trajectory stopped without completion")
+            return False
+        endpoint_holding, endpoint_observed_at = backend.endpoint_status
+        if task_motion:
+            endpoint_holding = (
+                endpoint_holding
+                and operation.started_at is not None
+                and operation.started_at <= endpoint_observed_at
+                and 0 <= now - endpoint_observed_at <= feedback_max_age_s
+            )
+            if endpoint_holding:
+                last_endpoint = operation.last_endpoint_observed_at
+                if last_endpoint is None or endpoint_observed_at - last_endpoint > feedback_max_age_s:
+                    operation.endpoint_hold_since = endpoint_observed_at
+                operation.last_endpoint_observed_at = endpoint_observed_at
+            else:
+                operation.endpoint_hold_since = None
+                operation.last_endpoint_observed_at = None
         observed = state.groups.get(operation.group) if operation.group else None
         pose = observed.end_effector_pose if observed else None
         target = operation.endpoint_pose
@@ -233,8 +267,8 @@ class ManipulationOperation:
         eligible = (
             near
             and not stopped
-            and operation.started_at is not None
-            and now - operation.started_at >= (self.plan or {}).get("duration", 0) * 0.95
+            and elapsed is not None
+            and elapsed >= duration * 0.95
         )
         operation.settled_at = (
             (operation.settled_at if operation.settled_at is not None else now)
@@ -255,10 +289,19 @@ class ManipulationOperation:
                 orientation_rad=angle,
                 settled_at=operation.settled_at,
                 measurement_ts=measurement_ts,
-                execution=state.execution_status.name,
+                execution=execution,
             )
 
-        final_phase = backend.endpoint_holding or state.execution_status.name == "COMPLETED"
+        pose_settled = (
+            new_measurement
+            and operation.settled_at is not None
+            and now - operation.settled_at >= 0.5
+        )
+        completed = execution == "COMPLETED"
+        if task_timed_out and operation.phase == "motion" and completed and not pose_settled:
+            return self.finish("failed", "Endpoint feedback did not confirm arrival")
+
+        final_phase = endpoint_holding or completed
         if (
             final_phase
             and new_measurement
@@ -275,38 +318,55 @@ class ManipulationOperation:
                 operation.progress_pose = (distance, angle)
                 operation.stalled_at = now
             elif operation.stalled_at is not None and now - operation.stalled_at >= 2:
+                if task_motion and completed:
+                    return self.finish("failed", "Target not reached")
                 receipt = backend.cancel()
                 if receipt.status.name not in {"UNCERTAIN", "FAULT"}:
                     return self.finish("failed", "Target not reached")
         if (
             operation.phase == "motion"
             and not active
-            and state.execution_status.name in {"ABORTED", "FAULT", "FAILED", "CANCELLED"}
+            and execution in {"ABORTED", "FAULT", "FAILED", "CANCELLED"}
         ):
             return self.finish("failed", "Target not reached")
         if (
             operation.phase == "motion"
-            and state.execution_status.name == "COMPLETED"
-            and target is not None
-            and (
-                not new_measurement
-                or operation.settled_at is None
-                or now - operation.settled_at < 0.5
-            )
+            and completed
+            and (target is not None or task_motion)
+            and not pose_settled
         ):
             return False
         if operation.phase == "motion":
-            completed = state.execution_status.name == "COMPLETED"
             if active:
-                if (
-                    not new_measurement
-                    or operation.settled_at is None
-                    or now - operation.settled_at < 0.5
-                ):
-                    return False
-                receipt = backend.cancel()
-                if receipt.status.name in {"UNCERTAIN", "FAULT"}:
-                    return False
+                if task_motion:
+                    hold_since = operation.endpoint_hold_since
+                    hold_age = None if hold_since is None else now - hold_since
+                    near_pose_fallback = (
+                        pose_settled
+                        and hold_age is not None
+                        and hold_age >= _TASK_ENDPOINT_HOLD_GRACE_S
+                    )
+                    if stopped or (not near_pose_fallback and not task_timed_out):
+                        return False
+                    receipt = backend.cancel()
+                    status = receipt.status.name
+                    if status not in {"COMPLETED", "ABORTED", "NO_EXECUTION", "IDLE"}:
+                        return False
+                    if not near_pose_fallback or status != "COMPLETED":
+                        return self.finish("failed", "Trajectory completion timed out")
+                    logger.warning(
+                        "Arm task completed by near-pose fallback",
+                        operation_id=operation.id,
+                        hold_age_s=hold_age,
+                        distance_m=distance,
+                        orientation_rad=angle,
+                    )
+                else:
+                    if not pose_settled:
+                        return False
+                    receipt = backend.cancel()
+                    if receipt.status.name in {"UNCERTAIN", "FAULT"}:
+                        return False
                 completed = True
             if not completed or stopped:
                 return False

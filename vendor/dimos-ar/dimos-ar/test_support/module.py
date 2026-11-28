@@ -66,6 +66,7 @@ def _module_with_localization(
     agent_available: bool = False,
 ) -> ARModule:
     module = object.__new__(ARModule)
+    module._initialize_spatial_intents()
     module.config = ARModuleConfig(localization=LocalizationConfig(providers=[
         LocalizationProviderConfig(type=provider, map_code="test-map" if provider == "vps" else None)
         for provider in providers
@@ -91,6 +92,7 @@ def _module_with_localization(
         observations=Mock(), reset=Mock(), on_goal_reached=Mock(),
     )
     module._replay_mode = False
+    module._monitor_live_go2 = False
     module._ws_server = _FakeWs()  # type: ignore[assignment]
     module._profile = profile
     module.human_input = SimpleNamespace(transport=None, publish=lambda _text: None)

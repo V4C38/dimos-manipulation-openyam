@@ -24,7 +24,7 @@ export class LandingInfoPresenter {
   }
   private render(view: ARModuleSessionState | null): void {
     const hello = view?.connection === "ready" ? view.hello : null;
-    this.set("status", view?.connection === "ready" ? "Connected" : view?.connection === "connecting" || view?.connection === "awaiting_hello" ? "Connecting…" : view?.connection === "failed" ? "Reconnecting…" : "Disconnected");
+    this.set("status", view?.connection === "ready" ? "Connected" : view?.connection === "connecting" || view?.connection === "awaiting_hello" ? "Connecting…" : view?.connection === "failed" ? "Reconnecting…" : view?.lastError ? "Connection failed" : "Disconnected");
     this.root.dataset.connection = view?.connection ?? "disconnected";
     this.set("robot", hello?.robot.display_name ?? "Robot");
     this.detail("robot-ip", hello?.server_info?.robot_ip);

@@ -68,7 +68,7 @@ for (const phase of ["checking", "installing", "starting", "running", "stopping"
   });
 }
 
-test("pending CAN setup blocks Start without marking DimOS installation incomplete", () => {
+test("pending CAN setup blocks Start without marking dimOS installation incomplete", () => {
   const view = launcherPresentation({
     status: { phase: "ready", check_ok: true }, manipulation: true, simulated: false,
     can: { state: "needs_setup", ready: false }, planner: { ready: true }, settingUp: false,
@@ -79,7 +79,7 @@ test("pending CAN setup blocks Start without marking DimOS installation incomple
   assert.equal(view.startDisabled, true);
 });
 
-test("DimOS install badge stays clear while the planner is pending", () => {
+test("dimOS install badge stays clear while the planner is pending", () => {
   const view = launcherPresentation({
     status: { phase: "ready", check_ok: true }, manipulation: true, simulated: true,
     can: { ready: true }, planner: { ready: false }, settingUp: false,
@@ -325,4 +325,21 @@ test("replay scrubber holds the draft and serializes the latest seek", async () 
   requests[1].resolve(response({}));
   await new Promise(setImmediate);
   assert.equal(root.hidden, true);
+});
+
+test("CAN setup remains available while dependency checks are incomplete", () => {
+  const facts = {
+    status: { phase: "ready", check_ok: false, dimos_python: "/venv/bin/python" },
+    manipulation: true, simulated: false, can: { state: "missing" },
+    planner: { ready: false }, settingUp: false,
+  };
+  for (const state of ["missing", "down", "unconfigured", "bus_off", "error"]) {
+    const view = launcherPresentation({ ...facts, can: { state } });
+    assert.equal(view.canNeedsSetup, true);
+    assert.equal(view.canSetupDisabled, false);
+    assert.equal(view.startDisabled, true);
+  }
+  assert.equal(launcherPresentation({ ...facts, settingUp: true }).canSetupDisabled, true);
+  assert.equal(launcherPresentation({ ...facts, status: { ...facts.status, phase: "running" } }).canSetupDisabled, true);
+  assert.equal(launcherPresentation({ ...facts, simulated: true }).canNeedsSetup, false);
 });

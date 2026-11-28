@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import copy
+from dataclasses import replace
 import hashlib
 import threading
 import time
@@ -19,6 +20,7 @@ from dimos.ar.manipulation.operation import (
     PlanPreview,
     TargetRetirement,
 )
+from dimos.ar.manipulation.payload import split_finger_sweeps
 from dimos.ar.manipulation.ports import ManipulationBackend
 from dimos.ar.manipulation.protocol import (
     ExecutionNotStartedError,
@@ -27,7 +29,7 @@ from dimos.ar.manipulation.protocol import (
     rejection_result,
     spatial_error_code,
 )
-from dimos.ar.manipulation.task import TaskContext, TaskFence
+from dimos.ar.manipulation.task import TaskContext, TaskFence, trajectory_task_context
 from dimos.ar.numeric import measurement_is_fresh
 from dimos.ar.replication.manipulation_authority import (
     ManipulationAdmission,
@@ -54,6 +56,7 @@ class ManipulationRuntime:
         self.started = False
         self.tasks = TaskFence()
         self._task_command_lock = threading.Lock()
+        self._retreat_contact: tuple[TaskContext, str, tuple[str, ...]] | None = None
         self._pending_native: NativeAdmission | None = None
         self._target_retirement: TargetRetirement | None = None
         self._authority = ManipulationAuthorityFence()
@@ -78,14 +81,30 @@ class ManipulationRuntime:
             self.tasks.retire(context)
             raise
 
-    def heartbeat_task(self, context: TaskContext) -> None:
-        self.tasks.require(context)
-        self.tasks.reserve(context)
-        self.adapter.module._control_coordinator.task_reserve(context)
+    def heartbeat_task(self, context: TaskContext) -> bool:
+        with self.tasks.lock:
+            current = self.tasks.current
+            if current is None or current.identity != context.identity or time.monotonic() >= current.deadline:
+                return False
+        if not self.adapter.module._control_coordinator.task_renew(context):
+            return False
+        return self.tasks.renew(context)
 
     def retire_task(self, context: TaskContext) -> None:
-        self.tasks.retire(context)
-        self.adapter.module._control_coordinator.task_retire(context)
+        with self.lock:
+            current = self.tasks.current
+            stop = (
+                current is not None and current.identity == context.identity
+                and self.operation.id is not None
+            )
+            self.tasks.retire(context)
+            if self._retreat_contact is not None and self._retreat_contact[0].identity == context.identity:
+                self._retreat_contact = None
+            generation = self.session.generation
+        if stop:
+            self.emergency_stop(expected_generation=generation)
+        else:
+            self.adapter.module._control_coordinator.task_retire(context)
 
     def plan_context(self) -> dict[str, Any]:
         payload = self.adapter.payload
@@ -114,6 +133,8 @@ class ManipulationRuntime:
             return self.snapshot()
         if action == "get_state":
             return self.adapter.get_state()
+        if action == "gripper_measurement":
+            return self.fresh_gripper(context.group_id)
         if action == "list_planning_groups":
             return self.adapter.list_planning_groups()
         if action == "measured_group_samples":
@@ -146,8 +167,39 @@ class ManipulationRuntime:
             raise ManipulationError("busy", "task command still pending")
         try:
             self.tasks.require(context)
-            if action == "set_payload":
-                self.adapter.set_payload(body.get("payload"))
+            if action in ("set_payload", "release_payload"):
+                with self.tasks.lock:
+                    self.tasks.require(context)
+                    if action == "release_payload":
+                        obstacle = body["obstacle"]
+                        contacts: tuple[str, ...] = ()
+                        if body.get("scoped_finger_retreat") is True:
+                            payload = self.adapter.payload
+                            if payload is None or obstacle.name != f"placed:{payload.object_id}":
+                                raise ValueError("Released object does not match the attached payload")
+                            split, contacts = split_finger_sweeps(self.config.model)
+                            if split is not self.config.model or not contacts:
+                                raise ValueError("Released object requires separate finger sweep links")
+                        if not self.adapter.module._world_monitor.add_obstacle(
+                            replace(obstacle, touch_links=())
+                        ):
+                            raise ValueError("Could not register placed object for retreat")
+                        self._retreat_contact = (context, obstacle.name, contacts) if contacts else None
+                    workers = self.adapter.replace_payload(body.get("payload"))
+                # Retiring a planning process can block. Stop must still acquire the task fence.
+                for worker in workers:
+                    if worker is not None:
+                        worker.close()
+                result = {"status": "completed"}
+            elif action == "clear_retreat_obstacle":
+                name = body["name"]
+                if not isinstance(name, str) or not name.startswith("placed:"):
+                    raise ValueError("Invalid retreat obstacle")
+                self.tasks.effect(
+                    context, lambda: self.adapter.module._world_monitor.remove_obstacle(name)
+                )
+                if self._retreat_contact is not None and self._retreat_contact[1] == name:
+                    self._retreat_contact = None
                 result = {"status": "completed"}
             elif action == "plan_to_poses":
                 result = self.plan_or_evaluate(
@@ -158,7 +210,18 @@ class ManipulationRuntime:
                     {},
                     None,
                 )
-            elif action in {"plan_to_joints", "plan_absolute_cartesian"}:
+                context = self.task_read(context, "task_context", {})
+            elif action in {
+                "plan_to_joints", "plan_grasp_transit", "plan_absolute_cartesian",
+                "plan_retreat_after_release",
+            }:
+                options = {}
+                if action == "plan_retreat_after_release":
+                    permit = self._retreat_contact
+                    if permit is None or (permit[0].identity, permit[1]) != (context.identity, body.get("obstacle")):
+                        raise ValueError("No released object contact permit for this task")
+                    options["retreat_contact"] = permit[1:]
+                    self._retreat_contact = None
                 self.fresh(context.group_id)
                 with self.lock:
                     self.require_owner(context.actor_session, context.group_id)
@@ -184,13 +247,25 @@ class ManipulationRuntime:
                                 "speed_scale", getattr(self.config, "default_speed_scale", 1.0)
                             ),
                         )
+                    elif action == "plan_grasp_transit":
+                        result_plan = self.adapter._plan(
+                            action,
+                            self.pose(body["pregrasp"]),
+                            grasp=self.pose(body["grasp"]),
+                            planning_group=context.group_id,
+                            speed_scale=getattr(self.config, "default_speed_scale", 1.0),
+                        )
                     else:
                         result_plan = self.adapter._plan(
                             "plan_absolute_cartesian",
                             self.pose(body),
                             planning_group=context.group_id,
+                            **options,
                         )
-                    self.tasks.require(context)
+                    # Planning is side-effect-free and may take longer than one
+                    # lease interval when loading a new payload model. Revalidate
+                    # the same reservation against its latest heartbeat.
+                    context = self.task_read(context, "task_context", {})
                     result = self.plan_preview(context.group_id, result_plan, None)
                     with self.lock:
                         if generation != self.session.generation:
@@ -206,8 +281,14 @@ class ManipulationRuntime:
                     or plan.get("task_generation") != context.task_generation
                     or any(plan.get(k) != v for k, v in self.plan_context().items())
                 ):
-                    raise ManipulationError("retired", "task plan context changed")
-                result = self.execute(context.actor_session, context.group_id, body, None)
+                    return {"status": "rejected", "message": "Task plan context changed"}
+                token = trajectory_task_context.set(context)
+                try:
+                    result = self.execute(context.actor_session, context.group_id, body, None)
+                except ExecutionNotStartedError as exc:
+                    return {"status": "rejected", "message": str(exc)}
+                finally:
+                    trajectory_task_context.reset(token)
             elif action == "set_gripper_position":
                 self.fresh(context.group_id)
                 with self.lock:
@@ -351,6 +432,52 @@ class ManipulationRuntime:
         ):
             raise ManipulationError("stale_feedback", "joint feedback is stale or unavailable")
         return observed
+
+    def fresh_gripper(self, group: str) -> tuple[float, float | None] | None:
+        self.fresh(group)
+        measurement = self.adapter.gripper_measurements.get(group)
+        if measurement is None or not measurement_is_fresh(
+            measurement[0], time.time(), self.config.feedback_max_age_s
+        ):
+            return None
+        return measurement
+
+    def reconcile_empty_payload(self, group: str, object_id: str, revision: int) -> bool:
+        """Detach an uncertain payload without motion after confirmed empty feedback."""
+        previous = 0.0
+        samples = 0
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            with self.lock, self.tasks.lock:
+                payload = self.adapter.payload
+                if (
+                    self.tasks.current is not None or self.operation.id is not None
+                    or self._pending_native is not None or self.session.stopped
+                    or self.following_tail is not None
+                ):
+                    return False
+                if payload is not None and (payload.object_id, payload.revision) != (object_id, revision):
+                    return False
+                try:
+                    feedback = self.fresh_gripper(group)
+                except ValueError:
+                    return False
+                if feedback is None:
+                    return False
+                ts, value = feedback
+                if ts > previous:
+                    previous = ts
+                    samples = samples + 1 if value is not None and 0 <= value <= .005 else 0
+                if samples == 3:
+                    workers = () if payload is None else self.adapter.replace_payload(None)
+                    break
+            time.sleep(.05)
+        else:
+            return False
+        for worker in workers:
+            if worker is not None:
+                worker.close()
+        return True
 
     def target_retired(self, admission: ManipulationAdmission | None) -> bool:
         retirement = self._target_retirement
@@ -541,8 +668,8 @@ class ManipulationRuntime:
         # Validate again at the domain boundary, including direct RPC callers.
         message = decode_request({**request, "request_id": "domain"})
         action, group, body = message.action, message.group_id, message.payload
-        if getattr(self.adapter, "payload", None) is not None and action in {"acquire", "update"}:
-            raise ManipulationError("rejected", "unchecked following unavailable with payload")
+        if getattr(self.adapter, "payload", None) is not None and action in {"acquire", "update", "gripper", "reset_joints"}:
+            raise ManipulationError("rejected", "Use checked placement while holding an object")
         if self.tasks.current is not None and action not in {"cancel"}:
             raise ManipulationError("busy", "trusted task owns manipulation")
         with self.lock:
@@ -599,6 +726,7 @@ class ManipulationRuntime:
                 self.authority().stop(epoch, revision)
             task = self.tasks.current
             self.tasks.retire()
+            self._retreat_contact = None
             was_stopped = self.session.begin_cancel()
             self.retire()
             generation = self.session.generation
@@ -889,6 +1017,12 @@ class ManipulationRuntime:
                 if generation != self.session.generation or self.session.stopped:
                     raise ExecutionNotStartedError("retired", "execution admission retired")
                 self.require_admission(admission, allow_released=True)
+                task_context = trajectory_task_context.get()
+                if task_context is not None:
+                    try:
+                        self.tasks.require(task_context)
+                    except ValueError as exc:
+                        raise ExecutionNotStartedError("retired", str(exc)) from exc
             result = self.adapter.execute(blocking=False, plan_id=body["plan_id"])
         except ExecutionNotStartedError:
             with self.lock:
@@ -1103,8 +1237,9 @@ class ManipulationRuntime:
         state = self.adapter.get_state()
         groups = self.adapter.list_planning_groups()
         if self.descriptor is None:
+            display_model = getattr(self.config, "display_model", None) or self.config.model.model
             self.descriptor = describe_model(
-                self.config.model.model.load().xml,
+                display_model.load().xml,
                 self.config.model_asset_url,
                 visual_profile=self.config.model_visual_profile,
                 gripper_open_at_lower=self.config.gripper_open_at_lower,
@@ -1281,6 +1416,7 @@ class ManipulationRuntime:
             if epoch is not None and revision is not None:
                 self.authority().stop(epoch, revision)
             self.tasks.retire()
+            self._retreat_contact = None
             self.session.latch_stop()
             self.retire()
             generation = self.session.generation

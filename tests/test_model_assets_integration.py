@@ -4,8 +4,11 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import xml.etree.ElementTree as ET
 
+import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 pytest.importorskip("dimos.ar")
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,3 +72,24 @@ def test_operational_home_is_inside_fork_command_envelope():
     validate_soft_endpoint(selected, target)
     for name, (lower, upper) in soft_joint_limits(selected).items():
         assert lower <= target[name] <= upper
+
+
+def test_calibrated_joint_origin_preserves_encoder_limits():
+    from openyam_coordinator_agentic.collision_model import model_config
+    from openyam_coordinator_agentic.config import load_workspace_config
+
+    profile = load_workspace_config(ROOT / "workspace-config/openyam_bench.json")
+    source = model_config(profile.collision_model, robot="arm").model
+    raw = ET.fromstring(profile.planning_model(source).load().xml)
+    profile.planning_joint_zero_offsets_rad = {"yam_joint4": -0.32}
+    calibrated = ET.fromstring(profile.planning_model(source).load().xml)
+    old = raw.find("./joint[@name='arm/yam_joint4']")
+    new = calibrated.find("./joint[@name='arm/yam_joint4']")
+    old_origin = old.find("origin")
+    new_origin = new.find("origin")
+    axes = np.fromstring(old.find("axis").get("xyz"), sep=" ")
+    old_rotation = Rotation.from_euler("xyz", np.fromstring(old_origin.get("rpy"), sep=" "))
+    new_rotation = Rotation.from_euler("xyz", np.fromstring(new_origin.get("rpy"), sep=" "))
+    assert np.allclose((old_rotation.inv() * new_rotation).as_rotvec(), -.32 * axes)
+    assert new_origin.get("xyz") == old_origin.get("xyz")
+    assert new.find("limit").attrib == old.find("limit").attrib

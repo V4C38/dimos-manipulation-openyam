@@ -43,6 +43,9 @@ class StagedTarget:
     object_pose: Matrix
     observed_box_pose: Matrix
     box_size: tuple[float, float, float]
+    attempt_id: str | None = None
+    attachment_revision: int | None = None
+    label: str = "Held object"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "object_pose", rigid_matrix(self.object_pose))
@@ -51,7 +54,10 @@ class StagedTarget:
         if len(size) != 3 or not all(np.isfinite(x) and x > 0 for x in size):
             raise ValueError("observed box must have three positive finite dimensions")
         object.__setattr__(self, "box_size", size)
-        if not self.object_id or self.target_revision < 1 or self.observation_revision < 1:
+        if (
+            not self.object_id or self.observation_revision < 1
+            or (self.target_revision != 0 if self.attempt_id else self.target_revision < 1)
+        ):
             raise ValueError("staging requires an object and positive revisions")
 
 
@@ -70,6 +76,9 @@ class AcceptedIntent:
     native_destination: Matrix
     frozen_box_pose: Matrix
     box_size: tuple[float, float, float]
+    attempt_id: str | None = None
+    attachment_revision: int | None = None
+    label: str = "Held object"
 
 
 @dataclass(frozen=True)
@@ -86,6 +95,7 @@ class TaskProgress:
     outcome: str | None = None
     reason: str = ""
     uncertain: bool = False
+    revision: int = 0
 
 
 class PublicationNotStarted(RuntimeError):
@@ -99,7 +109,7 @@ class IntentLedger:
         self._lock = threading.RLock()
         self._generation = 0
         self._accepted: dict[str, AcceptedIntent] = {}
-        self._consumed: dict[tuple[str, int], AdmissionResult] = {}
+        self._consumed: dict[tuple[str, str, int | str], AdmissionResult] = {}
         self._progress: dict[str, TaskProgress] = {}
         self._active: str | None = None
         self._invalid_frames: set[str] = set()
@@ -126,7 +136,7 @@ class IntentLedger:
         in this transaction; reserve only claims the native macro-task slot.
         """
         frame = np.asarray(rigid_matrix(native_from_shared))
-        key = (staged.object_id, staged.target_revision)
+        key = (control_epoch, staged.object_id, staged.attempt_id or staged.target_revision)
         with self._lock:
             if actor_session != staged.actor_session:
                 return AdmissionResult("rejected", reason="target belongs to another actor")
@@ -165,6 +175,9 @@ class IntentLedger:
                 native_destination=rigid_matrix(frame @ np.asarray(staged.object_pose)),
                 frozen_box_pose=rigid_matrix(frame @ np.asarray(staged.observed_box_pose)),
                 box_size=staged.box_size,
+                attempt_id=staged.attempt_id,
+                attachment_revision=staged.attachment_revision,
+                label=staged.label,
             )
             try:
                 reserve(intent)
@@ -198,6 +211,13 @@ class IntentLedger:
             self.finish(intent.task_id, "delivery_uncertain", str(exc), uncertain=True)
         return result
 
+    def admission_status(
+        self, epoch: str, object_id: str, target_revision: int, attempt_id: str | None = None
+    ) -> TaskProgress | None:
+        with self._lock:
+            result = self._consumed.get((epoch, object_id, attempt_id or target_revision))
+            return self._progress.get(result.task_id) if result and result.task_id else None
+
     def resolve(self, task_id: str) -> AcceptedIntent:
         with self._lock:
             return self._accepted[task_id]
@@ -207,7 +227,7 @@ class IntentLedger:
             current = self._progress[task_id]
             if current.outcome is not None:
                 raise RuntimeError("task is terminal")
-            current = replace(current, phase=phase)
+            current = replace(current, phase=phase, revision=current.revision + 1)
             self._progress[task_id] = current
             return current
 
@@ -215,8 +235,12 @@ class IntentLedger:
         self, task_id: str, outcome: str, reason: str = "", *, uncertain: bool = False
     ) -> TaskProgress:
         with self._lock:
+            previous = self._progress[task_id]
+            if previous.outcome is not None:
+                return previous
             current = replace(
-                self._progress[task_id],
+                previous,
+                revision=previous.revision + 1,
                 phase="terminal",
                 outcome=outcome,
                 reason=reason,
@@ -226,6 +250,28 @@ class IntentLedger:
             if self._active == task_id and not uncertain:
                 self._active = None
             return current
+
+    def record_late_hold(self, task_id: str) -> None:
+        with self._lock:
+            current = self._progress[task_id]
+            if current.outcome is not None and not current.uncertain:
+                self._progress[task_id] = replace(
+                    current, uncertain=True, revision=current.revision + 1
+                )
+
+    def resolve_stopped_motion(self) -> bool:
+        """Clear terminal motion uncertainty after native Resume confirms safety."""
+        changed = False
+        with self._lock:
+            for task_id, progress in self._progress.items():
+                if progress.outcome is not None and progress.uncertain:
+                    self._progress[task_id] = replace(
+                        progress, uncertain=False, revision=progress.revision + 1
+                    )
+                    if self._active == task_id:
+                        self._active = None
+                    changed = True
+        return changed
 
     def invalidate_odometry(self, reference: str) -> str | None:
         """Invalidate spatial state; caller retires returned task before Stop."""
@@ -248,7 +294,9 @@ class HeldObject:
     tcp_from_object: Matrix
     box_size: tuple[float, float, float]
     attachment_revision: int
-    state: Literal["held", "uncertain"] = "held"
+    state: Literal["held", "uncertain", "lifting"] = "held"
+    label: str = "Held object"
+    jaw_position: float | None = None
 
     @classmethod
     def after_closure(
@@ -263,6 +311,7 @@ class HeldObject:
             ),
             intent.box_size,
             attachment_revision,
+            label=intent.label,
         )
 
     def placement_tcp(self, intent: AcceptedIntent) -> Matrix:
@@ -385,8 +434,13 @@ class TaskManipulationGateway:
     def heartbeat(self, context: Any) -> Any:
         if self._retired.is_set():
             raise RuntimeError("task retired")
-        self.context = context
-        return self.runtime.ar_task_heartbeat(context)
+        renewed = self.runtime.ar_task_heartbeat(context)
+        if (
+            renewed is True and not self._retired.is_set()
+            and context.deadline > self.context.deadline
+        ):
+            self.context = context
+        return renewed
 
     def current(self) -> bool:
         return not self._retired.is_set() and time.monotonic() < self.context.deadline

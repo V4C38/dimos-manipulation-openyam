@@ -1,6 +1,7 @@
 import type { ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
 import { ARM_PANEL_STYLE, PanelHeightAnimation } from "@dimos-ar-client/presentation/ControlPanelPresentation";
-import { RobotPanelFrame } from "../presentation/RobotPanelFrame";
+import { ROBOT_MINI_MARKER_STYLE, RobotMiniPanel } from "../presentation/RobotMiniPanel";
+import { ArmHoverMenu, createArmControlButton } from "./ArmHoverMenu";
 import { manipulationMenuRows, manipulationButtonEnabled, endEffectorAction, type ManipulationSnapshot } from "@dimos-ar-client/manipulation/ManipulationPresentation";
 
 import type {
@@ -10,62 +11,51 @@ import type {
 import * as THREE from "three";
 import { Text } from "troika-three-text";
 import { registerRayTarget } from "../input/WebXRInteraction";
-import { DIMOS_AR_DESIGN } from "../presentation/DimOSARDesign";
-import { GlassSurface } from "../presentation/SurfaceMaterials";
 
 import { indicatorMaterial } from "../presentation/PoseIndicatorMaterial";
 import { RobotMarkerLabel } from "../presentation/RobotMarkerLabel";
 import { SpeedSlider } from "../presentation/SpeedSlider";
-import { SurfaceButton } from "../presentation/SurfaceButton";
-import { syncText, UI_FONT_REGULAR, UI_FONT_SEMIBOLD, disposeObjectTrees } from "../presentation/SceneResources";
+import type { SurfaceButton } from "../presentation/SurfaceButton";
+import { syncText, UI_FONT_REGULAR, disposeObjectTrees } from "../presentation/SceneResources";
 
 type ManipulationGroup = ReadonlyFacts<MutableManipulationGroup>;
 type ManipulationObservation = ReadonlyFacts<MutableManipulationObservation>;
 
 
 export class ManipulationControlsView {
-  readonly controls = new THREE.Group();
+  readonly miniPanel = new RobotMiniPanel("manipulationPanel");
+  readonly controls = this.miniPanel.object;
   readonly baseMarker = new THREE.Group();
   readonly baseLabel = new RobotMarkerLabel();
   readonly gripperMenu = new THREE.Group();
   readonly previewMenu = new THREE.Group();
   readonly speedSlider = new SpeedSlider(0.14);
-  readonly frame = new RobotPanelFrame(this.controls);
-  readonly title = new Text();
+  readonly frame = this.miniPanel.frame;
+  readonly title = this.miniPanel.title;
   localizationAvailable = false;
   onRecalibrate: (() => void) | null = null;
   readonly buttons = new Map<string, SurfaceButton>();
+
+  setEmergencyMode(stopped: boolean): void {
+    const emergency = this.buttons.get("estop")!;
+    const action = stopped ? "resume" : "estop";
+    if (emergency.userData.mode === action) return;
+    emergency.userData.mode = action;
+    emergency.setText(stopped ? "Resume operation" : "E-stop");
+    emergency.setVariant(stopped ? "resume" : "danger");
+    emergency.traverse(node => { node.userData.manipulationAction = action; });
+  }
   private readonly menuHeight = new PanelHeightAnimation();
   private readonly speedLabel = new Text();
   private readonly speedTitle = new Text();
-  private readonly menuPlate: GlassSurface;
-  private hoverUntil = 0;
-  private hoverProgress = 0;
+  private readonly hoverMenu = new ArmHoverMenu();
   constructor() {
     this.menuHeight.request(4 * ARM_PANEL_STYLE.rowM + ARM_PANEL_STYLE.paddingM + ARM_PANEL_STYLE.headerM, true);
-    this.baseLabel.scale.setScalar(0.75);
+    this.baseLabel.scale.setScalar(ROBOT_MINI_MARKER_STYLE.labelScale);
     this.baseLabel.tagMessage.fillOpacity = 0.5;
     this.baseLabel.tagMessage.color = 0xffffff;
-    const plate = new GlassSurface({
-      width: 0.26,
-      height: 0.13,
-      radius: ARM_PANEL_STYLE.cornerM,
-      tint: DIMOS_AR_DESIGN.colors.background,
-      alpha: 0.98,
-      rim: .28,
-      rimWidth: 0.002,
-    });
-    this.menuPlate = plate;
-    plate.userData.interactionEnabled = false;
-    plate.userData.rayPriority = 15;
-    registerRayTarget(plate);
-    plate.renderOrder = 10;
-    this.controls.add(plate);
-    const headerHit = new THREE.Mesh(new THREE.PlaneGeometry(.13,.04),new THREE.MeshBasicMaterial({visible:false}));
-    headerHit.position.set(-.035,-.024,.006); headerHit.userData.manipulationPanel=true;
-    headerHit.userData.panelHandle="body"; registerRayTarget(headerHit); this.controls.add(headerHit);
     const orb = new THREE.Mesh(
-      new THREE.SphereGeometry(0.009, 20, 16),
+      new THREE.SphereGeometry(ROBOT_MINI_MARKER_STYLE.radiusM, 20, 16),
       indicatorMaterial(),
     );
     orb.userData.manipulationLink = "base-marker";
@@ -73,7 +63,7 @@ export class ManipulationControlsView {
     registerRayTarget(orb);
 
     this.baseMarker.add(orb);
-    this.baseLabel.position.set(0, 0.05, 0);
+    this.baseLabel.position.y = ROBOT_MINI_MARKER_STYLE.labelHeightM;
     this.baseMarker.add(this.baseLabel);
     const addButton = (
       key: string,
@@ -85,26 +75,12 @@ export class ManipulationControlsView {
       width: number,
       variant: "default" | "primary" | "danger" = "default",
     ) => {
-      const button = new SurfaceButton({
-        text,
-        font: UI_FONT_SEMIBOLD,
-        width,
-        height: ARM_PANEL_STYLE.buttonHeightM,
-        fontSize: ARM_PANEL_STYLE.buttonFontM / ARM_PANEL_STYLE.buttonHeightM,
-        opacity: 1,
-        backgroundColor: DIMOS_AR_DESIGN.colors.control,
-      });
-      button.isRoot = true;
-      button.renderOrder = 62;
-      parent.add(button);
-      button.updateLayouts();
+      const isPreviewControl = key === "plan" || key === "execute";
+      const button = createArmControlButton(parent, text, width, variant, isPreviewControl);
       button.position.set(x, y, 0.008);
-      if (key === "plan" || key === "execute") button.userData.fixedSurfaceDepth = DIMOS_AR_DESIGN.depth.secondary;
-      button.setSurface(variant);
       button.traverse((node) => {
         node.userData.manipulationAction = action;
-        if (key === "plan" || key === "execute") node.userData.endEffectorAction = true;
-        node.renderOrder = node === button ? 62 : 63;
+        if (isPreviewControl) node.userData.endEffectorAction = true;
       });
       this.buttons.set(key, button);
       return button;
@@ -126,12 +102,7 @@ export class ManipulationControlsView {
     addButton("pin", this.controls, "", "pin", ARM_PANEL_STYLE.pinXM, ARM_PANEL_STYLE.pinYM, ARM_PANEL_STYLE.pinSizeM);
     const scan = addButton("recalibrate", this.controls, "", "recalibrate", ARM_PANEL_STYLE.pinXM - .039, ARM_PANEL_STYLE.pinYM, ARM_PANEL_STYLE.pinSizeM);
     scan.onTriggered = () => this.onRecalibrate?.();
-    this.controls.add(this.frame.pinLines, this.frame.scanLines, this.title);
-    this.title.font = UI_FONT_SEMIBOLD; this.title.fontSize = .013;
-    this.title.anchorX = "left"; this.title.anchorY = "middle";
-    this.title.position.set(-.096, ARM_PANEL_STYLE.pinYM, .014);
-    this.title.maxWidth = .12; this.title.color = 0xffffff; this.title.renderOrder = 66;
-    this.title.raycast = () => {};
+    this.controls.add(this.frame.scanLines);
 
     this.speedSlider.hit.userData.manipulationControl = true;
     this.controls.add(this.speedSlider);
@@ -150,11 +121,7 @@ export class ManipulationControlsView {
     this.speedTitle.position.set(-.07, .012, 0); this.speedSlider.add(this.speedTitle); syncText(this.speedTitle);
     const eeAction = addButton("gripper", this.gripperMenu, "Open", "gripper", 0, 0, 0.095);
     eeAction.traverse(node => { node.userData.endEffectorAction = true; });
-    this.baseMarker.add(this.controls);
-    this.controls.scale.setScalar(ARM_PANEL_STYLE.defaultScale);
-    this.controls.position.set(0, -0.13, 0);
-    plate.visible = true;
-    plate.userData.interactionEnabled = false;
+    this.miniPanel.dock(this.baseMarker);
   }
   apply(input: {
     intent: ManipulationSnapshot;
@@ -194,12 +161,8 @@ export class ManipulationControlsView {
     const rows = manipulationMenuRows();
     this.menuHeight.request((rows.length - 1) * ARM_PANEL_STYLE.rowM + ARM_PANEL_STYLE.paddingM + ARM_PANEL_STYLE.headerM);
     this.menuHeight.tick(dtOutline);
-    this.menuPlate.resize(0.224, this.menuHeight.height, ARM_PANEL_STYLE.cornerM);
-    this.menuPlate.position.y = -this.menuHeight.height / 2;
-    this.frame.resize(this.menuHeight.height);
-    const pin = this.buttons.get("pin")!;
-    this.frame.pinLines.position.set(pin.position.x, pin.position.y,
-      pin.position.z + DIMOS_AR_DESIGN.depth.labelOffset / Math.max(1e-6, this.controls.getWorldScale(new THREE.Vector3()).z));
+    this.miniPanel.resize(this.menuHeight.height);
+    this.miniPanel.placePinIcon(this.buttons.get("pin")!);
     const scan = this.buttons.get("recalibrate")!;
     scan.visible = this.frame.scanLines.visible = this.localizationAvailable && !!this.onRecalibrate;
     scan.setEnabled(this.localizationAvailable && !!this.onRecalibrate && !intent.executing && !intent.dragging && !intent.resetting);
@@ -215,16 +178,6 @@ export class ManipulationControlsView {
       control.position.set(key === "reset" ? .053 : key === "stop" ? -.053 : 0,
         -ARM_PANEL_STYLE.headerM - .028 - index * ARM_PANEL_STYLE.rowM - (key === "speed" ? .01 : index > 1 ? .012 : 0), .008);
     });
-    const emergency = this.buttons.get("estop")!;
-    const emergencyAction = state.stopped ? "resume" : "estop";
-    if (emergency.userData.mode !== emergencyAction) {
-      emergency.userData.mode = emergencyAction;
-      emergency.setText(state.stopped ? "Resume operation" : "E-stop");
-      emergency.setVariant(state.stopped ? "resume" : "danger");
-      emergency.traverse((node) => {
-        node.userData.manipulationAction = emergencyAction;
-      });
-    }
     const opening = selected ? input.desiredGripper ?? observed?.gripper_target ?? observed?.gripper : observed?.gripper_target ?? observed?.gripper;
     const markerAction = endEffectorAction(intent, opening, group?.has_gripper === true);
     for (const [key, button] of this.buttons) {
@@ -248,26 +201,22 @@ export class ManipulationControlsView {
       button.update();
     }
     if ((dragging && !input.handDragging) || !handle.visible) {
-      this.hoverUntil = 0;
-      this.hoverProgress = 0;
+      this.hoverMenu.reset();
     } else {
-      if (input.endEffectorHovered || input.handDragging) this.hoverUntil = now + 1;
-      this.hoverProgress +=
-        ((now < this.hoverUntil ? 1 : 0) - this.hoverProgress) *
-        (1 - Math.exp(-14 * dtOutline));
+      this.hoverMenu.update(now, dtOutline, input.endEffectorHovered || input.handDragging === true);
     }
     this.gripperMenu.visible =
       (!dragging || (input.handDragging === true && markerAction.allowDuringGrab)) &&
       !state.stopped &&
       markerAction.available &&
-      this.hoverProgress > 0.01;
-    this.gripperMenu.scale.setScalar(Math.max(0.01, this.hoverProgress));
+      this.hoverMenu.progress > 0.01;
+    this.gripperMenu.scale.setScalar(Math.max(0.01, this.hoverMenu.progress));
     this.gripperMenu.position
       .copy(handle.position)
       .add(new THREE.Vector3(0, -0.07, 0));
     this.previewMenu.visible =
-      selected && !dragging && !state.stopped && this.hoverProgress > 0.01;
-    this.previewMenu.scale.setScalar(Math.max(0.01, this.hoverProgress));
+      selected && !dragging && !state.stopped && this.hoverMenu.progress > 0.01;
+    this.previewMenu.scale.setScalar(Math.max(0.01, this.hoverMenu.progress));
     this.previewMenu.position
       .copy(handle.position)
       .add(new THREE.Vector3(0, 0.07, 0));

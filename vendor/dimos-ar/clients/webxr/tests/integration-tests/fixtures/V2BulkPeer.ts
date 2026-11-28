@@ -65,6 +65,17 @@ export class V2BulkPeer {
     this.bulk({ type: "bulk_binary_begin", kind: "lidar", shared_frame_id: "fixture-map", epoch: "fixture-epoch", id: 1, total_bytes: data.length });
     for (const packet of fixtureBinaryPackets(data)) this.socket!.send(Buffer.from(packet));
   }
+  workbenchDepth(subscription: string, ts: number, depthM = .07): void {
+    const id = 3;
+    const data = Buffer.alloc(12);
+    data.writeFloatLE(depthM, 8);
+    this.bulk({ type: "bulk_binary_begin", kind: "workbench_depth", epoch: "fixture-epoch",
+      id, total_bytes: data.length, subscription_id: subscription, depth_ts: ts,
+      shared_frame_id: "fixture-map", bench_top_z_m: 0,
+      camera_intrinsics: { width: 640, height: 480, fx: 600, fy: 600, cx: 320, cy: 240 },
+      camera_optical_pose: { position: [0, -.49, 0], orientation: [0, 0, 0, 1] } });
+    for (const packet of fixtureBinaryPackets(data, id)) this.socket!.send(Buffer.from(packet));
+  }
   navigationMap(
     request: { subscription_id: string; sequence: number; center?: [number, number] },
     target: [number, number] | null = null,

@@ -19,6 +19,7 @@ class Observation:
     timestamp: float
     geometry: Any
     state: Literal["observed", "held", "uncertain"] = "observed"
+    scene_snapshot: tuple[Any, Any, Any] | None = None
 
 
 class ObservationRegistry:
@@ -33,6 +34,14 @@ class ObservationRegistry:
     def snapshot(self) -> tuple[Observation, ...]:
         with self._lock:
             return tuple(self._objects.values())
+
+    def clear_observed(self) -> None:
+        with self._lock:
+            self._objects = {
+                key: observation for key, observation in self._objects.items()
+                if observation.state != "observed"
+            }
+            self.revision += 1
 
     def resolve(self, target: str) -> Observation:
         with self._lock:
@@ -56,8 +65,10 @@ class ObservationRegistry:
 
     def replace_labels(
         self,
-        labels: list[str],
+        labels: list[str] | None,
         detections: list[tuple[str, tuple[float, float, float], float, Any]],
+        *,
+        scene_snapshot: tuple[Any, Any, Any] | None = None,
     ) -> tuple[Observation, ...]:
         with self._lock:
             previous = tuple(self._objects.values())
@@ -65,7 +76,7 @@ class ObservationRegistry:
             updates = []
             for label, center, timestamp, geometry in detections:
                 if (
-                    label not in labels
+                    (labels is not None and label not in labels)
                     or not np.isfinite(center).all()
                     or not np.isfinite(timestamp)
                 ):
@@ -90,10 +101,13 @@ class ObservationRegistry:
                         center,
                         timestamp,
                         geometry,
+                        scene_snapshot=scene_snapshot,
                     )
                 )
             kept = {
-                o.object_id: o for o in previous if o.label not in labels or o.state != "observed"
+                o.object_id: o
+                for o in previous
+                if o.state != "observed" or (labels is not None and o.label not in labels)
             }
             if len(kept) + len(updates) > 256:
                 raise ValueError("Spatial object catalog exceeds 256 descriptors")

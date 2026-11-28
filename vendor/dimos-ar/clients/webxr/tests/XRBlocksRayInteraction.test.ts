@@ -283,6 +283,33 @@ it("keeps the captured laser endpoint on a moving local contact despite ray jitt
   interaction.dispose();
 });
 
+it("keeps the original local contact when a capture moves to a duplicate after the hover update", () => {
+  const f = fixture();
+  const interaction = new XRBlocksRayInteraction(f.input);
+  registerRayTarget(f.button.mesh!);
+  f.button.position.z = -1;
+  f.controller.inputSource = { targetRayMode: "tracked-pointer" };
+  f.controller.userData.connected = true;
+  interaction.setEnabled(true);
+  f.scene.updateMatrixWorld(true); f.input.updateController(f.controller); interaction.update();
+  const hit = interaction.hit(f.controller)!;
+  const local = hit.object.worldToLocal(hit.point.clone());
+  interaction.capture(f.controller, hit.object, hit.point);
+  const duplicate = new THREE.Object3D();
+  f.scene.add(duplicate);
+  interaction.retargetCapture(f.controller, duplicate);
+  duplicate.position.set(0.4, 0.2, -1.3);
+  duplicate.rotation.y = Math.PI / 2;
+  interaction.updateCapturedEndpoints();
+
+  const expected = duplicate.localToWorld(local);
+  const beam = interaction.beams.get(f.controller)!;
+  expect(beam.tip.distanceTo(expected)).toBeLessThan(1e-6);
+  expect(beam.mesh.material.uniforms.uP2.value.distanceTo(expected)).toBeLessThan(1e-6);
+  expect(beam.outline.material.uniforms.uP2.value.distanceTo(expected)).toBeLessThan(1e-6);
+  interaction.dispose();
+});
+
 it("does not retain robot hover from an inactive or captured source", () => {
   const f = fixture();
   const interaction = new XRBlocksRayInteraction(f.input);

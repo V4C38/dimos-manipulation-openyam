@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 from typing import Any
+from uuid import uuid4
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ WORKER_ACTIONS = frozenset(
         "evaluate",
         "plan_to_joints",
         "plan_to_poses",
+        "plan_grasp_transit",
         "plan_absolute_cartesian",
         "evaluate_grasp_contact",
     }
@@ -147,9 +149,11 @@ def main(fd: int) -> None:
                 {
                     key: value
                     for key, value in config.model_dump().items()
-                    if key in ManipulationModuleConfig.model_fields and key != "instance_name"
+                    if key in ManipulationModuleConfig.model_fields
+                    and key not in {"instance_name", "rpc_name"}
                 }
                 | specification.configuration
+                | {"rpc_name": f"ARPlanningWorker/{uuid4().hex}"}
             ),
             instance_name="ARPlanningWorker",
         )

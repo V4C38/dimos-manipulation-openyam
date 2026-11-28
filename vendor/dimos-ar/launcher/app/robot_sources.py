@@ -22,7 +22,7 @@ class BlueprintDefinition:
 
     @property
     def label(self) -> str:
-        return self.cli.removeprefix("dimos-ar.")
+        return self.cli.rsplit(".", 1)[-1]
 
 
 # This order is also the launcher menu order. Consumers derive facts from here.
@@ -41,6 +41,12 @@ BLUEPRINTS = {
         BlueprintDefinition(
             "openyam_ar_planner", "openyam", "dimos-ar.openyam-ar-planner",
             "OpenYAM · manipulation: plan/review/execute or grab the end effector to follow.",
+            manipulation=True,
+        ),
+        BlueprintDefinition(
+            "openyam_intent", "openyam", "openyam-coordinator-agentic.openyam-ar-intent-agentic",
+            "Scan the workbench in WebXR and execute task-bound pick and place.",
+            agent=True,
             manipulation=True,
         ),
     )

@@ -44,6 +44,7 @@ async def connect(url):
 def runtime():
     h = ServerHarness()
     module = _module_with_localization([])
+    module._loop = h.loop
     goals, stops = [], []
     module._nav_goal_coordinator = NavGoalCoordinator(frames=lambda: FrameSnapshot.initial("test"))
     module.goal_request = SimpleNamespace(transport=object(), publish=goals.append)

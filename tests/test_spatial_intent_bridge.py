@@ -1,5 +1,6 @@
 """Exercise AR actor fencing, durable Place admission and native dependency discovery."""
 
+import asyncio
 from dataclasses import asdict, replace
 import json
 import time
@@ -10,6 +11,7 @@ import numpy as np
 from dimos.ar.replication.interaction import InteractionCoordinator, InteractionRequest
 from dimos.ar.replication.spatial_intent import SpatialIntentBridge
 from dimos.ar.replication.spatial_objects import MotionPreviewReceiptRequest, SpatialIntentRequest
+from dimos.protocol.rpc.rpc_utils import RemoteError
 
 
 def bridge():
@@ -18,6 +20,7 @@ def bridge():
     owner.connect("b")
     app = SpatialIntentBridge()
     app._initialize_spatial_intents()
+    app._safety = SimpleNamespace(stopped=False)
     sent, admitted, receipts = [], [], []
     clients = {
         actor: SimpleNamespace(active=True, alignment=object(), seen_at=time.monotonic())
@@ -33,7 +36,7 @@ def bridge():
             shared_frame_id="map", odom_reference_id="odom", T_map_native=np.eye(4)
         ),
     )
-    app._interaction_controller = SimpleNamespace(state=owner)
+    app._interaction_controller = SimpleNamespace(state=owner, arm_quiescent=True)
     app._ws_server = SimpleNamespace(
         _connection=lambda actor: connections.get(actor),
         bulk=SimpleNamespace(epoch="bulk"),
@@ -51,11 +54,33 @@ def bridge():
     app._spatial_objects["cup"] = {
         "object_id": "cup",
         "observation_revision": 1,
+        "label": "Cup",
         "position": [0, 0, 1],
         "orientation": [0, 0, 0, 1],
         "size": [0.1, 0.1, 0.2],
     }
     return app, owner, sent, admitted, receipts
+
+
+def test_expected_preview_failure_keeps_traceback_off_the_headset():
+    app, _, sent, _, _ = bridge()
+
+    def no_grasp(*args):
+        raise RemoteError("ValueError", "builtins", ("No clear grasp found",), "diagnostic stack")
+
+    async def run(work):
+        return work()
+
+    app._spatial_intent.ar_spatial_preview_placement = no_grasp
+    app._spatial_scan_worker = SimpleNamespace(run=run)
+    request = SpatialIntentRequest("preview", "cup", 1, 0, "map", "odom", "epoch", "preview_pickup")
+
+    asyncio.run(app._preview_spatial_placement(request, "a", {}, {}))
+
+    assert sent == [("a", {
+        "type": "spatial_intent_result", "request_id": "preview",
+        "status": "rejected", "reason": "No clear grasp found",
+    })]
 
 
 def stage(owner):
@@ -214,6 +239,7 @@ def test_complete_ar_blueprint_resolves_intent_and_owner_dependencies(monkeypatc
     assert refs["armodule", "_spatial_intent"] == "manipulationintentmodule"
     assert refs["manipulationintentmodule", "_spatial_presenter"] == "armodule"
     assert refs["manipulationintentmodule", "_task_runtime"] == "archeckedmanipulationmodule"
+    assert refs["taskboundpickandplacemodule", "_scene"] == "denseobjectsceneregistrationmodule"
     owner = next(
         atom for atom in blueprint.active_blueprints if atom.name == "archeckedmanipulationmodule"
     )
@@ -250,10 +276,12 @@ def test_scene_projects_native_geometry_using_one_frame_snapshot():
                 "state": "observed",
             },
         ],
-        [[0, 0, 0]],
+        [{"object_id": "cup", "position": [0, 0, 0], "height_m": 0.02}],
     )
     assert published[0]["objects"][0]["position"] == [11, 22, 33]
-    assert published[0]["points"] == [[10, 20, 30]]
+    assert published[0]["points"] == [
+        {"object_id": "cup", "position": [10, 20, 30], "height_m": 0.02}
+    ]
     assert published[0]["shared_frame_id"] == "map"
     assert app._native_spatial_objects[0]["position"] == [1, 2, 3]
 
@@ -265,7 +293,7 @@ def test_spatial_progress_schedules_busy_union_on_event_loop():
     app._schedule_spatial = lambda body, actor=None: published.append(body)
     app._broadcast_interaction = lambda: None
     app._agent_service = SimpleNamespace(idle=True)
-    app.ar_publish_spatial_task({"tasks": [{"task_id": "task", "outcome": None}]})
+    app.ar_publish_spatial_task({"tasks": [{"task_id": "task", "outcome": None, "revision": 0}]})
     assert not owner.agent_busy
     callbacks.pop()()
     assert owner.agent_busy
@@ -273,12 +301,12 @@ def test_spatial_progress_schedules_busy_union_on_event_loop():
     app._update_spatial_agent_busy()
     assert owner.agent_busy
     app.ar_publish_spatial_task(
-        {"tasks": [{"task_id": "task", "outcome": "cancelled", "uncertain": True}]}
+        {"tasks": [{"task_id": "task", "outcome": "cancelled", "uncertain": True, "revision": 1}]}
     )
     callbacks.pop()()
     assert owner.agent_busy
     app.ar_publish_spatial_task(
-        {"tasks": [{"task_id": "task", "outcome": "done", "uncertain": False}]}
+        {"tasks": [{"task_id": "task", "outcome": "done", "uncertain": False, "revision": 2}]}
     )
     app._agent_service.idle = False
     callbacks.pop()()
@@ -287,3 +315,187 @@ def test_spatial_progress_schedules_busy_union_on_event_loop():
     app._update_spatial_agent_busy()
     assert not owner.agent_busy
     assert [item["type"] for item in published] == ["spatial_task"] * 3
+
+
+def test_reconnect_reconciles_consumed_revision_without_resubmitting():
+    app, owner, sent, admitted, _ = bridge()
+    request = stage(owner)
+    app._on_spatial_intent_request(request, "a")
+    assert admitted[0][1]["mode"] == "manual"
+    owner.disconnect("a")
+    app._on_spatial_intent_request(request, "b")
+    assert sent[-1][1]["status"] == "rejected"
+
+    updates = []
+    def status(epoch, object_id, revision):
+        assert (epoch, object_id, revision) == (request.epoch, request.object_id, request.target_revision)
+        return {"task_id": "task-1", "phase": "terminal", "outcome": "cancelled", "revision": 2}
+
+    app._spatial_intent.ar_spatial_admission_status = status
+    app._schedule_spatial = lambda body, actor: updates.append((actor, body))
+    app._on_spatial_intent_request(replace(request, request_id="query", action="status"), "b")
+    assert sent[-1][1] == {
+        "type": "spatial_intent_result", "request_id": "query", "status": "accepted", "task_id": "task-1"
+    }
+    assert len(admitted) == 1
+    assert updates[0][0] == "b"
+    assert updates[0][1]["outcome"] == "cancelled"
+
+
+def test_cancel_acquisition_discards_exact_unconsumed_stage_when_release_won():
+    _, owner, _, _, _ = bridge()
+    request = stage(owner)
+    assert owner.staged_object("cup", request.target_revision, "a", owner.epoch) is not None
+    cancelled = owner.handle(
+        "a", InteractionRequest(
+            "reset", "cancel_acquire", owner.epoch, acquisition_id="grab"
+        ),
+    )
+    assert cancelled.status == "accepted"
+    assert owner.staged_object("cup", request.target_revision, "a", owner.epoch) is None
+
+
+def test_pickup_admits_observed_object_without_creating_a_stage():
+    app, owner, sent, admitted, _ = bridge()
+    request = SpatialIntentRequest(
+        "pick", "cup", 1, 0, "map", "odom", owner.epoch,
+        "pickup", "pick-attempt",
+    )
+    app._interaction_controller.arm_quiescent = False
+    app._on_spatial_intent_request(request, "a")
+    assert sent[-1][1]["status"] == "busy"
+    assert not admitted
+    app._interaction_controller.arm_quiescent = True
+    app._on_spatial_intent_request(request, "a")
+    assert sent[-1][1]["status"] == "accepted"
+    assert admitted[0][0]["attempt_id"] == "pick-attempt"
+    assert admitted[0][0]["object_pose"] == admitted[0][0]["observed_box_pose"]
+    assert owner.staged_object("cup", 0, "a", owner.epoch) is None
+    app._on_spatial_intent_request(request, "a")
+    assert len(admitted) == 1
+    assert sent[-1][1]["task_id"] == "task-1"
+
+
+def test_pickup_preview_plans_from_observation_without_staging_or_admitting_motion():
+    app, owner, sent, admitted, _ = bridge()
+    previews, planned = [], []
+    request = SpatialIntentRequest(
+        "show-pickup", "cup", 1, 0, "map", "odom", owner.epoch, "preview_pickup",
+    )
+
+    def plan(staged, admission):
+        planned.append((staged, admission))
+        return {"plan_id": "plan", "duration": 1.5}
+
+    async def run(work):
+        return work()
+
+    async def publish(payload, client_id):
+        previews.append((payload, client_id))
+
+    async def simulate():
+        app._loop = asyncio.get_running_loop()
+        app._spatial_intent.ar_spatial_preview_placement = plan
+        app._spatial_scan_worker = SimpleNamespace(run=run)
+        app._send_spatial_payload = publish
+        app._on_spatial_intent_request(SpatialIntentRequest.decode(asdict(request)), "a")
+        await app._advisory_previews["a"]
+
+    asyncio.run(simulate())
+
+    assert not admitted
+    assert not owner.agent_busy
+    assert planned[0][0]["target_revision"] == 0
+    assert planned[0][0]["object_pose"] == planned[0][0]["observed_box_pose"]
+    assert previews[0][0]["advisory"]
+    assert previews[0][0]["task_id"] == request.request_id
+    assert previews[0][1] == "a"
+    assert sent[-1][1]["status"] == "accepted"
+
+
+def test_latest_request_reuses_stop_and_ignores_pickup_retransmissions():
+    app, owner, sent, admitted, _ = bridge()
+    first = SpatialIntentRequest("first", "cup", 1, 0, "map", "odom", owner.epoch, "pickup", "p1")
+    next_request = replace(first, request_id="second", attempt_id="p2")
+    latest = replace(first, request_id="third", attempt_id="p3")
+    stops = []
+
+    def stop(reason, client_id):
+        stops.append((reason, client_id))
+        app._loop.call_soon_threadsafe(stopped)
+
+    def stopped():
+        app._spatial_task_owners.clear()
+        owner.set_agent_busy(False)
+
+    async def simulate():
+        app._loop = asyncio.get_running_loop()
+        app._spatial_intent.ar_spatial_stop = stop
+        app._spatial_intent.ar_spatial_quiescent = lambda: True
+        app._on_spatial_intent_request(first, "a")
+        app._on_spatial_intent_request(next_request, "a")
+        app._on_spatial_intent_request(next_request, "a")
+        app._on_spatial_intent_request(
+            replace(next_request, action="status", request_id="lookup"), "a"
+        )
+        app._on_spatial_intent_request(replace(first, request_id="first-retry"), "a")
+        app._on_spatial_intent_request(latest, "a")
+        await asyncio.wait_for(app._spatial_replacement_workers["a"], timeout=2)
+
+    asyncio.run(simulate())
+
+    assert stops == [("Replaced by newer request", "a")]
+    assert [staged["attempt_id"] for staged, _ in admitted] == ["p1", "p3"]
+    assert [(reply["request_id"], reply["status"]) for _, reply in sent] == [
+        ("first", "accepted"), ("lookup", "accepted"), ("first-retry", "accepted"),
+        ("second", "rejected"), ("third", "accepted"),
+    ]
+
+
+def test_stale_destination_cannot_cancel_a_running_pickup():
+    app, owner, sent, admitted, _ = bridge()
+    pickup = SpatialIntentRequest("first", "cup", 1, 0, "map", "odom", owner.epoch, "pickup", "p1")
+    app._on_spatial_intent_request(pickup, "a")
+    app._on_spatial_intent_request(
+        replace(pickup, request_id="invalid", action="execute", attempt_id=None, target_revision=3),
+        "a",
+    )
+
+    assert len(admitted) == 1
+    assert not app._spatial_replacements
+    assert sent[-1][1]["status"] == "stale"
+
+
+def test_physical_replacement_waits_for_fresh_native_safety_observation():
+    app, owner, _, admitted, _ = bridge()
+    first = SpatialIntentRequest("first", "cup", 1, 0, "map", "odom", owner.epoch, "pickup", "p1")
+    latest = replace(first, request_id="latest", attempt_id="p2")
+
+    async def simulate():
+        app._loop = asyncio.get_running_loop()
+        checking = asyncio.Event()
+        app._manipulation_service = SimpleNamespace(
+            has_fresh_safety_observation=False,
+            require_fresh_safety_observation=checking.set,
+        )
+
+        def stopped():
+            app._spatial_task_owners.clear()
+            owner.set_agent_busy(False)
+
+        app._spatial_intent.ar_spatial_stop = lambda *_: app._loop.call_soon_threadsafe(stopped)
+        app._spatial_intent.ar_spatial_quiescent = lambda: True
+        app._on_spatial_intent_request(first, "a")
+        app._on_spatial_intent_request(latest, "a")
+        await asyncio.wait_for(checking.wait(), timeout=2)
+        assert len(admitted) == 1
+        app._safety.stopped = True
+        app._manipulation_service.has_fresh_safety_observation = True
+        assert not app._spatial_replacement_ready("a", advisory=False)
+        assert app._spatial_replacement_ready("a", advisory=True)
+        app._safety.stopped = False
+        await asyncio.wait_for(app._spatial_replacement_workers["a"], timeout=2)
+
+    asyncio.run(simulate())
+
+    assert [staged["attempt_id"] for staged, _ in admitted] == ["p1", "p2"]

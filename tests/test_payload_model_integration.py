@@ -83,3 +83,5 @@ def test_committed_sweep_split_preserves_exact_geometry_and_identity_mounts():
         assert joint.find("parent").get("link") == "gripper"
         assert joint.find("origin").attrib == {"xyz": "0 0 0", "rpy": "0 0 0"}
     assert split.joint_names == config.joint_names
+    again, same_contacts = split_finger_sweeps(split)
+    assert again is split and same_contacts == contacts

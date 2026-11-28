@@ -44,6 +44,24 @@ def test_task_context_refresh_uses_authoritative_heartbeat_deadline():
         value.task_read(stale, "task_context", {})
 
 
+@pytest.mark.parametrize(("position", "advancing", "expected"), [
+    (0.002, True, True), (.132, True, False), (.002, False, False),
+])
+def test_resume_detaches_only_a_confirmed_empty_payload(position, advancing, expected):
+    value = task_runtime()
+    value.adapter.payload = SimpleNamespace(object_id="apple", revision=2)
+    value.adapter.replace_payload = Mock(return_value=(None, None))
+    cached = time.time()
+    value.fresh_gripper = Mock(side_effect=lambda _group: (
+        time.time() if advancing else cached, position
+    ))
+    assert value.reconcile_empty_payload("arm", "apple", 2) is expected
+    if expected:
+        value.adapter.replace_payload.assert_called_once_with(None)
+    else:
+        value.adapter.replace_payload.assert_not_called()
+
+
 def test_native_slot_stays_occupied_when_task_stopped_before_rpc_returns():
     value = task_runtime()
     context = task_context()
@@ -56,20 +74,138 @@ def test_native_slot_stays_occupied_when_task_stopped_before_rpc_returns():
     value.adapter.module._control_coordinator.task_retire.assert_called_once_with()
 
 
+@pytest.mark.parametrize("trigger", ["retire", "lease_expired"])
+def test_uncertain_task_motion_uses_stop_fence_instead_of_terminal_completion(monkeypatch, trigger):
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    value.operation.plan = {"task_id": context.task_id, "duration": 1.0}
+    value.operation.begin("move", "executing")
+    value.adapter.get_state.return_value.execution_status.name = "UNCERTAIN"
+    value.adapter.cancel.return_value.status.name = "UNCERTAIN"
+    value.advance()
+    assert value.operation.id == "move"
+    assert value.operation.outcome is None
+    value.adapter.cancel.assert_not_called()
+    if trigger == "retire":
+        value.retire_task(context)
+    else:
+        monkeypatch.setattr(time, "monotonic", lambda: context.deadline + 1)
+        value.check_control_lease()
+    assert value.operation.id is None
+    assert value.tasks.current is None
+    assert value.session.stopped
+    assert not value.session.stop_confirmed
+    value.adapter.set_estop.assert_called_once_with(True)
+
+
 def test_changed_attachment_context_rejects_exact_plan_before_dispatch():
     value = task_runtime()
     context = task_context()
     value.reserve_task(context)
-    value.plan_context = Mock(return_value={"attachment_revision": 2})
+    value.adapter.scene_snapshot = Mock(return_value=b"unchanged scene")
+    value.adapter.payload = SimpleNamespace(revision=1)
     value.operation.plan = {
         "plan_id": "p",
-        "task_id": "task",
-        "task_generation": 7,
-        "attachment_revision": 1,
+        "task_id": context.task_id,
+        "task_generation": context.task_generation,
+        **value.plan_context(),
     }
-    with pytest.raises(ValueError, match="plan context changed"):
-        value.task_command(context, "execute_retained_plan", {"plan_id": "p"})
+    value.adapter.payload = SimpleNamespace(revision=2)
+
+    result = value.task_command(context, "execute_retained_plan", {"plan_id": "p"})
+
+    assert result == {"status": "rejected", "message": "Task plan context changed"}
+    assert value.operation.id is None
     value.adapter.execute.assert_not_called()
+
+
+def test_runtime_retains_the_worker_transit_checked_for_insertion():
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    checked = object()
+    value.adapter._plan = Mock(return_value=checked)
+    value.adapter.payload = None
+    value.adapter.scene_snapshot = Mock(return_value=b"scene")
+    value.plan_preview = Mock(return_value={"status": "planned", "plan_id": "checked"})
+    pregrasp = {"position": [0.2, 0.1, 0.3], "orientation": [0, 0, 0, 1]}
+    grasp = {**pregrasp, "position": [0.2, 0.1, 0.24]}
+
+    result = value.task_command(context, "plan_grasp_transit", {"pregrasp": pregrasp, "grasp": grasp})
+
+    action, target = value.adapter._plan.call_args.args
+    assert action == "plan_grasp_transit"
+    assert target.position.to_list() == pregrasp["position"]
+    assert value.adapter._plan.call_args.kwargs["grasp"].position.to_list() == grasp["position"]
+    value.plan_preview.assert_called_once_with(context.group_id, checked, None)
+    assert value.operation.plan is result
+    assert result["task_id"] == context.task_id
+    assert result["task_generation"] == context.task_generation
+    value.adapter.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("renewed", [True, False])
+def test_slow_payload_plan_requires_the_current_reservation(monkeypatch, renewed):
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    value.adapter.payload = None
+    value.adapter.scene_snapshot = Mock(return_value=b"scene")
+    value.plan_preview = Mock(return_value={"status": "planned", "plan_id": "lift"})
+
+    def plan(*_args, **_kwargs):
+        if renewed:
+            assert value.heartbeat_task(replace(context, deadline=context.deadline + 5))
+        monkeypatch.setattr(time, "monotonic", lambda: context.deadline + 1)
+        return object()
+
+    value.adapter._plan = plan
+    target = {"position": [0.2, 0.1, 0.3], "orientation": [0, 0, 0, 1]}
+    if renewed:
+        result = value.task_command(context, "plan_absolute_cartesian", target)
+        assert result["plan_id"] == "lift"
+    else:
+        with pytest.raises(ValueError, match="retired"):
+            value.task_command(context, "plan_absolute_cartesian", target)
+        value.plan_preview.assert_not_called()
+    value.adapter.execute.assert_not_called()
+
+
+def test_release_keeps_strict_scene_and_scopes_finger_contact_to_exact_retreat(monkeypatch):
+    from dimos.manipulation.planning.spec.enums import ObstacleType
+    from dimos.manipulation.planning.spec.models import Obstacle
+    from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    contacts = ("actual_left", "actual_right")
+    monkeypatch.setattr(
+        "dimos.ar.manipulation.runtime.split_finger_sweeps", lambda model: (model, contacts)
+    )
+    obstacle = Obstacle("placed:apple", ObstacleType.BOX, PoseStamped(),
+                        dimensions=(0.06, 0.06, 0.06))
+    monitor = value.adapter.module._world_monitor = Mock()
+    value.adapter.payload = SimpleNamespace(object_id="apple")
+    value.adapter.replace_payload = Mock(return_value=(None, None))
+    value.task_command(context, "release_payload", {
+        "obstacle": obstacle, "scoped_finger_retreat": True,
+    })
+    registered = monitor.add_obstacle.call_args.args[0]
+    assert registered.name == "placed:apple" and registered.touch_links == ()
+    with pytest.raises(ValueError, match="contact permit"):
+        value.task_command(context, "plan_retreat_after_release", {"obstacle": "placed:other"})
+
+    value.adapter._plan = Mock(side_effect=ValueError("Obstacle blocks retreat"))
+    target = {"obstacle": "placed:apple", "position": [0, 0, 0], "orientation": [0, 0, 0, 1]}
+    with pytest.raises(ValueError, match="Obstacle blocks retreat"):
+        value.task_command(context, "plan_retreat_after_release", target)
+
+    assert value.adapter._plan.call_args.kwargs["retreat_contact"] == ("placed:apple", contacts)
+    monitor.remove_obstacle.assert_not_called()
+    with pytest.raises(ValueError, match="contact permit"):
+        value.task_command(context, "plan_retreat_after_release", target)
 
 
 def test_fresh_agent_mode_place_plans_without_manual_arm_control():

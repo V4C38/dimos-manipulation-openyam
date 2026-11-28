@@ -6,7 +6,15 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import tempfile
+from typing import TYPE_CHECKING
 import xml.etree.ElementTree as ET
+
+if TYPE_CHECKING:
+    import trimesh
+
+
+WEBXR_LINK_TRIANGLE_TARGET = 800
 
 
 def sha256(path: Path) -> str:
@@ -90,28 +98,24 @@ def export_ar_ghost(path: Path, output: Path, *, model_xml: str | None = None) -
     return record
 
 
-def prepare_ar_model_asset(path: Path, model_xml: str) -> dict:
-    """Bake the actual selected legacy model to WebXR's served GLB asset.
+def _write_asset(path: Path, payload: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        target = Path(temporary.name)
+        try:
+            temporary.write(payload)
+            temporary.close()
+            target.chmod(0o644)
+            target.replace(path)
+        finally:
+            target.unlink(missing_ok=True)
 
-    All vertices are baked in URDF link coordinates. The legacy visual profile
-    therefore requires no managed-model root correction. Native describe_model
-    provides the same visual signature used by ARManipulationRuntime.
-    """
-    import shutil
 
+def _display_scene(root: ET.Element) -> trimesh.Scene:
     import numpy as np
+    import open3d as o3d
     from scipy.spatial.transform import Rotation
     import trimesh
 
-    from dimos.ar.manipulation.model import describe_model
-
-    verify_planning_assets(path)
-    root = ET.fromstring(model_xml)
-    for mesh in root.findall(".//mesh"):
-        mesh.set("filename", str((path.parent / mesh.get("filename")).resolve()))
-    resolved_xml = ET.tostring(root, encoding="unicode")
-    asset_url = "/models/openyam-legacy.glb"
-    descriptor = describe_model(resolved_xml, asset_url, visual_profile="openyam_legacy")
     scene = trimesh.Scene()
     for link in root.findall("link"):
         visuals = []
@@ -132,25 +136,67 @@ def prepare_ar_model_asset(path: Path, model_xml: str) -> dict:
             visuals.append(mesh)
         if visuals:
             name = link.get("name")
-            scene.add_geometry(trimesh.util.concatenate(visuals), node_name=name, geom_name=name)
-    scene.metadata["visual_signature"] = descriptor["visual_signature"]
-    scene.metadata["planning_asset_signature"] = visual_signature(path, model_xml=model_xml)
+            mesh = trimesh.util.concatenate(visuals)
+            if len(mesh.faces) > WEBXR_LINK_TRIANGLE_TARGET:
+                surface = o3d.geometry.TriangleMesh(
+                    o3d.utility.Vector3dVector(mesh.vertices),
+                    o3d.utility.Vector3iVector(mesh.faces.astype(np.int32)),
+                )
+                reduced = surface.simplify_quadric_decimation(WEBXR_LINK_TRIANGLE_TARGET)
+                mesh = trimesh.Trimesh(np.asarray(reduced.vertices), np.asarray(reduced.triangles))
+            scene.add_geometry(mesh, node_name=name, geom_name=name)
+    return scene
+
+
+def prepare_ar_model_asset(path: Path, model_xml: str) -> dict:
+    """Bake a low-poly display asset in the selected model's URDF link coordinates."""
+    import trimesh
+
+    from dimos.ar.manipulation.model import describe_model
+
+    signature = visual_signature(path, model_xml=model_xml)
+    root = ET.fromstring(model_xml)
+    for mesh in root.findall(".//mesh"):
+        mesh.set("filename", str((path.parent / mesh.get("filename")).resolve()))
+    resolved_xml = ET.tostring(root, encoding="unicode")
+    asset_url = "/models/openyam-legacy.glb"
+    descriptor = describe_model(resolved_xml, asset_url, visual_profile="openyam_legacy")
     storage = path.parent / "ar-assets"
     storage.mkdir(parents=True, exist_ok=True)
     glb = storage / "openyam-legacy.glb"
-    glb.write_bytes(trimesh.exchange.gltf.export_glb(scene))
+    metadata = storage / "openyam-legacy.json"
     record = {
         "asset_url": asset_url,
         "model_visual_profile": "openyam_legacy",
         "visual_signature": descriptor["visual_signature"],
-        "planning_asset_signature": scene.metadata["planning_asset_signature"],
-        "glb_sha256": sha256(glb),
+        "planning_asset_signature": signature,
+        "display_triangle_target_per_link": WEBXR_LINK_TRIANGLE_TARGET,
         "source_model_sha256": sha256(path),
     }
-    (storage / "openyam-legacy.json").write_text(json.dumps(record, indent=2) + "\n")
+    try:
+        cached = json.loads(metadata.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        cached = {}
+    if (
+        isinstance(cached, dict)
+        and all(cached.get(key) == value for key, value in record.items())
+        and glb.is_file()
+        and sha256(glb) == cached.get("glb_sha256")
+    ):
+        record = cached
+    else:
+        scene = _display_scene(root)
+        scene.metadata["visual_signature"] = record["visual_signature"]
+        scene.metadata["planning_asset_signature"] = signature
+        payload = trimesh.exchange.gltf.export_glb(scene)
+        record["glb_sha256"] = hashlib.sha256(payload).hexdigest()
+        _write_asset(glb, payload)
+        _write_asset(metadata, (json.dumps(record, indent=2) + "\n").encode())
     # The Vite public directory is also copied verbatim into production builds.
     public = path.parent.parent / "vendor/dimos-ar/clients/webxr/public/models"
     if not public.is_dir():
         raise ValueError("Vendored WebXR public model directory is missing")
-    shutil.copyfile(glb, public / glb.name)
+    served = public / glb.name
+    if not served.is_file() or sha256(served) != record["glb_sha256"]:
+        _write_asset(served, glb.read_bytes())
     return record

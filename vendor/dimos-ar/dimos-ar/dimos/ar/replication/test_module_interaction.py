@@ -327,8 +327,8 @@ def test_reset_admission_clears_only_its_group_draft_and_fences_native_work():
     assert module._interaction_controller.state.manipulation_motion_pending("reset")
 
 
-@pytest.mark.parametrize("action", ["execute", "reset_joints", "prepare_shutdown"])
-def test_released_target_motion_reserves_revision_after_revoke(action):
+@pytest.mark.parametrize("action", ["plan", "execute", "reset_joints", "prepare_shutdown"])
+def test_released_target_command_reserves_revision_after_revoke(action):
     import time
 
     from dimos.ar.replication.manipulation_authority import ManipulationAuthorityFence
@@ -352,6 +352,7 @@ def test_released_target_motion_reserves_revision_after_revoke(action):
     request = module._manipulation_service.submit.call_args.args[0]
     assert request.payload["authority_revision"] > retired_revision
     assert request.payload["authority_revision"] == owner.revision
+    assert owner.motion_busy == (action != "plan")
     if action != "reset_joints":
         assert request.payload["target_revision"] == target.revision
     admission = fence.admit(request.payload)

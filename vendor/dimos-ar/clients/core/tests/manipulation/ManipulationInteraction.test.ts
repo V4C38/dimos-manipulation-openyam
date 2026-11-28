@@ -6,6 +6,7 @@ import {
   encodeManipulation,
 } from "../../src/manipulation/ManipulationProtocol";
 import type { Outbound } from "../../src/ClientContracts";
+import { composePose } from "../../src/localization/ClientTracking";
 
 function fixture() {
   const sent: any[] = [];
@@ -115,8 +116,12 @@ it("rebases held and validated targets while retaining the native plan identity"
   f.interaction.end();
   f.advance(.2);
   const request = f.sent.at(-1);
+  const rebase = { previous_shared_frame_id: "initial", position: [10, 20, 0] as typeof pose.position,
+    orientation: pose.orientation };
+  f.authority.state.targets = f.authority.state.targets.map(target => ({ ...target, ...composePose(rebase, target) }));
+  f.authority.collaboration.rebase(rebase);
   f.emit({ type: "localization_context", shared_frame_id: "vps", odom_reference_id: "odom", revision: 1,
-    rebase: { previous_shared_frame_id: "initial", position: [10, 20, 0], orientation: [0, 0, 0, 1] } });
+    rebase });
   expect(f.interaction.target?.position).toEqual([10, 20, .3]);
   // A late native joint trajectory has no global pose. Its admitted request must
   // provide the endpoint in the new map, while the exact plan ID survives.
@@ -629,15 +634,18 @@ it("restores the measured starting pose when release validation rejects the firs
   expect(f.sent.some(c => c.action === "execute")).toBe(false);
 });
 
-it("keeps an invalid selected grab and restores its last confirmed valid target on release", () => {
+it("checks the released target when advisory IK rejected it and restores it only after checked rejection", () => {
   const f = fixture(); f.interaction.setSelected(true); f.interaction.begin();
   f.interaction.aim(pose); f.advance(0.01); f.reply(f.sent.at(-1), {status:"feasible", joints:{joint:.3}});
   const invalid = { ...pose, position: [10, 0, 0] as [number, number, number] };
   f.interaction.aim(invalid); f.advance(0.4);
   f.reply(f.sent.at(-1), { status: "rejected", code: "ik_failed", message: "IK failed" });
   expect(f.interaction.dragging).toBe(true); expect(f.interaction.target).toEqual(invalid);
-  f.interaction.end(); expect(f.interaction.target).toEqual(pose);
-  f.advance(0.01); expect(f.sent.at(-1)).toMatchObject({ action: "plan", position: pose.position });
+  f.interaction.end(); expect(f.interaction.target).toEqual(invalid);
+  f.advance(0.01); expect(f.sent.at(-1)).toMatchObject({ action: "plan", position: invalid.position });
+  f.reply(f.sent.at(-1), { status: "rejected", code: "ik_failed" });
+  expect(f.interaction.target).toEqual(pose);
+  expect(f.sent.some(c => c.action === "execute")).toBe(false);
 });
 
 it("snapshot reads are immutable and do not advance target hysteresis", () => {
@@ -943,6 +951,16 @@ it("keeps Resume disabled for motor faults and until a protective pause recovers
   expect(f.interaction.snapshot().canResume).toBe(true);
 });
 
+it("lets a connected operator request Resume independently of stale arm feedback", () => {
+  const f = fixture();
+  f.view.capabilities.estop = { available: true };
+  f.view.state = { safety: { stopped: true, can_resume: false, stop_id: "cooling" } };
+  f.advance(.51, false);
+  expect(f.interaction.snapshot()).toMatchObject({ fresh: false, canResume: true });
+  f.interaction.resume();
+  expect(f.sent.at(-1)?.type).toBe("resume_operation_request");
+});
+
 
 it("uses fresh correlated following arrival without releasing a held grab", () => {
   const f = fixture();
@@ -961,6 +979,12 @@ it("uses fresh correlated following arrival without releasing a held grab", () =
   f.view.manipulation.following_goal = pose;
   f.advance(1, false);
   expect(f.interaction.snapshot().activity).not.toBe("Idle");
+});
+
+it("shows the executing state from observed arm feedback", () => {
+  const f = fixture();
+  f.view.manipulation.execution = "executing";
+  expect(f.interaction.snapshot().activity).toBe("Executing");
 });
 
 it("retains a failed execution target and replans rather than reusing its cancelled plan", () => {
@@ -1232,7 +1256,7 @@ it("keeps a checked plan independent of an overlapping advisory request", () => 
   expect(plan).toBeDefined();
   f.reply(plan, planned("independent-artifact"));
   expect(f.interaction.plan?.plan_id).toBe("independent-artifact");
-  expect(f.interaction.snapshot().planning).toBe(true);
+  expect(f.interaction.snapshot()).toMatchObject({ planning: false, canPreview: true, canExecute: true });
   f.reply(advisory, { status: "feasible", joints: { joint: .3 } });
   expect(f.interaction.plan?.plan_id).toBe("independent-artifact");
   expect(f.interaction.snapshot().planning).toBe(false);

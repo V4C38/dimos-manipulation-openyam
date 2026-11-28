@@ -96,7 +96,8 @@ def test_connection_definition_survives_fresh_worker_import(tmp_path):
     atom = blueprint.active_blueprints[0]
     path = tmp_path / "connection.pkl"
     path.write_bytes(pickle.dumps(atom.kwargs | {"can_port": "can-test"}))
-    worker = subprocess.run(
+    report = tmp_path / "connection.json"
+    subprocess.run(
         [
             sys.executable,
             "-c",
@@ -111,17 +112,18 @@ from openyam_coordinator_agentic.openyam_adapter import DiagnosticOpenYamConnect
 # configuration can restore the measured gains and package-owned model roles.
 kwargs = pickle.loads(Path(sys.argv[1]).read_bytes())
 connection = DiagnosticOpenYamConnection(**kwargs)
-print(json.dumps({"kp": connection.robot.buses[0].kp,
-                  "kd": connection.robot.buses[0].kd,
-                  "gravity": str(connection.robot.gravity_model._source_path)}))
+Path(sys.argv[2]).write_text(json.dumps({"kp": connection.robot.buses[0].kp,
+                                        "kd": connection.robot.buses[0].kd,
+                                        "gravity": str(connection.robot.gravity_model._source_path)}))
 """,
             str(path),
+            str(report),
         ],
         check=True,
         capture_output=True,
         text=True,
     )
-    restored = json.loads(worker.stdout)
+    restored = json.loads(report.read_text())
     assert restored["kp"] == list(config.arm_control.kp[:6])
     assert restored["kd"] == list(config.arm_control.kd[:6])
     assert restored["gravity"] == str(connection.robot.gravity_model._source_path)

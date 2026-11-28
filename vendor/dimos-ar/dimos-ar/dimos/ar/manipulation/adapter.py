@@ -6,6 +6,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, cast
 
+from dimos.ar.manipulation.payload import retreat_contact_scene
 from dimos.ar.manipulation.planner_worker import PlanningWorker
 from dimos.ar.manipulation.protocol import (
     ExecutionNotStartedError,
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 class _QuiescedExecution:
     """Local teardown after parking already confirmed cancellation remotely.
 
-    DimOS stops module RPC services concurrently. Its default teardown would issue
+    dimOS stops module RPC services concurrently. Its default teardown would issue
     another cancellation into a coordinator that may already have closed its RPC.
     Only a completed shutdown handshake may use this local cancellation receipt.
     """
@@ -60,10 +61,11 @@ class DimOSManipulationAdapter:
         self.config: ARManipulationModuleConfig = module.config
         self.feedback: JointState | None = None
         self.gripper_positions: dict[str, float | None] = {}
+        self.gripper_measurements: dict[str, tuple[float, float | None]] = {}
         self.gripper_target: float | None = None
         self.following_status: dict[str, Any] = {}
         self.following_status_at = 0.0
-        self.endpoint_holding = False
+        self.endpoint_status = (False, 0.0)
         self.protection: dict[str, Any] = {"state": "normal", "effective_speed_scale": 1.0}
         self._feedback_lock = threading.Lock()
         self._protection_lock = threading.Lock()
@@ -171,12 +173,17 @@ class DimOSManipulationAdapter:
         }
         self.following_status_at = time.monotonic()
         self.module._refresh_execution_status()
-        self.endpoint_holding = bool(
-            self.task_invoke("joint_trajectory", "get_endpoint_status").get("holding_endpoint")
+        observed_at = time.monotonic()
+        self.endpoint_status = (
+            bool(self.task_invoke("joint_trajectory", "get_endpoint_status").get("holding_endpoint")),
+            observed_at,
         )
-        self.gripper_positions = {
-            group.id: self.module._get_group_gripper_position(group)
+        self.gripper_measurements = {
+            group.id: self.module._get_group_gripper_measurement(group)
             for group in self.module._world_monitor.planning_groups.list()
+        }
+        self.gripper_positions = {
+            group: value for group, (_, value) in self.gripper_measurements.items()
         }
 
     @staticmethod
@@ -306,7 +313,7 @@ class DimOSManipulationAdapter:
             # Publish recovery before runtime clears its stopped flag. Serialize
             # with polling so an older paused response cannot relatch the stop.
             self.protection = self.module._control_coordinator.protection_status()
-        # DimOS main returns to IDLE on a confirmed cancel. Its EXECUTING state
+        # dimOS main returns to IDLE on a confirmed cancel. Its EXECUTING state
         # stays latched for uncertain outcomes, including a cancellation timeout.
         stopped = self.cancel()
         confirmed = stopped.status in {
@@ -326,16 +333,14 @@ class DimOSManipulationAdapter:
             )
         return cast("ExecutionResult", self.module.execute(blocking=blocking, plan_id=plan_id))
 
-    def set_payload(self, payload: Any) -> None:
+    def replace_payload(self, payload: Any) -> tuple[PlanningWorker | None, PlanningWorker | None]:
         with self._workers_lock:
             self.payload = payload
             self._planning_generation += 1
             workers = (self.worker, self.evaluation_worker)
             self.worker = self.evaluation_worker = None
         self.module.clear_planned_path()
-        for worker in workers:
-            if worker is not None:
-                worker.close()
+        return workers
 
     def scene_snapshot(self) -> bytes:
         return pickle.dumps(
@@ -367,16 +372,24 @@ class DimOSManipulationAdapter:
     def plan_to_joints(self, joints: dict[str, JointState], *, speed_scale: float) -> PlanResult:
         return self._plan("plan_to_joints", joints, speed_scale=speed_scale)
 
-    def _plan(self, action: str, targets: Any, **kwargs: Any) -> PlanResult:
+    def _plan(
+        self,
+        action: str,
+        targets: Any,
+        *,
+        retreat_contact: tuple[str, tuple[str, ...]] | None = None,
+        **kwargs: Any,
+    ) -> PlanResult:
         generation = self._planning_generation
         worker = self._get_worker(advisory=False)
         scene = self.scene_snapshot()
+        planning_scene = retreat_contact_scene(scene, *retreat_contact) if retreat_contact else scene
         with self.module._command_lock:
             epoch = self.module._begin(OperationStatus.PLANNING)
         if epoch is None:
             raise ManipulationError("busy", "The native planner cannot accept another request")
         try:
-            result = worker.call(action, self.feedback, targets, scene=scene, **kwargs)
+            result = worker.call(action, self.feedback, targets, scene=planning_scene, **kwargs)
             if not isinstance(result, PlanResult):
                 raise TypeError("Planning worker returned an invalid plan result")
             with self.module._command_lock:

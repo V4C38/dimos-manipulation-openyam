@@ -18,7 +18,11 @@ export class WebXRApp extends xb.Script {
   private readonly presence = new PresenceRenderer();
   private environmentDepth: EnvironmentDepthRenderer | null = null;
 
-  constructor(private readonly client: DimOSWebXRClient, microphone?: BrowserMicrophonePermission) {
+  constructor(
+    private readonly client: DimOSWebXRClient,
+    microphone?: BrowserMicrophonePermission,
+    shouldResumeConnection?: () => boolean,
+  ) {
     super();
     this.inputController = new WebXRInputController(client, this, {
       session: () => this.sessions.session, tracking: () => this.sessions.tracking, microphone,
@@ -32,14 +36,23 @@ export class WebXRApp extends xb.Script {
         client.ui.trackingStatus = "Tracking paused";
         client.suspend();
       },
-      reset: () => { this.inputController.reset(); client.invalidateTracking(); },
+      reset: reason => {
+        this.inputController.reset();
+        // A landing handshake has no old XR frame to retire. A recenter during
+        // setup still retires stale alignment work on an already-ready socket.
+        const preserve = reason === "start" && !client.originStore.hasTrackingOrigin;
+        const recover = (reason === "reference-reset" || reason === "replace") && client.session.view().connection === "ready";
+        client.invalidateTracking(preserve);
+        if (recover) client.session.start();
+      },
       resume: () => {
         this.inputController.setEnabled(true);
-        client.resumeTracking();
+        client.resumeTracking(shouldResumeConnection?.());
         if (client.ui.wizardStep === "localization" && !client.originStore.hasTrackingOrigin &&
             client.episode.view().phase === "idle") client.ui.restartLocalization();
       },
-      recoverUnknownReset: () => client.recoverUnknownTrackingReset(),
+      recoverUnknownReset: () => client.recoverUnknownTrackingReset(
+        (shouldResumeConnection?.() ?? true) || client.session.view().connection === "ready"),
       reviewAlignment: reason => client.ui.requestAlignmentReview(reason),
       inputSourcesChanged: () => this.inputController.inputSourcesChanged(),
       detach: () => this.inputController.setEnabled(false),
@@ -65,7 +78,7 @@ export class WebXRApp extends xb.Script {
     const client = this.client;
     this.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.2));
     this.add(this.presence.object);
-    this.add(client.spatial.object, client.manipulation.object, client.robot.object, client.lidar.object, client.route.object,
+    this.add(client.spatial.object, client.manipulation.object, client.robot.object, client.workbenchCamera.object, client.lidar.object, client.route.object,
       client.markers.object, client.navigation.marker.object, client.navigation.probeRoot,
       client.navigation.draftMarker.object, client.previewRoute.object, client.notifications.object);
     this.environmentDepth = new EnvironmentDepthRenderer(xb.core.renderer);

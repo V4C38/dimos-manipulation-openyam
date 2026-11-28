@@ -5,22 +5,11 @@ import type { ReadonlyFacts, Quat, Vec3 } from "@dimos-ar-client/ClientContracts
 import { LidarFrameSampler } from "@dimos-ar-client/sensors/LidarRendering";
 import { type LidarDisplayMode } from "@dimos-ar-client/sensors/LidarDisplay";
 
+import { roundDotTexture } from "../utilities/RoundDotTexture";
 import { clientTrackingToWebxrPoint } from "../utilities/WebXRCoordinates";
 
 export const MAX_LIDAR_POINTS = 4000;
 
-
-function dotTexture(): THREE.DataTexture {
-  const size = 32, bytes = new Uint8Array(size * size * 4);
-  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
-    const i = (y * size + x) * 4, radius = Math.hypot((x + 0.5) / size * 2 - 1, (y + 0.5) / size * 2 - 1);
-    bytes[i] = bytes[i + 1] = bytes[i + 2] = 255;
-    bytes[i + 3] = Math.round(255 * THREE.MathUtils.clamp((1 - radius) / 0.1, 0, 1));
-  }
-  const texture = new THREE.DataTexture(bytes, size, size); texture.needsUpdate = true;
-  texture.magFilter = texture.minFilter = THREE.LinearFilter;
-  return texture;
-}
 
 /** Named physical inputs; rendering never mutates received session facts. */
 export interface LidarRenderInput {
@@ -38,7 +27,7 @@ export interface LidarRenderInput {
 export class WebXRLidarRenderer {
   readonly object: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
   private readonly geometry = new THREE.BufferGeometry();
-  private readonly texture = dotTexture();
+  private readonly texture = roundDotTexture();
   private readonly material = new THREE.PointsMaterial({ size: 0.024, map: this.texture, alphaTest: 0.001, transparent: false, blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor, vertexColors: true, depthWrite: false, toneMapped: false });
   private readonly positions = new THREE.BufferAttribute(new Float32Array(MAX_LIDAR_POINTS * 3), 3).setUsage(THREE.DynamicDrawUsage);
   private readonly colors = new THREE.BufferAttribute(new Float32Array(MAX_LIDAR_POINTS * 4), 4).setUsage(THREE.DynamicDrawUsage);

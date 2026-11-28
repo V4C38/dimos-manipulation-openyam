@@ -32,8 +32,10 @@ interface LocalAuthoritySession {
 }
 interface SettlingTarget {
   acceptedRevision?: number;
+  requireReply: boolean;
   settings: InteractionSettings;
   pose: ReadonlyPose;
+  lease: string;
   sequence: number;
   key: string;
   requestId: string;
@@ -86,7 +88,7 @@ export class CollaborationController {
       (domain === "navigation" || authority.group_id === groupId);
     const ownsAuthority = this.owns() && sameScope;
     const foreignAuthority = !!authority && (authority.client_id !== this.port.clientId() || !sameScope);
-    const blocked = this.state?.mode === "agent" || this.state?.motion_busy === true ||
+    const blocked = domain === "navigation" && this.state?.mode === "agent" || this.state?.motion_busy === true ||
       foreignAuthority || this.mapGoal !== null || !!local && !predicting;
     const settling = this.settling?.key === key ? this.settling : null;
     let target: InteractionPose | null;
@@ -99,8 +101,8 @@ export class CollaborationController {
     else settings = { speed_scale: rawTarget?.speed_scale, gripper: rawTarget?.gripper };
     return {
       blocked,
-      canTakeover: domain === "navigation" && this.state?.mode === "agent" &&
-        !this.state.motion_busy && !authority && (!local || local.takeover),
+      canTakeover: this.state?.mode === "agent" && !authority && (!local || local.takeover) &&
+        (domain === "navigation" ? !this.state.motion_busy : this.state.arm_takeover_available === true),
       takeoverPending: !!local?.takeover && (local.awaitingGrant || !ownsAuthority),
       pending: predicting && !!local && (local.awaitingGrant || local.lease !== null && !ownsAuthority),
       ownsAuthority, authority, planning: authority?.kind === "navigation_planning",
@@ -152,21 +154,30 @@ export class CollaborationController {
     const settling = this.settling;
     if (!settling) return;
     if (state.authority) {
-      if (state.authority.client_id !== this.port.clientId()) this.settling = null;
+      if (state.authority.client_id !== this.port.clientId() ||
+          settling.requireReply && state.authority.lease_id !== settling.lease) {
+        if (settling.requireReply) this.denial++;
+        this.settling = null;
+      }
       return;
     }
     const final = state.targets.find(target => targetKey(target.domain, target.group_id) === settling.key);
     const accepted = settling.acceptedRevision !== undefined && state.revision >= settling.acceptedRevision;
-    if (!final && (!settling.key.startsWith("manipulation:") || accepted)) {
+    if (settling.requireReply && !accepted) return;
+    if (!final) {
+      if (settling.requireReply) this.denial++;
       this.settling = null;
       return;
     }
-    if (!final || final.sequence < settling.sequence) return;
     const endpointSettled = poseCoordinatesEqual(final, settling.pose) || state.following_tail?.group_id === final.group_id;
     const speedSettled = settling.settings.speed_scale === undefined || final.speed_scale === settling.settings.speed_scale;
     const gripperSettled = settling.settings.gripper === undefined || final.gripper === settling.settings.gripper;
-    if (endpointSettled && speedSettled && gripperSettled) {
+    const sequenceSettled = settling.requireReply ? final.sequence === settling.sequence : final.sequence >= settling.sequence;
+    if (sequenceSettled && endpointSettled && speedSettled && gripperSettled) {
       this.presentation.settle(settling.key, final, this.port.now());
+      this.settling = null;
+    } else if (settling.requireReply) {
+      this.denial++;
       this.settling = null;
     }
   }
@@ -189,10 +200,10 @@ export class CollaborationController {
       if (result.status !== "accepted") {
         this.settling = null;
         this.denial++;
-      } else if (this.state && this.state.revision >= result.revision &&
-          !this.targetFor(settling.key.startsWith("manipulation:") ? "manipulation" : "navigation", settling.settings.group_id)) {
-        this.settling = null;
-      } else settling.acceptedRevision = result.revision;
+      } else {
+        settling.acceptedRevision = result.revision;
+        if (this.state) this.reconcileSettling(this.state);
+      }
       return;
     }
     const local = this.local;
@@ -263,7 +274,7 @@ export class CollaborationController {
   begin(kind: InteractionKind, sourceId: string, pose?: ReadonlyPose, settings: InteractionSettings = {}, takeover = false): boolean {
     const snapshot = this.snapshot(interactionDomain(kind), settings.group_id);
     if (!this.port.ready() || !this.state || (snapshot.blocked && !(takeover && snapshot.canTakeover))) return false;
-    if (takeover && (kind !== "live" || !snapshot.canTakeover)) return false;
+    if (takeover && ((kind !== "live" && interactionDomain(kind) !== "manipulation") || !snapshot.canTakeover)) return false;
     if (this.local) return this.local.kind === kind && this.local.settings.group_id === settings.group_id;
     const request = this.id();
     this.settling = null;
@@ -398,7 +409,8 @@ export class CollaborationController {
     const terminal = action === "confirm" || local.kind !== "navigation_planning";
     if (terminal && finalPose) {
       this.settling = { settings: { ...local.settings }, pose: clone(finalPose), sequence: finalSequence,
-        key: targetKey(this.domain(), local.settings.group_id), requestId, epoch: this.state.epoch };
+        key: targetKey(this.domain(), local.settings.group_id), requestId, epoch: this.state.epoch,
+        lease: local.lease, requireReply: local.kind.startsWith("manipulation_") };
     }
     this.send({ request_id: requestId, action, epoch: this.state.epoch, lease_id: local.lease,
       sequence: finalSequence, ...local.settings, ...(finalPose ? clone(finalPose) : {}) });

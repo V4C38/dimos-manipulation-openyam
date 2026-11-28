@@ -1,15 +1,15 @@
 {
   "camera_serial": "261622074549",
   "camera_translation_m": [
-    -0.27273557401302306,
-    -0.29525548031877014,
-    0.5099850642991663
+    -0.27295711224001157,
+    -0.23240610976870643,
+    0.516472149723958
   ],
   "camera_quaternion_xyzw": [
-    -0.0355717102287318,
-    0.5846288234234761,
-    -0.005500719189043898,
-    0.8105020261185585
+    -0.026472886887991084,
+    0.5794285039893438,
+    -0.01320302437728734,
+    0.814486019015538
   ],
   "perception": {
     "color_width": 1280,
@@ -33,7 +33,7 @@
     "max_candidates": 100,
     "max_tilt_deg": 60.0,
     "tilt_score_floor": 0.5,
-    "min_raw_score": 0.7,
+    "min_raw_score": 0.55,
     "min_capture_fraction": 0.25,
     "min_contact_points_per_side": 12,
     "min_contact_normal_alignment": 0.25,
@@ -76,7 +76,7 @@
   ],
   "calibration_tag_center_from_arm_axis_m": [
     0.0,
-    -0.12,
+    -0.06,
     0.0
   ],
   "calibration_tag_family": "36h11",
@@ -88,29 +88,29 @@
     -0.0043144282166670085,
     0.9999906928112697
   ],
-  "calibration_reference_notes": "Tag center is 120 mm right of arm axis; bench top is 20 mm below the shared arm/tag datum.",
+  "calibration_reference_notes": "Tag center is 60 mm right of arm axis; bench top is 20 mm below the shared arm/tag datum.",
   "gripper": {
     "extents_open": [
       0.0939,
       0.033927,
-      0.096002
+      0.076002
     ],
     "offset_open": [
       0.0,
       0.0,
-      0.1188415
+      0.1088415
     ],
     "extents_half_open": [
       0.04695,
       0.033927,
-      0.096002
+      0.076002
     ],
     "offset_half_open": [
       0.0,
       0.0,
-      0.1188415
+      0.1088415
     ],
-    "fingertip_depth": 0.1668425,
+    "fingertip_depth": 0.1468425,
     "family": "parallel_2f"
   },
   "grasp_frame_to_tcp": [
@@ -180,8 +180,30 @@
     ]
   },
   "workspace_calibration": {
-    "method": "live AprilTag alignment with 120 mm center-to-center tag-to-arm offset",
-    "scene_status": "Static scene unchanged; camera alignment updated"
+    "method": "live AprilTag alignment using the workspace tag mount",
+    "evidence": {
+      "tag_id": 0,
+      "tag_center_from_arm_axis_m": [
+        0.0,
+        -0.06,
+        0.0
+      ],
+      "bench_top_z_m": -0.02,
+      "source_namespace": "dimos/RealSenseCameraCalibration",
+      "first_frame_ts": 1795856624.0137875,
+      "last_frame_ts": 1795856629.6934195,
+      "pose_dispersion": {
+        "translation_std_max_m": 0.0007335332608099525,
+        "rotation_rms_rad": 0.002150062172176497
+      },
+      "observations": 35,
+      "mean_reprojection_error_px": 0.21765572599002292,
+      "camera_translation_m": [
+        -0.27295711224001157,
+        -0.23240610976870643,
+        0.516472149723958
+      ]
+    }
   },
   "wrist_camera_calibration": {
     "device": "/dev/v4l/by-id/usb-USB_CAMERA_4K_USB_CAMERA_4K_01.00.00-video-index0",
@@ -348,14 +370,14 @@
   },
   "bench_top_z_m": -0.02,
   "gripper_geometry_notes": {
-    "reference": "Existing standard-gripper collision model, including its preexisting 20 mm distal extension; physical contact dimensions not remeasured.",
+    "reference": "Manufacturer jaw geometry defines contact. Keep the existing 20 mm distal extension for collision clearance.",
     "frame_convention": "Generated +Z is gripper -Z, generated X is gripper Y. Both frame origins coincide at the gripper body. TCP remains 120 mm along gripper -Z, inside the fingertip envelope.",
-    "capture_depth_reference": "Distal collision extent; retain configured opening width, pad thickness, and 96.002 mm contact-band length.",
-    "distal_depth_m": 0.1668425
+    "capture_depth_reference": "Distal manufacturer fingertip extent; retain configured opening width, pad thickness, and 76.002 mm physical contact-band length.",
+    "distal_depth_m": 0.1468425
   },
   "graspgenx": {
-    "num_samples": 800,
-    "min_raw_score": 0.7,
+    "num_samples": 1600,
+    "min_raw_score": 0.55,
     "remove_outliers": false
   },
   "approach_planning": {
@@ -372,22 +394,20 @@
     "checked_transit_start_tolerance_rad": 0.03,
     "kinematics": {
       "backend": "pink",
-      "max_iterations": 300,
+      "max_iterations": 120,
       "joint_limit_posture_margin": 0.05
     }
   },
   "grasp_execution": {
     "pregrasp_offset": 0.06,
     "pregrasp_fallback_offset_m": 0.04,
-    "contact_position_tolerance_m": 0.005,
+    "contact_position_tolerance_m": 0.010,
     "contact_orientation_tolerance_deg": 3.0,
     "settle_timeout_s": 5.0,
     "max_joint_state_age_s": 0.5,
-    "max_object_age_s": 30.0,
     "lift_distance_m": 0.1,
     "hold_verification_s": 1.0,
     "max_hold_aperture_change": 0.05,
-    "home_joint_tolerance_rad": 0.02,
-    "supported_contact_tolerance_m": 0.005
+    "home_joint_tolerance_rad": 0.02
   }
 }

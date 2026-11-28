@@ -1,4 +1,5 @@
 import { SpatialController } from "../spatial/SpatialController";
+import { encodeSpatialScan, type WorkbenchCameraView, SPATIAL_CLIENT_FEATURES, SPATIAL_FEATURE_REVISION } from "../spatial/SpatialProtocol";
 import { navigationMapContains } from "../navigation/NavigationMapProjection";
 import { PresenceController } from "../replication/PresenceController";
 import { DeferredAssetReplies } from "./DeferredAssetReplies";
@@ -228,6 +229,11 @@ export class ARModuleSession {
   readonly presence: PresenceController;
   readonly collaboration: CollaborationController;
   readonly spatial: SpatialController;
+  private spatialSceneHighWater = -1;
+  private depthRequestSerial = 0;
+  private depthSubscription: string | null = null;
+  private depthSampleTime = -Infinity;
+  workbenchDepth: WorkbenchCameraView | null = null;
   private readonly clientFeatures: readonly string[];
   private readonly transport: WebSocketTransport;
   private readonly clock: ClientClock;
@@ -287,7 +293,13 @@ export class ARModuleSession {
     this.bulk = new BulkTransfer(deps.clock, () => this.bulkChanged(), (data, sourceGeneration) => this.applyLidar(data, sourceGeneration), reason => this.fail(reason),
       snapshot => { this.navigationMap = snapshot; this.emitView(); },
       header => this.acceptsNavigationMap(header),
-      error => this.reportDecodeError(error, "Navigation map snapshot", "navigation_map"));
+      error => this.reportDecodeError(error, "Navigation map snapshot", "navigation_map"),
+      (subscription, timestamp, view) => {
+        if (subscription === this.depthSubscription && timestamp > this.depthSampleTime) {
+          this.depthSampleTime = timestamp;
+          this.workbenchDepth = view;
+        }
+      });
     this.assetReplies = new DeferredAssetReplies(deps.clock, this.bulk,
       message => this.applyReadyMessage(message, true), (key, value) => this.retireAssetReply(key, value),
       error => this.reportDecodeError(error, "Bulk asset completion"));
@@ -376,7 +388,15 @@ export class ARModuleSession {
     this.phase = "awaiting_hello";
     this.pendingHelloTs = tsClient;
     this.helloDeadline = tsClient + this.helloTimeoutS;
-    this.transport.sendText(encodeHelloRequest({ ...(this.clientFeatures.length ? { client_features: this.clientFeatures } : {}), ts_client: tsClient, presence: true, resume_token: this.resumeToken, client_name: this.clientName?.() }));
+    const spatial = SPATIAL_CLIENT_FEATURES.some(feature => this.clientFeatures.includes(feature));
+    this.transport.sendText(encodeHelloRequest({
+      ...(this.clientFeatures.length ? { client_features: this.clientFeatures } : {}),
+      ...(spatial ? { spatial_feature_revision: SPATIAL_FEATURE_REVISION } : {}),
+      ts_client: tsClient,
+      presence: true,
+      resume_token: this.resumeToken,
+      client_name: this.clientName?.(),
+    }));
     this.emitView();
   }
 
@@ -430,6 +450,37 @@ export class ARModuleSession {
     }
     this.emitOutbound(this.lidar);
     this.emitView();
+  }
+
+  get spatialScanAvailable(): boolean {
+    return this.phase === "ready" && this.clientFeatures.includes("spatial_objects") &&
+      this.hello?.server_features?.includes("spatial_scan") === true;
+  }
+
+  scanObjects(): void {
+    if (this.spatialScanAvailable) this.spatial.scanObjects();
+  }
+
+  get workbenchClearAvailable(): boolean {
+    return this.spatialScanAvailable && this.hello?.server_features?.includes("workbench_clear") === true;
+  }
+
+  clearObjects(): void {
+    if (this.workbenchClearAvailable) this.spatial.clearObjects();
+  }
+
+  setWorkbenchDepthHover(enabled: boolean): void {
+    const supported = this.spatialScanAvailable && this.hello?.server_features?.includes("workbench_depth") === true;
+    if (enabled && supported && !this.depthSubscription) {
+      this.depthSubscription = `depth-${++this.depthRequestSerial}`;
+      this.sendText(encodeSpatialScan(this.depthSubscription, "depth"));
+    } else if ((!enabled || !supported) && this.depthSubscription) {
+      const subscription = this.depthSubscription;
+      this.depthSubscription = null;
+      this.depthSampleTime = -Infinity;
+      this.workbenchDepth = null;
+      if (supported) this.sendText(encodeSpatialScan(subscription, "depth", false));
+    }
   }
 
   sendText(text: string): void {
@@ -604,7 +655,7 @@ export class ARModuleSession {
   requestResumeOperation(): void {
     requireCapability(this, "estop");
     const safety = this.state?.safety, epoch = this.collaboration.raw()?.epoch;
-    if (!safety?.can_resume || !safety.stop_id || !epoch) return;
+    if (!safety?.stopped || !safety.stop_id || !epoch) return;
     this.sendText(encodeResumeOperationRequest(epoch, safety.stop_id));
   }
 
@@ -661,7 +712,22 @@ export class ARModuleSession {
         const previous = this.collaboration.raw();
         if (previous && value.epoch === previous.epoch && Number(value.revision) <= previous.revision) return;
       }
+      if (value.type === "spatial_scene") {
+        if (value.shared_frame_id !== this.hello?.shared_frame_id ||
+            value.odom_reference_id !== this.hello?.odom_reference_id ||
+            !Number.isSafeInteger(value.scene_revision)) return;
+        const revision = Number(value.scene_revision);
+        if (revision < this.spatialSceneHighWater) return;
+        if (revision > this.spatialSceneHighWater) {
+          this.spatialSceneHighWater = revision;
+          this.assetReplies.drop(value.type);
+        }
+        if (Number.isSafeInteger(value.clear_revision) && Number(value.clear_revision) > 0) {
+          this.spatial.applyCatalogClear(Number(value.clear_revision), revision);
+        }
+      }
       this.observeAssetFacts(value);
+      if (value.type === "workbench_camera_view") this.assetReplies.drop(value.type);
       const hydrated = this.bulk.hydrate(value);
       const retiredResult = value.type === "manipulation_result" && value.shared_frame_id !== undefined && value.shared_frame_id !== this.hello?.shared_frame_id;
       if (retiredResult) {
@@ -671,8 +737,18 @@ export class ARModuleSession {
       if (hydrated.unavailable && value.type === "manipulation_result") {
         this.retireAssetReply(String(value.request_id ?? value.preview_id ?? value.type), value); return;
       }
-      if (hydrated.pending && value.type === "motion_preview") this.spatial.apply(decodeOutboundObject(value) as import("../spatial/SpatialProtocol").MotionPreview);
-      if (hydrated.pending && ["manipulation_result", "motion_preview", "spatial_scene"].includes(String(value.type))) {
+      if (value.type === "motion_preview" && (hydrated.pending || hydrated.unavailable)) {
+        const envelope = { ...value };
+        delete envelope.trajectory;
+        const preview = decodeOutboundObject(envelope) as import("../spatial/SpatialProtocol").MotionPreview;
+        this.spatial.apply(preview);
+        if (hydrated.unavailable) {
+          this.spatial.previewAssetUnavailable(preview);
+          this.emitView();
+          return;
+        }
+      }
+      if (hydrated.pending && ["manipulation_result", "motion_preview", "spatial_scene", "workbench_camera_view"].includes(String(value.type))) {
         this.assetReplies.defer(value, hydrated.deadline, retiredResult); return;
       }
       message = decodeOutboundObject(hydrated.value);
@@ -756,6 +832,11 @@ export class ARModuleSession {
   private retireAssetReply(key: string, value: Record<string, unknown>): void {
     this.assetReplies.drop(key);
     const detail = "Robot asset transfer unavailable";
+    if (value.type === "motion_preview") {
+      this.spatial.previewAssetUnavailable(
+        decodeOutboundObject(value) as import("../spatial/SpatialProtocol").MotionPreview,
+      );
+    }
     if (value.type === "manipulation_state" || value.type === "manipulation_result") this.manipulationError = detail;
     if (value.type === "manipulation_result") {
       const rejected = { ...value, status: "rejected", code: "asset_unavailable", message: detail };
@@ -768,8 +849,15 @@ export class ARModuleSession {
   private applyReadyMessage(message: Exclude<Outbound, Lidar | Hello>, completedAssets = false, pendingRoutes: Readonly<{ preview?: boolean; active_goal?: boolean }> = {}): void {
     switch (message.type) {
       case "spatial_scene":
+        if (message.scene_revision < this.spatialSceneHighWater ||
+            message.shared_frame_id !== this.hello?.shared_frame_id ||
+            message.odom_reference_id !== this.hello?.odom_reference_id) return;
+        this.spatial.apply(message); this.emitView(); this.emitOutbound(message); return;
+      case "workbench_camera_view":
       case "motion_preview":
       case "spatial_task":
+      case "spatial_held_object":
+      case "spatial_scan_result":
       case "spatial_intent_result": this.spatial.apply(message); this.emitView(); this.emitOutbound(message); return;
       case "presence_state": this.presence.apply(message); return;
       case "manipulation_state":
@@ -784,6 +872,7 @@ export class ARModuleSession {
         if (!(completedAssets ? this.collaboration.completeAssets(message) : this.collaboration.apply(message, pendingRoutes))) return;
         break;
       case "interaction_result":
+        this.spatial.applyInteractionResult(message);
         this.collaboration.accept(message);
         break;
       case "state":
@@ -819,6 +908,7 @@ export class ARModuleSession {
         const changed = previous?.shared_frame_id !== message.shared_frame_id;
         if (changed || message.reset) {
           this.spatial.suspend();
+          this.setWorkbenchDepthHover(false);
           this.control.clear(); this.cancelLocalizationSubmission(); this.captureId = this.captureEpisodeId = null;
           this.assetReplies.discardSpatial(changed ? message.rebase : undefined); this.presence.reset();
           this.bulk.setSharedFrame(message.shared_frame_id);
@@ -954,6 +1044,10 @@ export class ARModuleSession {
 
   private clearConnectionFacts(preserveInteraction = false): void {
     this.spatial.reset();
+    this.spatialSceneHighWater = -1;
+    this.depthSubscription = null;
+    this.depthSampleTime = -Infinity;
+    this.workbenchDepth = null;
     this.cancelSpeechTranscription("Disconnected while transcribing");
     this.localizationNoticeUntil = 0;
     this.robotTelemetry = "waiting";

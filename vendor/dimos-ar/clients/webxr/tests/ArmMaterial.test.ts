@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { armMaterial, visualProfile } from "../src/manipulation/ManipulationModelRenderer";
+import { armMaterial, ManipulationModelRenderer, visualProfile } from "../src/manipulation/ManipulationModelRenderer";
 import { AdaptiveDashedLineRenderer } from "../src/presentation/AdaptiveDashedLineRenderer";
 
 it("keeps translucent arm surfaces from writing depth", () => {
@@ -23,4 +23,13 @@ it("applies near-width reduction independently of each stroke variant's width an
 it("preserves the legacy planning mesh axes without managed-model correction", () => {
   expect(visualProfile({visual_profile: "openyam_legacy"} as never).rootMeshRotationY).toBe(0);
   expect(visualProfile({visual_profile: "openyam"} as never).rootMeshRotationY).toBe(Math.PI / 2);
+});
+
+it("raises only the OpenYAM mesh group and clears the offset for another model", () => {
+  const renderer = new ManipulationModelRenderer();
+  renderer.rebuild({ visual_profile: "openyam" } as never);
+  expect(renderer.object.position.toArray()).toEqual([0, .10, 0]);
+  renderer.rebuild({} as never);
+  expect(renderer.object.position.toArray()).toEqual([0, 0, 0]);
+  renderer.dispose();
 });

@@ -19,12 +19,13 @@ from dimos.manipulation.planning.kinematics.config import (
     PinkKinematicsConfig,
 )
 from dimos.manipulation.planning.planners.config import CartesianPathConfig
-from dimos.manipulation.planning.spec.models import GeneratedPlan, PlanningResult
+from dimos.manipulation.planning.spec.models import GeneratedPlan, IKResult, PlanningResult
 from dimos.msgs.geometry_msgs.Pose import Pose
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.protocol.service.spec import BaseConfig
 from dimos.utils.logging_config import setup_logger
+from openyam_coordinator_agentic.model_roles import COMMAND_JOINTS, PLANNING_JOINTS
 from openyam_coordinator_agentic.outcomes import WorkflowOutcome
 
 logger = setup_logger()
@@ -133,6 +134,10 @@ class CheckedManipulationModule(ManipulationModule):
         """Return original feedback and FK from each corresponding joint sample."""
         if self._world_monitor is None:
             return []
+        group = next((item for item in self.list_planning_groups() if item.id == planning_group), None)
+        if group is None:
+            return []
+        indices = [self.config.model.joint_names.index(name) for name in group.joint_names]
         with self._contact_trace_lock:
             samples = [sample for sample in self._measured_feedback if sample.ts > after_ts]
         result = []
@@ -141,7 +146,15 @@ class CheckedManipulationModule(ManipulationModule):
                 pose = self._world_monitor.get_group_ee_pose(planning_group, sample)
             except (KeyError, ValueError, RuntimeError):
                 continue
-            result.append((sample, pose))
+            group_sample = JointState(
+                ts=sample.ts,
+                frame_id=sample.frame_id,
+                name=list(group.joint_names),
+                position=[sample.position[index] for index in indices],
+                velocity=[sample.velocity[index] for index in indices] if sample.velocity else [],
+                effort=[sample.effort[index] for index in indices] if sample.effort else [],
+            )
+            result.append((group_sample, pose))
         return result
 
     @rpc
@@ -161,14 +174,19 @@ class CheckedManipulationModule(ManipulationModule):
         self._dismiss_preview()
 
     def _cartesian_config(self) -> CartesianPathConfig:
-        return CartesianPathConfig(
-            speed_mode="bounded",
-            max_linear_speed=self.config.approach_speed_m_s,
-            max_linear_acceleration=self.config.approach_acceleration_m_s2,
-            max_position_error=self.config.endpoint_position_tolerance_m,
-            max_orientation_error=np.radians(self.config.endpoint_orientation_tolerance_deg),
-            toppra_blend_deviation=self.config.approach_blend_deviation_rad,
+        position_field, orientation_field = (
+            ("position_tolerance", "orientation_tolerance")
+            if "position_tolerance" in CartesianPathConfig.model_fields
+            else ("max_position_error", "max_orientation_error")
         )
+        return CartesianPathConfig.model_validate({
+            "speed_mode": "bounded",
+            "max_linear_speed": self.config.approach_speed_m_s,
+            "max_linear_acceleration": self.config.approach_acceleration_m_s2,
+            position_field: self.config.endpoint_position_tolerance_m,
+            orientation_field: np.radians(self.config.endpoint_orientation_tolerance_deg),
+            "toppra_blend_deviation": self.config.approach_blend_deviation_rad,
+        })
 
     def _duration_failure(self, result: PlanningResult) -> str | None:
         duration = (
@@ -235,6 +253,27 @@ class CheckedManipulationModule(ManipulationModule):
                     return f"Grasp path puts {name} within {margin:.4f} rad of a joint limit"
         return None
 
+    def _base_aligned_ik_seed(self, start: JointState, target: PoseStamped) -> JointState | None:
+        """Aim OpenYAM's base toward the target before trying random restarts."""
+        if self._world_monitor is None or tuple(start.name) not in (PLANNING_JOINTS, COMMAND_JOINTS):
+            return None
+        base = self.config.model.base_pose
+        direction = base.orientation.inverse().rotate_vector(target.position - base.position)
+        if np.hypot(direction.x, direction.y) < 1e-3:
+            return None
+        yaw = float(np.arctan2(direction.y, direction.x))
+        coordinate = (
+            self._world_monitor.world.get_prepared_model().joint_space.coordinate(start.name[0])
+        )
+        if coordinate.lower is None or coordinate.upper is None:
+            return None
+        margin = self.config.grasp_joint_limit_margin_rad
+        if not coordinate.lower + margin <= yaw <= coordinate.upper - margin:
+            return None
+        if abs(yaw - start.position[0]) < 0.05:
+            return None
+        return JointState(name=start.name, position=[yaw, *start.position[1:]], ts=start.ts)
+
     def generate_plan_to_pose_targets(
         self,
         pose_targets: Mapping[str, Pose],
@@ -268,28 +307,45 @@ class CheckedManipulationModule(ManipulationModule):
                 }
                 # The upstream call hard-codes 1 mm / 0.57 degrees. Keep IK tighter
                 # than our endpoint gate, without requiring unnecessary precision.
-                ik = self._kinematics.solve_pose_targets(
-                    world=self._world_monitor.world,
-                    pose_targets=targets,
-                    auxiliary_groups=tuple(groups.get(group) for group in auxiliary_groups),
-                    seed=start,
-                    check_collision=True,
-                    max_attempts=self.config.ik_max_attempts,
-                    position_tolerance=min(
-                        self.config.ik_position_tolerance_m,
-                        self.config.endpoint_position_tolerance_m,
-                    ),
-                    orientation_tolerance=np.radians(
-                        min(
-                            self.config.ik_orientation_tolerance_deg,
-                            self.config.endpoint_orientation_tolerance_deg,
-                        )
-                    ),
+                world = self._world_monitor.world
+                kinematics = self._kinematics
+
+                def solve(seed: JointState, attempts: int) -> IKResult:
+                    return kinematics.solve_pose_targets(
+                        world=world,
+                        pose_targets=targets,
+                        auxiliary_groups=tuple(groups.get(group) for group in auxiliary_groups),
+                        check_collision=True,
+                        seed=seed,
+                        max_attempts=attempts,
+                        position_tolerance=min(
+                            self.config.ik_position_tolerance_m,
+                            self.config.endpoint_position_tolerance_m,
+                        ),
+                        orientation_tolerance=np.radians(
+                            min(
+                                self.config.ik_orientation_tolerance_deg,
+                                self.config.endpoint_orientation_tolerance_deg,
+                            )
+                        ),
+                    )
+
+                budget = self.config.ik_max_attempts
+                seed = (
+                    self._base_aligned_ik_seed(start, next(iter(targets.values())))
+                    if isinstance(self.config.kinematics, PinkKinematicsConfig)
+                    and budget > 1 and len(targets) == 1 and not auxiliary_groups
+                    else None
                 )
+                began = time.monotonic()
+                ik = solve(start, budget if seed is None else 1)
+                if seed is not None and (not ik.is_success() or ik.joint_state is None):
+                    ik = solve(seed, budget - 1)
                 logger.info(
                     "OpenYAM IK result",
                     status=ik.status.name,
                     iterations=ik.iterations,
+                    elapsed_s=time.monotonic() - began,
                     position_error_m=ik.position_error,
                     orientation_error_deg=float(np.degrees(ik.orientation_error)),
                     reason=ik.message,
@@ -316,13 +372,16 @@ class CheckedManipulationModule(ManipulationModule):
 
     @rpc
     def check_grasp_path(
-        self, pregrasp: PoseStamped, grasp: PoseStamped, planning_group: str
+        self, pregrasp: PoseStamped, grasp: PoseStamped, planning_group: str,
+        speed_scale: float | None = None,
     ) -> WorkflowOutcome:
         """Check full insertion and retain the exact transit for execution by ID."""
         keep_transit = False
         transit: GeneratedPlan | None = None
         try:
-            transit = self.generate_plan_to_pose_targets({planning_group: pregrasp})
+            transit = self.generate_plan_to_pose_targets(
+                {planning_group: pregrasp}, speed_scale=speed_scale
+            )
             if transit is None:
                 return WorkflowOutcome.fail("PLANNING_FAILED", self.get_error())
             if self._world_monitor is None or self._planner is None:
@@ -516,3 +575,18 @@ class CheckedPlanningModule(CheckedManipulationModule):
         self, pregrasp: PoseStamped, grasp: PoseStamped, planning_group: str
     ) -> WorkflowOutcome:
         return self.check_grasp_path(pregrasp, grasp, planning_group)
+
+    def plan_grasp_transit(
+        self, pregrasp: PoseStamped, grasp: PoseStamped, planning_group: str, *,
+        speed_scale: float,
+    ):
+        from dimos.manipulation.manipulation_spec import PlanResult, PlanStatus
+
+        checked = self.check_grasp_path(pregrasp, grasp, planning_group, speed_scale)
+        if not checked.success:
+            return PlanResult(PlanStatus.FAILED, checked.message)
+        with self._lock:
+            transit = self._pending_plan
+        if transit is None or transit.plan_id != checked.metadata["plan_id"]:
+            return PlanResult(PlanStatus.FAILED, "Checked transit was retired")
+        return PlanResult(PlanStatus.SUCCEEDED, checked.message, transit)

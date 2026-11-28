@@ -29,7 +29,9 @@ def test_blueprint_metadata_and_shell_menu_share_the_registry(app_context):
         f"{item.id}\t{item.label}\t{int(item.manipulation)}" for item in BLUEPRINTS.values()
     ]
     for item in BLUEPRINTS.values():
-        assert item.label == item.cli.removeprefix("dimos-ar.")
+        distribution, _, entry_point = item.cli.rpartition(".")
+        assert distribution and entry_point
+        assert item.label == entry_point
         body = StartBody(blueprint=item.id, profile_id="profile", source={"mode": "auto"})
         assert body.blueprint == item.id
         assert ResolvedRobotSource().cli_arguments(item.id) == ("run", item.cli)
@@ -79,6 +81,11 @@ def test_recording_selection_resolves_without_modifying_request(tmp_path):
     ("unitree_go2_ar_agentic", ResolvedRobotSource(), ("run", "dimos-ar.unitree-go2-ar-agentic")),
     ("unitree_go2_ar_agentic", ResolvedRobotSource(robot_ip="simulated"), ("run", "dimos-ar.unitree-go2-ar-replay")),
     ("openyam_ar_planner", ResolvedRobotSource(can_port="can0"), ("run", "dimos-ar.openyam-ar-planner")),
+    (
+        "openyam_intent",
+        ResolvedRobotSource(can_port="can0"),
+        ("run", "openyam-coordinator-agentic.openyam-ar-intent-agentic"),
+    ),
 ])
 def test_runtime_arguments_preserve_supported_cli_modes(blueprint, source, expected):
     assert source.cli_arguments(blueprint) == expected

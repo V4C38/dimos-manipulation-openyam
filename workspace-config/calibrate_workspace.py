@@ -84,7 +84,7 @@ def live_color_frames(
         unsubscribe()
         bus.stop()
     if not received["color_image"] or not received["camera_info"]:
-        raise RuntimeError("No live RGB camera stream; start the grasp blueprint first")
+        raise RuntimeError(f"No live RGB camera stream from {namespace}")
     info = received["camera_info"][-1]
     messages = [
         m
@@ -170,8 +170,7 @@ def main() -> None:
     tag_size = profile.calibration_tag_size_m
     camera_from_tag, count, rms, dispersion = detect_tag_pose(images, K, tag_id, tag_size)
 
-    # Arm frame: +X forward, +Y left, +Z up. The calibrated arm-axis to tag
-    # center separation is 120 mm, with the tag to the arm's right.
+    # Arm frame: +X forward, +Y left, +Z up. The bench profile defines the tag mount.
     world_from_tag = np.eye(4)
     world_from_tag[:3, :3] = Rotation.from_quat(profile.calibration_tag_quaternion_xyzw).as_matrix()
     world_from_tag[:3, 3] = profile.calibration_tag_center_from_arm_axis_m
@@ -201,7 +200,7 @@ def main() -> None:
         if args.config.read_text() != before:
             raise RuntimeError("Workspace profile changed during calibration")
         config["workspace_calibration"] = {
-            "method": "live AprilTag alignment with 120 mm center-to-center tag-to-arm offset",
+            "method": "live AprilTag alignment using the workspace tag mount",
             "evidence": report,
         }
         temporary = args.config.with_name(args.config.name + ".calibration-tmp")

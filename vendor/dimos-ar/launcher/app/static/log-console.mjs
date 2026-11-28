@@ -163,7 +163,9 @@ export function logConsole({ logEl, logFilterLevel, logFilterSource, copyLogBtn 
     }
     pendingLines.length = 0;
     logLines.length = 0;
-    logEl.textContent = "";
+    lastLevel = "info";
+    lastAr = false;
+    logEl.replaceChildren();
   }
 
   async function copyLog() {

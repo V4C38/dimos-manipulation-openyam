@@ -110,10 +110,20 @@ class ManipulationService:
         self._authority_epoch: str | None = None
         self._authority_revision = -1
         self._pending_revoke: tuple[str, str, int, str] | None = None
+        self._following_retirement_pending = False
         self._gripper_results: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._gripper_inflight: set[tuple[str, str]] = set()
         self._snapshot_generation = 0
+        self._safety_observation_generation = -1
         self._shared_following: dict[str, SharedFollowing] = {}
+
+    def require_fresh_safety_observation(self) -> None:
+        """Discard reads started before a direct native task retirement."""
+        self._snapshot_generation += 1
+
+    @property
+    def has_fresh_safety_observation(self) -> bool:
+        return self._safety_observation_generation == self._snapshot_generation
 
     def frame_changed(self) -> None:
         """Retire projected presentation while admitted native targets keep their coordinates."""
@@ -475,9 +485,19 @@ class ManipulationService:
                 snapshot = self._map_payload(snapshot)
                 prepared = await self._prepare_outbound({**snapshot, "type": "manipulation_state"})
                 if generation == self._snapshot_generation:
+                    if (
+                        self._following_retirement_pending
+                        and ("server", "revoke") not in self._pending
+                        and snapshot.get("available") is True
+                        and snapshot.get("following") is False
+                        and snapshot.get("following_tail") is None
+                    ):
+                        self._following_retirement_pending = False
                     self._latest_snapshot = prepared
                     if self._on_snapshot is not None:
                         self._on_snapshot(snapshot)
+                    if isinstance(snapshot.get("stopped"), bool):
+                        self._safety_observation_generation = generation
                     if snapshot.get("available") and not self._ready_reported:
                         if self._on_ready is not None:
                             self._on_ready()
@@ -519,10 +539,20 @@ class ManipulationService:
         ):
             self._authority_epoch, self._authority_revision = epoch, revision
 
-    def revoke(self, epoch: str, lease_id: str, revision: int, reason: str) -> None:
+    @property
+    def following_retirement_pending(self) -> bool:
+        return self._following_retirement_pending
+
+    def revoke(
+        self, epoch: str, lease_id: str, revision: int, reason: str, *,
+        following_retirement: bool = False,
+    ) -> None:
         self._record_authority(epoch, revision)
         if self._closed:
             return
+        if following_retirement:
+            self._following_retirement_pending = True
+            self._snapshot_generation += 1
         self._pending_revoke = (epoch, lease_id, revision, reason)
         key = ("server", "revoke")
         if key not in self._pending:
@@ -675,7 +705,8 @@ class ManipulationService:
 
 
 def admit_manipulation(
-    request: ManipulationRequest, client_id: str, interaction: InteractionCoordinator
+    request: ManipulationRequest, client_id: str, interaction: InteractionCoordinator, *,
+    following_retirement_pending: bool = False,
 ) -> ManipulationRequest | dict[str, Any]:
     payload = request.payload
     authority = interaction.authority
@@ -692,9 +723,14 @@ def admit_manipulation(
     # a persistent creator-client lock. Native operation admission stays atomic.
     target = interaction.target_for("manipulation", request.group_id)
     valid_target = target is not None and payload.get("target_revision") == target.revision
-    allowed = (
-        epoch == interaction.epoch and interaction.mode == "manual" and (owns or authority is None)
+    idle_agent = (
+        not interaction.agent_busy
+        and not interaction.motion_busy
+        and interaction.following_tail is None
+        and not following_retirement_pending
     )
+    unowned = authority is None and (interaction.mode == "manual" or idle_agent)
+    allowed = epoch == interaction.epoch and (owns or unowned)
     if request.action in {"acquire", "update"}:
         allowed = (
             allowed
@@ -735,6 +771,8 @@ def admit_manipulation(
             payload["final_gripper"] = target.gripper
     if request.action == "cancel":
         interaction.cancel_manipulation_target(request.group_id)
+    elif request.action == "plan" and unowned:
+        interaction.reserve_manipulation_admission()
     trusted = {
         **payload,
         "authority_epoch": interaction.epoch,

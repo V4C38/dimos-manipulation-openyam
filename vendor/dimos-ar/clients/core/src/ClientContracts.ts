@@ -96,6 +96,9 @@ export interface ServerInfo {
 
 export interface Hello {
   presence?: boolean;
+  server_features?: readonly string[];
+  /** Fixed workbench camera pose in the robot base frame. */
+  workbench_camera?: InteractionPose;
   /** Browser audio can be transcribed into a draft by this server. */
   speech_transcription?: boolean;
   speech_transcription_reason?: string;
@@ -140,7 +143,7 @@ export interface State {
     motion_ready: boolean;
     reason: string | null;
   };
-  safety?: { stopped: boolean; can_resume: boolean; stop_id?: string };
+  safety?: { stopped: boolean; can_resume: boolean; stop_id?: string; resume_reason?: string };
   playback?: { state: "playing" | "paused" | "stopped" | "seeking" | "ended" | "error"; elapsed_s: number; duration_s: number; source_generation?: number };
   nav_preview_costmap_ts?: number;
   type: "state";
@@ -309,6 +312,7 @@ export interface HelloRequest {
   client_name?: string;
   presence?: boolean;
   client_features?: readonly string[];
+  spatial_feature_revision?: number;
   protocol_version: 2;
   type: "hello_request";
   resume_token?: string;
@@ -502,6 +506,7 @@ export interface InteractionState {
   targets: InteractionTarget[];
   following_tail: import("./manipulation/ManipulationTypes").FollowingTail | null;
   motion_busy: boolean;
+  arm_takeover_available?: boolean;
   preview: NavGoal | null; active_goal: NavGoal | null;
 }
 export interface InteractionResult {

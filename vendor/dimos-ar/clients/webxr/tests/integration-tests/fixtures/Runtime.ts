@@ -24,7 +24,7 @@ export const shared = JSON.parse(
 export async function bootstrap(
   page: Page,
   mode: "hand" | "controller" = "hand",
-  options: { manipulation?: boolean; navigationMap?: "live" | "recording"; onCommand?: (command: any, send: (value: object) => void) => void } = {},
+  options: { manipulation?: boolean; workbench?: boolean; navigationMap?: "live" | "recording"; onCommand?: (command: any, send: (value: object) => void) => void } = {},
 ) {
   const commands: any[] = [];
   const bulk = new V2BulkPeer(); await bulk.install(page);
@@ -123,6 +123,10 @@ export async function bootstrap(
           localization: { providers: ["fiducial_marker"] },
           type: "hello", shared_frame_id: "fixture-map", presence: true, protocol_version: 2, bulk_url: "/bulk", bulk_token: "fixture-token", bulk_epoch: "fixture-epoch",
           client_id: "integration",
+          ...(options.workbench ? {
+            workbench_camera: { position: [0, -.49, 0], orientation: [0, 0, 0, 1] },
+            server_features: ["spatial_scan", "workbench_clear", "workbench_depth"],
+          } : {}),
           time_sync: {
             ts_client: command.ts_client,
             ts_server: command.ts_client,
@@ -239,6 +243,7 @@ export async function bootstrap(
   }
   await page.goto("/?debug=1&connection=local");
   await page.selectOption("#hmd", mode === "hand" ? "quest3s" : "quest3");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
   await page.evaluate(() => {
     const w = window as any,
       app = w.xb.core.scene.children.find(
@@ -314,11 +319,9 @@ export async function bootstrap(
     app.client.speech.deps.synthesis = null;
     app.client.speech.snapshotValue.recognitionAvailable = true;
   });
-  await page.locator("#enter").click();
+  await page.getByRole("button", { name: "Grant Permissions" }).click();
   await expect(page.locator("#enter")).toHaveText("Enter AR");
-  await page.getByRole("button", { name: "Enable microphone" }).click();
-  await expect(page.getByRole("button", { name: "Microphone enabled" })).toBeDisabled();
-  expect(await page.evaluate(() => (window as any).integrationMicChecks)).toBe(1);
+  await expect.poll(() => page.evaluate(() => (window as any).integrationMicChecks)).toBe(1);
   await page.locator("#enter").click();
   await expect
     .poll(() => snapshot(page).then((s) => s?.wizardStep))
@@ -375,6 +378,7 @@ export async function bootstrap(
     localized,
     completeLocalization,
     lidar,
+    workbenchDepth: (subscription: string, ts: number, depthM?: number) => bulk.workbenchDepth(subscription, ts, depthM),
     enableManipulation: async () => {
       if (!arm) throw new Error("Bootstrap must opt into manipulation before the hello handshake");
       armIdentity = true;
