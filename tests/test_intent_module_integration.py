@@ -146,6 +146,25 @@ def test_confirmed_native_resume_reconciles_only_verified_uncertainty(intent_mod
         assert next_task["status"] == "accepted"
 
 
+def test_resume_revisits_uncertain_payload_when_fresh_empty_feedback_arrives(intent_module):
+    module, _ = intent_module
+    staged, admission = _admission()
+    task_id = module.ar_spatial_admit(staged, admission)["task_id"]
+    module._gateways[task_id].retire()
+    module.ledger.finish(task_id, "failed", "Effect status unknown", uncertain=True)
+    intent = module.ledger.resolve(task_id)
+    module._held = replace(HeldObject.after_closure(intent, np.eye(4), 1), state="uncertain")
+    module._task_runtime.ar_reconcile_empty_payload.side_effect = [False, True]
+
+    module.ar_spatial_resolve_stopped_motion()
+
+    deadline = time.monotonic() + 1
+    while module.ledger.snapshot()[0].uncertain and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert not module.ledger.snapshot()[0].uncertain and module._held is None
+    assert module._task_runtime.ar_reconcile_empty_payload.call_count == 2
+
+
 def test_actual_failed_publication_releases_agent_and_native_but_does_not_reconsume(
     intent_module,
     monkeypatch,

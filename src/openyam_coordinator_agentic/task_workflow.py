@@ -7,6 +7,7 @@ passes through the fork's task reservation and final dispatch fence.
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from itertools import chain
 import logging
@@ -18,6 +19,7 @@ from typing import Any, Protocol
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from dimos.ar.manipulation.payload import extend_released_retreat
 from dimos.core.core import rpc
 from dimos.manipulation.grasp_verification import GripperSettle, await_gripper_settle
 from dimos.manipulation.manipulation_spec import (
@@ -41,7 +43,7 @@ from dimos.spec.utils import Spec
 from dimos.utils.logging_config import setup_logger
 from openyam_coordinator_agentic.checked_motion import pose_error
 from openyam_coordinator_agentic.grasp_quality import (
-    GraspQualityFilter,
+    AppleShell,
     apple_closing_center,
     fit_apple_shell,
     pose_matrix as candidate_pose_matrix,
@@ -79,6 +81,14 @@ class PreviewGrasp:
     historical_fallback: bool
 
 
+@dataclass(frozen=True)
+class ApplePreviewGeometry:
+    cloud: PointCloud2
+    scene: PointCloud2
+    shell: AppleShell | None
+    center: np.ndarray | None
+
+
 class TaskPresentationSpec(Spec, Protocol):
     def ar_present_retained_plan(
         self, task_id: str, plan: dict[str, Any], references: dict[str, Any] | None = None
@@ -92,11 +102,9 @@ class ObservedScenePresentationSpec(Spec, Protocol):
 class PlacementPreviewSpec(Spec, Protocol):
     def ar_preview_placement(
         self, group: str, paths: list[PlacementPath], *, fast_pregrasp: bool = False,
-        speculative: bool = False,
     ) -> dict[str, Any]: ...
 
     def ar_prepare_pick_transit(self, context: Any, path: PlacementPath) -> dict[str, Any]: ...
-    def ar_placement_preview_state(self) -> dict[str, Any] | None: ...
 
 
 def pose_matrix(pose: PoseStamped) -> np.ndarray:
@@ -225,7 +233,8 @@ class WorkflowGateway(TaskManipulationGateway):
             return ExecutionResult(ExecutionStatus.ABORTED, str(exc))
 
     def move_to_contact(
-        self, target: PoseStamped, group: str, *, retreat_obstacle: str | None = None
+        self, target: PoseStamped, group: str, *, retreat_obstacle: str | None = None,
+        retreat_extension: bool = False,
     ) -> WorkflowOutcome:
         if group != self.context.group_id:
             return WorkflowOutcome.fail("INVALID_TARGET", "task group cannot be substituted")
@@ -233,6 +242,8 @@ class WorkflowGateway(TaskManipulationGateway):
         if retreat_obstacle is not None:
             action = "plan_retreat_after_release"
             body["obstacle"] = retreat_obstacle
+            if retreat_extension:
+                body["retreat_extension"] = True
         plan = self._plan_result(action, body)
         if not plan.succeeded:
             return WorkflowOutcome.fail("PLANNING_FAILED", plan.message)
@@ -327,14 +338,54 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         super().__init__(**kwargs)
         self._preview_grasps: OrderedDict[PreviewGraspKey, PreviewGrasp] = OrderedDict()
         self._preview_grasps_lock = Lock()
-        self._preparation_quality = GraspQualityFilter(
-            self.config.gripper.model_dump(), self.config.grasp_frame_to_tcp,
-            self.config.quality, self._grasp_quality.geometry,
+        self._preview_geometry: OrderedDict[tuple[str, int], Future[ApplePreviewGeometry]] = (
+            OrderedDict()
         )
 
     @rpc
-    def placement_preview_state(self) -> dict[str, Any] | None:
-        return self._placement_preview.ar_placement_preview_state()
+    def prepare_pickup_preview_geometry(self, object_id: str, observation_revision: int) -> None:
+        self._apple_preview_geometry(object_id, observation_revision)
+
+    def _apple_preview_geometry(
+        self, object_id: str, observation_revision: int,
+    ) -> ApplePreviewGeometry:
+        key = object_id, observation_revision
+        with self._preview_grasps_lock:
+            future = self._preview_geometry.get(key)
+            if future is None:
+                future = Future()
+                self._preview_geometry[key] = future
+                compute = True
+            else:
+                self._preview_geometry.move_to_end(key)
+                compute = False
+        if compute:
+            started = time.monotonic()
+            try:
+                cloud, scene = self._observed_geometry(*key)
+                shell = fit_apple_shell(cloud, self.config.support_plane_z_m)
+                center = (shell[0] if shell is not None
+                          else apple_closing_center(cloud, self.config.support_plane_z_m))
+                future.set_result(ApplePreviewGeometry(cloud, scene, shell, center))
+                logger.info(
+                    "OpenYAM Preview geometry prepared", object_id=object_id,
+                    observation_revision=observation_revision, elapsed_s=time.monotonic() - started,
+                )
+            except Exception as error:
+                with self._preview_grasps_lock:
+                    self._preview_geometry.pop(key, None)
+                future.set_exception(error)
+            finally:
+                with self._preview_grasps_lock:
+                    for prior, cached in tuple(self._preview_geometry.items()):
+                        if len(self._preview_geometry) <= 8:
+                            break
+                        if prior != key and cached.done():
+                            del self._preview_geometry[prior]
+        result = future.result()
+        if not self._scene.confirm_pickup_source(*key):
+            raise ValueError("Object observation changed during preview")
+        return result
 
     @rpc
     def start(self) -> None:
@@ -592,8 +643,6 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         box_size: tuple[float, float, float],
         held: HeldObject | None = None,
         label: str = "",
-        *,
-        speculative: bool = False,
     ) -> dict[str, Any]:
         if held is not None:
             if destination is None:
@@ -606,28 +655,17 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                 None, None, None, self._offset_pose(target, self.config.pregrasp_offset), target,
                 object_id, box_size, np.asarray(held.tcp_from_object), held.attachment_revision,
             )
-            options = {"speculative": True} if speculative else {}
-            result = dict(self._placement_preview.ar_preview_placement(group, [path], **options))
+            result = dict(self._placement_preview.ar_preview_placement(group, [path]))
             result.pop("_candidate_index", None)
             return result
-        if speculative and label.casefold() != "apple":
-            raise ValueError("No bounded preparation for this object")
-        geometry_started = time.monotonic()
-        use_live_apple = label.casefold() == "apple"
-        if use_live_apple:
-            try:
-                cloud, scene = self._checked_geometry(
-                    *self._scene.get_live_pickup_snapshot(object_id, observation_revision)
-                )
-            except (LookupError, RemoteError, RuntimeError, ValueError):
-                use_live_apple = False
-        if not use_live_apple:
+        apple_shell = center = None
+        if label.casefold() == "apple":
+            geometry = self._apple_preview_geometry(object_id, observation_revision)
+            cloud, scene, apple_shell, center = (
+                geometry.cloud, geometry.scene, geometry.shell, geometry.center,
+            )
+        else:
             cloud, scene = self._observed_geometry(object_id, observation_revision)
-        logger.info(
-            "OpenYAM Preview scene ready",
-            object_id=object_id, observation_revision=observation_revision,
-            elapsed_s=time.monotonic() - geometry_started, live_depth=use_live_apple,
-        )
         source = np.asarray(rigid_matrix(source))
         destination_key = None if destination is None else rigid_matrix(destination)
         destination = None if destination_key is None else np.asarray(destination_key)
@@ -636,38 +674,6 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         )
         exhausted = ""
         deepest_failure = -1
-        apple_shell = center = None
-        if label.casefold() == "apple":
-            apple_shell = fit_apple_shell(cloud, self.config.support_plane_z_m)
-            center = (
-                apple_shell[0] if apple_shell is not None
-                else apple_closing_center(cloud, self.config.support_plane_z_m)
-            )
-        if speculative:
-            if apple_shell is None:
-                raise ValueError("No fitted pickup for preparation")
-            candidates, quality = self._preparation_quality.apple_candidates(
-                cloud, scene, support_z=self.config.support_plane_z_m,
-                approach_distance=self.config.pregrasp_fallback_offset_m, fitted_shell=apple_shell,
-            )
-            if not candidates.candidates or not self._scene.confirm_pickup_source(
-                object_id, observation_revision,
-            ):
-                raise ValueError("No current fitted pickup for preparation")
-            candidate = candidates.candidates[0]
-            grasp = PoseStamped(
-                ts=cloud.ts, frame_id=cloud.frame_id, position=candidate.pose.position,
-                orientation=candidate.pose.orientation,
-            )
-            standoff = quality["retained"][0]["checked_standoff"]
-            path = self._pickup_path(
-                object_id, box_size, source, destination, self._offset_pose(grasp, standoff), grasp,
-            )
-            result = self._placement_preview.ar_preview_placement(
-                group, [path], fast_pregrasp=True, speculative=True,
-            )
-            result.pop("_candidate_index", None)
-            return result
         batches = self._proposal_batches(
             cloud, scene, may_repropose=lambda: bool(exhausted), closing_center=center,
             apple_shell=apple_shell,
@@ -1094,8 +1100,18 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                     "EXECUTION_FAILED", "Fresh placement feedback unavailable"
                 ))
             distance, angle = pose_error(reached, place)
-            if (distance > self.config.contact_position_tolerance_m
-                    or angle > self.config.contact_orientation_tolerance_deg):
+            tcp_from_object = np.asarray(self._held_context.tcp_from_object)
+            measured_placement = pose_matrix(reached) @ tcp_from_object
+            planned_placement = pose_matrix(place) @ tcp_from_object
+            # The support plane is horizontal in the planning frame. Allow ordinary
+            # lateral tracking error while keeping the payload close to release height.
+            release_height_error = abs(measured_placement[2, 3] - planned_placement[2, 3])
+            if (
+                not math.isfinite(distance + angle + release_height_error)
+                or distance > self.config.contact_position_tolerance_m
+                or angle > self.config.contact_orientation_tolerance_deg
+                or release_height_error > 0.010
+            ):
                 return self._task_failure(WorkflowOutcome.fail(
                     "EXECUTION_FAILED", "Arm moved outside the placement tolerance"
                 ))
@@ -1105,7 +1121,7 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             # Only acknowledged measured release clears the held proxy.
             placed = released_box(
                 intent.object_id, intent.box_size, self.config.planning_frame,
-                pose_matrix(reached) @ np.asarray(self._held_context.tcp_from_object),
+                measured_placement,
             )
             self._manipulation.command("release_payload", obstacle=placed, scoped_finger_retreat=True)
             self._holding_object = False
@@ -1113,13 +1129,12 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             self._scene.retire_released_object(intent.object_id)
             self._scene_presentation.ar_publish_observed_scene()
             self._task_presentation.ar_record_held_object(intent.task_id, None)
-            if failure := self._servo(
-                reached, preplace, intent.group_id,
-                position_tolerance_m=self.config.transit_position_tolerance_m,
-                retreat_obstacle=placed.name,
-            ):
-                return self._task_failure(failure)
-            if failure := self._return_home(intent.group_id, settle_for_scan=True):
+            failure = self._retreat_after_release(
+                reached, preplace, intent.group_id, placed.name,
+            ) or self._return_home(intent.group_id, settle_for_scan=True)
+            if failure is not None:
+                if failure.error_code == "CANCELLED":
+                    return self._task_failure(failure)
                 logger.info("OpenYAM post-place reset incomplete", task_id=intent.task_id, reason=failure.message)
                 failure.error_code = "RESET_FAILED"
                 failure.metadata.update(placement_released=True, reset_reason=failure.message)
@@ -1136,3 +1151,32 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             failure = WorkflowOutcome.fail("TASK_FAILED", "Grasp or placement failed")
             failure.metadata["effect_uncertain"] = effect_uncertain
             return self._task_failure(failure)
+
+    def _retreat_after_release(
+        self, reached: PoseStamped, target: PoseStamped, group: str, obstacle: str,
+    ) -> WorkflowOutcome | None:
+        """Hand back to the normal planner only after full-scene measured clearance."""
+        for extension in (False, True):
+            goal = extend_released_retreat(target) if extension else target
+            options = {"retreat_extension": True} if extension else {}
+            if failure := self._servo(
+                reached, goal, group,
+                position_tolerance_m=self.config.transit_position_tolerance_m,
+                retreat_obstacle=obstacle, **options,
+            ):
+                return failure
+            try:
+                clear = self._manipulation.read("full_scene_clear_at_feedback")
+            except (LookupError, RemoteError, RuntimeError, ValueError):
+                if not self._task_current():
+                    return WorkflowOutcome.fail("CANCELLED", "Task retired during retreat")
+                return WorkflowOutcome.fail("RESET_FAILED", "Retreat clearance unavailable")
+            logger.info("OpenYAM retreat clearance", clear=clear, extension=extension)
+            if clear:
+                return None
+            if not extension:
+                attained = self._fresh_group_pose(group)
+                if attained is None:
+                    return WorkflowOutcome.fail("RESET_FAILED", "Retreat feedback unavailable")
+                reached = attained
+        return WorkflowOutcome.fail("RESET_FAILED", "Retreat is not clear in the full scene")

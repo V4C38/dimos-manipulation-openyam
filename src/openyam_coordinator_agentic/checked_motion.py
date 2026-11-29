@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 import threading
@@ -31,6 +31,7 @@ from openyam_coordinator_agentic.outcomes import WorkflowOutcome
 
 logger = setup_logger()
 _ik_attempt_cap: ContextVar[int | None] = ContextVar("openyam_ik_attempt_cap", default=None)
+_MEASURED_HISTORY_LIMIT = 600
 
 
 def pose_error(actual: PoseStamped, target: PoseStamped) -> tuple[float, float]:
@@ -87,7 +88,11 @@ class CheckedManipulationModule(ManipulationModule):
         self._contact_trace_feedback: deque[
             tuple[float, list[float], list[float | None], list[float | None]]
         ] = deque(maxlen=1200)
-        self._measured_feedback: deque[JointState] = deque(maxlen=600)
+        self._measured_feedback: deque[JointState] = deque(maxlen=_MEASURED_HISTORY_LIMIT)
+        self._feedback_pose_world: object | None = None
+        self._feedback_pose_cache: OrderedDict[
+            tuple[str, tuple[float, ...]], PoseStamped
+        ] = OrderedDict()
 
     def _on_joint_state(self, msg: JointState) -> None:
         aliases = self.config.joint_state_aliases
@@ -140,30 +145,56 @@ class CheckedManipulationModule(ManipulationModule):
         if group is None:
             return []
         indices = [self.config.model.joint_names.index(name) for name in group.joint_names]
+        world = self._world_monitor.world
         with self._contact_trace_lock:
             samples = [sample for sample in self._measured_feedback if sample.ts > after_ts]
+            if self._feedback_pose_world is not world:
+                self._feedback_pose_cache.clear()
+                self._feedback_pose_world = world
+            cached = {
+                key: self._feedback_pose_cache[key]
+                for sample in samples
+                if (key := (planning_group, tuple(sample.position))) in self._feedback_pose_cache
+            }
         if not samples:
             return []
-        world = self._world_monitor.world
+        pending: dict[tuple[str, tuple[float, ...]], JointState] = {}
+        for sample in samples:
+            key = planning_group, tuple(sample.position)
+            if key not in cached:
+                pending.setdefault(key, sample)
+        # A stationary encoder can repeat an exact joint vector. Reuse its FK,
+        # then attach the original timestamp and velocity from each raw sample.
+        if pending:
+            with world.scratch_context() as context:
+                for key, sample in pending.items():
+                    try:
+                        world.set_joint_state(context, sample)
+                        cached[key] = world.get_group_ee_pose(context, planning_group)
+                    except (KeyError, ValueError, RuntimeError):
+                        continue
+            with self._contact_trace_lock:
+                if self._feedback_pose_world is world:
+                    self._feedback_pose_cache.update(cached)
+                    while len(self._feedback_pose_cache) > _MEASURED_HISTORY_LIMIT:
+                        self._feedback_pose_cache.popitem(last=False)
         result = []
-        # Give each read its own scratch, shared only by this batch's exact FK queries.
-        with world.scratch_context() as context:
-            for sample in samples:
-                try:
-                    world.set_joint_state(context, sample)
-                    pose = world.get_group_ee_pose(context, planning_group)
-                    pose.ts = sample.ts
-                except (KeyError, ValueError, RuntimeError):
-                    continue
-                group_sample = JointState(
-                    ts=sample.ts,
-                    frame_id=sample.frame_id,
-                    name=list(group.joint_names),
-                    position=[sample.position[index] for index in indices],
-                    velocity=[sample.velocity[index] for index in indices] if sample.velocity else [],
-                    effort=[sample.effort[index] for index in indices] if sample.effort else [],
-                )
-                result.append((group_sample, pose))
+        for sample in samples:
+            pose = cached.get((planning_group, tuple(sample.position)))
+            if pose is None:
+                continue
+            group_sample = JointState(
+                ts=sample.ts,
+                frame_id=sample.frame_id,
+                name=list(group.joint_names),
+                position=[sample.position[index] for index in indices],
+                velocity=[sample.velocity[index] for index in indices] if sample.velocity else [],
+                effort=[sample.effort[index] for index in indices] if sample.effort else [],
+            )
+            result.append((group_sample, PoseStamped(
+                ts=sample.ts, frame_id=pose.frame_id,
+                position=pose.position, orientation=pose.orientation,
+            )))
         return result
 
     @rpc

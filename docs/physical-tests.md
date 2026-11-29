@@ -5,55 +5,88 @@ the [simulated test guide](simulated-tests.md) first for checks that can run
 offline. Group the remaining checks into one active bench session so startup,
 localization, capture, and shutdown serve the whole batch.
 
-## Run and reset
+## Physical run procedure
 
-1. Prepare the test sequence, evidence capture, and reset verification before
-   powering the arm. Record the build, loaded calibration, start pose, target
-   object, and expected outcome. Keep one operator or script in control of
-   motion. Other agents can prepare tests and analyze saved evidence in parallel.
-2. Check live motor protection, fresh arm feedback, and the workspace before
-   motion. Use the connected RGB-D camera to inspect the arm, verify poses, or
-   check object positions as needed.
-3. Plan and run at least three attempts per physical test session using one
-   connected WebXR client. Start every pick or place attempt with fresh object
-   detection and stage from the new observation. After each attempt, including
-   a failure, reset and verify fresh feedback at the supported home pose.
-   A stable pose slightly short of reset is
-   acceptable if the arm stalls near the end and can be safely supported. Keep
-   the blueprint and motors running between immediately consecutive attempts.
-   If a required clearance, feedback, or motor protection check stops the
-   session early, record the reason and the number of attempts completed.
-4. Allow small tracking errors. Check whether the measured arm has settled and
-   whether the bus, object, and scene still support the next action. Replan from
-   the attained pose when needed.
-5. At the end of the batch, or before an idle interval for analysis, code
-   changes, or offline planning, reset and support the arm, stop the
-   blueprint, disable motor torque or power, and verify the motors are no
-   longer holding. If protection reports a thermal warning or pause, stop
-   testing and let the arm cool. If a thermal pause prevents reset, use on-site
-   support to secure the arm before removing power.
+1. With torque off, start the [camera-only bench scan](../README.md#scan-with-the-arm-powered-off). Run the
+   [AprilTag calibration script](../workspace-config/calibrate_workspace.py)
+   against the live camera namespace using a copy of the bench profile.
+   Use a Python environment with DimOS, OpenCV, and `pyrealsense2` installed.
+   Set `CAMERA_NAMESPACE` to the prefix shown by the camera topic mapping
+   for `color_image` and `camera_info` (typically `dimos` for the native
+   bench scan). Require a valid tag pose before starting the motion blueprint.
 
-Use executable scripts for recurring setup, capture, reset verification, and
-attempt sequencing. Reuse the client session and capture stream when possible.
-Advance immediately when the required feedback is available. Keep log export
-and review off the motion path.
+   ```bash
+   SETUP="$(mktemp -d)"
+   PROFILE="$SETUP/profile.json"
+   cp workspace-config/openyam_bench.json "$PROFILE"
+   "$CALIBRATION_PYTHON" workspace-config/calibrate_workspace.py \
+     --config "$PROFILE" --source-namespace "$CAMERA_NAMESPACE" --apply \
+     >"$SETUP/calibration.log" 2>&1
+   ```
+
+2. Create `runs/run-id-<UTC timestamp>-<scenario>/` at the repository root.
+   Save the calibration log, calibrated profile, run logs, camera images,
+   and `summary.md` there for other agents. Keep the folder and record the
+   reason if setup fails. Use the saved profile for the remainder of the run
+   and start the passive CAN observer before enabling motion.
+3. Release the camera from the camera-only stream. Start the
+   `openyam-coordinator-agentic.openyam-ar-intent-agentic` blueprint with
+   the calibrated profile via `OPENYAM_WORKSPACE_CONFIG`. Resolve relative
+   asset paths against the original profile directory before launching
+   with a profile saved in the run folder.
+   Open the actual WebXR app and verify localization and supported reset
+   position from fresh feedback. Use its controls or their normal command
+   handlers throughout, including detection, box grab and drag, **Place**,
+   and checked reset. Reuse the client connection.
+4. Set the target label or label regex and iteration count as run inputs.
+   For the apple test, use `^apple$` and ten iterations. Record both inputs
+   in `summary.md`.
+
+For each iteration:
+
+1. Detect the configured object using fresh camera data.
+2. Select its bounding box and drag it 10 cm to a clear destination.
+3. Release the dragged box and select **Place**.
+4. Wait for the matched pickup and placement result and capture the object
+   on camera.
+5. Return the arm to its supported reset position. If Place already
+   returned it there, verify reset from fresh joint feedback.
+
+Retry a recoverable failed operation up to twice after its initial attempt,
+within the same iteration. A successful retry resumes at the next operation.
+Retry a detection miss at detection and an IK or missing grasp pose failure
+at Place. Refresh invalidated prerequisites and check the measured arm,
+object, and gripper state before retrying. If both retries fail, record one
+failed iteration, return to reset, verify home, and advance. Failures without
+arm motion count toward the iteration total. Halt on uncertain physical
+effects, lost feedback, or failure to verify reset.
+
+Honor motor protection and emergency stops throughout the batch. On a
+protection stop, halt the batch and follow the controller's permitted
+recovery. If checked reset is blocked, disable torque at the attained pose.
+
+Stop the blueprint and verify torque off after every batch, including a
+failed or interrupted run. Record the shutdown in the summary.
 
 ## WebXR placement batch runner
 
-On an authorized bench, start at the supported home pose with one running
-blueprint and the live color feed and camera pose used for localization.
+The runner opens the WebXR app in Chromium with an emulated headset and live
+camera input. Its automatic sequence is suitable for diagnostics. It verifies
+home and restarts attempts from detection. For the procedure above, use an
+operator in the actual WebXR client or automation that implements
+operation-level retries and checked reset.
+
 Prepare a local JSON configuration with the following fields.
 
 | Field | Value |
 | --- | --- |
-| `output` | New output directory under `.cache/physical-tests/` |
+| `output` | New output directory inside the run folder |
 | `webxr_url` | HTTPS origin of the local WebXR installation |
 | `live_color_file`, `camera_pose_file` | Live camera JSON and calibrated pose JSON |
 | `group`, `home_joints` | Manipulator group and reset joint values by joint name in radians |
-| `attempts` | Three or more entries with unique `id`, object-label regex `target`, and XYZ `shift_m` |
-| `attempts[].authorization` | `{"mode":"workspace","min_m":[...],"max_m":[...]}` for checked XYZ bounds, or `{"mode":"permit","source_m":[...],"destination_m":[...]}` for replay-verified positions |
-| `attempts[].alternatives` | Optional array of additional `shift_m` and permit `authorization` pairs |
-| `attempts[].preview` | Optional `true` to run advisory Preview before a workspace-authorized Place |
+| `attempts` | One entry per requested run with unique `id`, object-label regex `target`, and XYZ `shift_m` |
+| `attempts[].authorization` | `{"mode":"workspace","min_m":[...],"max_m":[...]}` for checked XYZ bounds |
+| `attempts[].alternatives` | Optional array of additional `shift_m` and `authorization` pairs with checked workspace bounds |
 
 File paths are relative to the configuration. Keep bench-specific settings in
 the local configuration. Run with the project's Node version and the WebXR
@@ -64,21 +97,14 @@ node tools/run-webxr-bench.mjs "$CONFIG"             # Advisory Preview only
 node tools/run-webxr-bench.mjs "$CONFIG" --execute   # Authorized physical batch
 ```
 
-The runner connects and localizes once, checks home feedback in that same
-connection, repeats detection and staging for each attempt, and stops if the
-connection changes or it cannot verify a safe state. Its stdout and
-`batch.jsonl` report machine-readable stage events. In permit mode, a successful
-advisory Preview emits a `ready` event with the current source, destination, and
-one-time token. An authorized operator accepts that exact preview by writing
-the token to `attempts/<id>/execute.permit` under the output directory. Both
-positions must remain within 2 mm of the verified configuration by default.
-A larger `tolerance_m` requires independently verified `min_m` and `max_m`
-bounds for that attempt. When alternatives are configured, all choices use a
-permit and exactly one must match the new detection and shifted destination.
-This allows a checked return after success or a checked retry from the original
-position after failure within the same connection. The ordinary WebXR and native dispatch checks still
-apply. The runner does not start or stop the blueprint or operate torque
-controls. Follow the reset and shutdown steps above when the batch exits.
+The runner connects and localizes once. Its stdout and `batch.jsonl` record
+stage events. Its atomic `summary.json` records task IDs, outcomes, home
+feedback, and interruptions. Report completed iterations in the run summary
+and retain motion-bearing attempt counts as diagnostics.
+Workspace alternatives take the first configured 10 cm shift that keeps the
+fresh detection and destination inside checked bounds. Press Place directly.
+Score resting position from the recorded RGB-D evidence after the batch.
+Stop the blueprint and turn off the motors when the runner exits.
 
 Generate a compact batch report from the saved backend and control logs.
 Optional RGB-D capture directories can be indexed without decoding all frames.
@@ -91,13 +117,14 @@ Add `--export-frames` to save image pairs at indexed stages.
 
 ## Save evidence
 
-Give every attempt its own folder under a timestamped batch directory. For new
-batches, default to the ignored `.cache/physical-tests/` directory.
-Existing explicit output paths may be reused. Keep failed and incomplete
-attempts for replay.
+Give each iteration and its retries separate evidence under the run directory.
+Keep failed and incomplete iterations for replay.
 
 ```text
-.cache/physical-tests/<timestamp>-<scenario>/
+runs/run-id-<UTC timestamp>-<scenario>/
+  calibration.log
+  profile.json
+  batch.jsonl
   summary.md
   attempts/01/
     notes.md
@@ -115,7 +142,35 @@ such as detection, plan, motion, contact, release, and reset. If one capture
 stream serves the batch, reference the shared recording and each attempt's time
 range in its index.
 
+On Linux SocketCAN, start the passive observer before launching the bench
+sequence and keep it running through final blueprint shutdown.
+
+```bash
+.venv-integration/bin/python tools/capture-openyam-can-stop.py \
+  --interface can0 --output "$BATCH/can-stop.jsonl"
+```
+
+Wait for the observer's ready message before the batch. Stop the observer
+after blueprint shutdown and save the recorded motor IDs. Its output proves
+which disable commands reached the bus. Verify the arm is supported and the
+motors are no longer holding as a separate check.
+
 In each attempt's notes, record what happened, the failed stage or observed
 result, relevant timings, retry count, and measured reset outcome. Summarize
 the batch and verified motor shutdown in `summary.md`. Link durable findings
 from [the bench tracker](../ToDo/ToDo.md).
+
+## Position and contact checks
+
+Measured stationary task arrival and the tail of a released manual move
+allow 25 mm position and 8° orientation error. A placement uses the measured
+payload transform and checks release height separately within 10 mm of the
+planned height. Log measured placement error independently of controller
+completion for bench scoring.
+
+At stationary apple contact, evaluate fit against the calibrated jaw opening
+and check the real closing sweep. A fit inside that opening can proceed when
+both pads reach the apple and the sweep is clear, including when it exceeds
+the conservative padded approach envelope. The loaded lift still checks
+whether the grip holds. Collision, motor protection, and E-stop checks
+continue to apply.

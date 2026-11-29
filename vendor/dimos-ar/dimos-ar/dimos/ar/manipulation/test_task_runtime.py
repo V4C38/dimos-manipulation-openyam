@@ -236,6 +236,52 @@ def test_release_keeps_strict_scene_and_scopes_finger_contact_to_exact_retreat(m
         value.task_command(context, "plan_retreat_after_release", target)
 
 
+def test_measured_retreat_has_one_extension_on_the_original_escape_line(monkeypatch):
+    from dimos.manipulation.planning.spec.enums import ObstacleType
+    from dimos.manipulation.planning.spec.models import Obstacle
+    from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    contacts = ("actual_left", "actual_right")
+    monkeypatch.setattr(
+        "dimos.ar.manipulation.runtime.split_finger_sweeps", lambda model: (model, contacts)
+    )
+    obstacle = Obstacle("placed:apple", ObstacleType.BOX, PoseStamped(),
+                        dimensions=(0.06, 0.06, 0.06))
+    value.adapter.module._world_monitor = Mock()
+    value.adapter.payload = SimpleNamespace(object_id="apple")
+    value.adapter.replace_payload = Mock()
+    value.task_command(context, "release_payload", {
+        "obstacle": obstacle, "scoped_finger_retreat": True,
+    })
+
+    value.adapter._plan = Mock(return_value=object())
+    value.plan_preview = Mock(return_value={"plan_id": "retreat"})
+    target = {"obstacle": "placed:apple", "position": [0, 0, 0.10], "orientation": [0, 0, 0, 1]}
+    assert value.task_command(context, "plan_retreat_after_release", target)["plan_id"] == "retreat"
+    value.adapter.scene_snapshot = Mock(return_value=b"unscoped-scene")
+    worker = value.adapter._get_worker = Mock()
+    worker.return_value.call.return_value = False
+    assert not value.task_read(context, "full_scene_clear_at_feedback", {})
+    worker.assert_called_once_with(advisory=False)
+    assert worker.return_value.call.call_args.kwargs == {"scene": b"unscoped-scene"}
+    assert worker.return_value.call.call_args.args[0] == "check_configuration"
+    with pytest.raises(ValueError, match="contact permit"):
+        value.task_command(context, "plan_retreat_after_release", target)
+
+    continuation = {
+        **target, "position": [5, 0, 0.1], "retreat_extension": True,
+    }
+    value.task_command(context, "plan_retreat_after_release", continuation)
+    assert value.adapter._plan.call_args.kwargs["retreat_contact"] == ("placed:apple", contacts)
+    pose = value.adapter._plan.call_args.args[1]
+    assert pose.position.to_list() == pytest.approx([0, 0, .125])
+    with pytest.raises(ValueError, match="contact permit"):
+        value.task_command(context, "plan_retreat_after_release", continuation)
+
+
 def test_fresh_agent_mode_place_plans_without_manual_arm_control():
     from openyam_coordinator_agentic.task_workflow import WorkflowGateway
 

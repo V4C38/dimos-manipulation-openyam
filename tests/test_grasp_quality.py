@@ -62,10 +62,21 @@ def test_apple_geometry_seed_keeps_measured_clearance_checks(monkeypatch):
     preferred_axes = clear.candidates[0].pose.orientation.to_rotation_matrix()
     assert abs(preferred_axes[2, 1]) < 1e-9
     assert preferred_axes[2, 2] >= np.cos(np.deg2rad(5)) - 1e-9
+    tracking_counts = [item["tracking_samples_passed"] for item in report["retained"]]
+    assert tracking_counts[0] == max(tracking_counts)
+    assert 0 < tracking_counts[0] <= len(profile["grasp_quality"]["apple_tracking_samples"])
     for candidate in report["retained"]:
         assert candidate["checked_standoff"] == 0.04
         assert candidate["fitted_sweep_margin_m"] >= 0.0035
         assert np.ptp(candidate["fitted_pad_contact_travel_m"]) <= 0.005
+
+    worst_tracking = quality.config.model_copy(
+        update={"apple_tracking_samples": (((0.0, -0.09, 0.015), (0.0, 0.0, 0.0)),)},
+    )
+    quality.config = worst_tracking
+    clear, report = quality.apple_candidates(cloud, scene, support_z=-.02, approach_distance=.04)
+    assert clear.candidates
+    assert all(item["tracking_samples_passed"] == 0 for item in report["retained"])
 
     collision_checks = []
 
@@ -181,6 +192,81 @@ def test_closing_span_matches_numpy_linear_quantiles(count):
     np.testing.assert_array_equal(
         _closing_span_bounds(values.copy()), np.quantile(values, [0.02, 0.98])
     )
+
+
+@pytest.mark.parametrize(("offset", "width", "recoverable_shift"), [
+    (.021, .058, .013),
+    (-.021, .058, -.013),
+    (0, .090, None),
+    (.030, .002, None),
+    (.031, .058, None),
+])
+def test_stationary_closing_fit_reports_only_bounded_one_sided_misses(
+    offset, width, recoverable_shift,
+):
+    x, y = np.meshgrid(np.linspace(offset - width / 2, offset + width / 2, 26),
+                       np.linspace(-.02, .02, 20))
+    points = np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size)))
+    cloud = PointCloud2.from_numpy(points, frame_id="world")
+    scene = PointCloud2.from_numpy(points - [0, 0, .1], frame_id="world")
+    quality = GraspQualityFilter(
+        {"extents_open": [.08, .08, .08], "offset_open": [0, 0, 0]}, np.eye(4).tolist(),
+        GraspQualityConfig(min_occupied_voxels=8), SimpleNamespace(),
+    )
+    candidates = GraspCandidateArray(Header(1., "world"), [
+        GraspCandidate(Pose(position=Vector3(0, 0, 0)), score=.9),
+    ])
+    retained, report = quality.filter(
+        candidates, cloud, scene, support_z=-.1, approach_distance=0, stationary_close=True,
+    )
+
+    assert not retained.candidates
+    assert report["rejected"] == {"object_does_not_fit": 1}
+    assert report["closing_fit"].get("recoverable_shift_m") == (
+        pytest.approx(recoverable_shift, abs=.001) if recoverable_shift else None
+    )
+
+
+@pytest.mark.parametrize(("right_edge", "obstruction", "rejection"), [
+    (.04435, None, None),
+    (.04615, None, None),
+    (.04615, "scene_insertion_collision", "scene_insertion_collision"),
+    (.04615, "palm_object_collision", "palm_object_collision"),
+    (.04615, "support_plane_collision", "support_plane_collision"),
+    (.04795, None, "object_does_not_fit"),
+])
+def test_stationary_fit_uses_physical_opening_and_still_checks_obstruction(
+    right_edge, obstruction, rejection,
+):
+    x, y = np.meshgrid(np.linspace(-.014, right_edge, 26), np.linspace(-.02, .02, 20))
+    points = np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size)))
+    cloud = PointCloud2.from_numpy(points, frame_id="world")
+    scene = PointCloud2.from_numpy(points - [0, 0, .1], frame_id="world")
+
+    def check_clearance(*_args, stationary_close, **_kwargs):
+        assert stationary_close
+        return obstruction
+
+    geometry = SimpleNamespace(obstruction=check_clearance, support_clearance=lambda *_a, **_k: .1)
+    quality = GraspQualityFilter(
+        {"extents_open": [.0939, .08, .08], "offset_open": [0, 0, 0]}, np.eye(4).tolist(),
+        GraspQualityConfig(), geometry,
+    )
+    candidates = GraspCandidateArray(Header(1., "world"), [
+        GraspCandidate(Pose(position=Vector3(0, 0, 0)), score=.9),
+    ])
+    _, approach = quality.filter(
+        candidates, cloud, scene, support_z=-.1, approach_distance=.04, historical_fallback=True,
+    )
+    assert approach["rejected"] == {"object_does_not_fit": 1}
+
+    retained, report = quality.filter(
+        candidates, cloud, scene, support_z=-.1, approach_distance=0,
+        historical_fallback=True, stationary_close=True,
+    )
+    assert bool(retained.candidates) == (rejection is None)
+    assert report["rejected"] == ({} if rejection is None else {rejection: 1})
+    assert bool(report["closing_fit"].get("fits_physical_aperture")) == (right_edge < .04695)
 
 
 @pytest.mark.parametrize("allow_half_turn", [True, False])

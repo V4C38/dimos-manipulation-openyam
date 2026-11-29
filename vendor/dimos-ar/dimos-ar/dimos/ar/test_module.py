@@ -595,7 +595,10 @@ async def test_old_native_resume_completion_cannot_clear_a_newer_stop() -> None:
     module._manipulation_service = Mock(resume_operation=resume)
     state = module._interaction_controller.state
     module._on_estop_request(SimpleNamespace(), None)
-    confirmed = {"available": True, "stopped": True, "stop_confirmed": True, "execution": "idle"}
+    confirmed = {
+        "available": True, "stopped": True, "stop_confirmed": True, "execution": "idle",
+        "confirmed_estop": module._manipulation_service.emergency_stop.call_args.args,
+    }
     module._on_manipulation_snapshot(confirmed)
     first = module._safety.snapshot()["stop_id"]
     module._on_resume_operation_request(ResumeOperationRequest(state.epoch, first), "client")

@@ -1006,10 +1006,14 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         return await self._interaction_controller.observe_preview(client_id, request, frame)
 
     def _on_manipulation_snapshot(self, snapshot: dict[str, Any]) -> None:
+        state = self._interaction_controller.state
+        stop_pending = state.manipulation_stop_pending
         previous = self._safety.snapshot()
-        self._safety.observe_manipulation(snapshot)
         self._interaction_controller.observe_manipulation_snapshot(snapshot)
-        if previous != self._safety.snapshot():
+        self._safety.observe_manipulation(
+            {**snapshot, "stop_confirmed": False} if state.manipulation_stop_pending else snapshot
+        )
+        if previous != self._safety.snapshot() or stop_pending != state.manipulation_stop_pending:
             self._broadcast_state()
 
     def _on_manipulation_result(self, request: ManipulationRequest, result: dict[str, Any]) -> None:
@@ -1033,10 +1037,10 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
             return
         self._interaction_controller.state.stop()
         if self._manipulation_service is not None:
-            self._interaction_controller.state.request_manipulation_stop()
+            revision = self._interaction_controller.state.request_manipulation_stop()
             self._manipulation_service.emergency_stop(
                 self._interaction_controller.state.epoch,
-                self._interaction_controller.state.revision,
+                revision,
             )
         self._drain_interaction_retirements()
         self._cancel_tele_cmd_vel()
@@ -1332,10 +1336,10 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         self._interaction_controller.state.stop("reference_reset")
         self._drain_interaction_retirements()
         if self._manipulation_service is not None:
-            self._interaction_controller.state.request_manipulation_stop()
+            revision = self._interaction_controller.state.request_manipulation_stop()
             self._manipulation_service.emergency_stop(
                 self._interaction_controller.state.epoch,
-                self._interaction_controller.state.revision,
+                revision,
             )
         self._interaction_controller.state.reset()
         self._broadcast_interaction()

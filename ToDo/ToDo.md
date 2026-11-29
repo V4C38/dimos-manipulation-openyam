@@ -120,3 +120,25 @@ Independent RGB-D frames from that attempt are in
 - Compare fingertip and true physical pad overlap to find a checked grip that
   holds through lift. The red DUPLO provides a simpler geometry comparison
   once a targeted catalog observation is available.
+
+### Ten-attempt apple batch, 17:42 CET
+
+In run `20261129-174205-ee9d`, the first 100 mm Place held the apple through
+lift and transport, released it, and completed the scoped retreat trajectory.
+The measured retreat endpoint still failed the full-scene home planner.
+Explicit Reset returned the same start-in-collision rejection without motion.
+The batch stopped after one attempt, with zero verified complete placements.
+The resting target was not scored because the arm was still away from home.
+See `.cache/physical-tests/20261129-ten-apple-10cm/summary.md` and its 72
+synchronized stages. The relevant distinction is measured release/retreat
+clearance against the restored full collision scene before handing off to
+reset. Keep the placed-object scope and other obstacles checked.
+
+The follow-up checks full collision clearance from fresh measured feedback
+before handing off to home. If the first retreat still overlaps, the same
+task can use one checked continuation in the original retreat direction
+against only the scoped released-object finger contact, then recheck the
+full scene. Archived proxy reconstruction showed that a 2 mm per-side
+increase could recreate finger contact. The exact live proxy was absent
+from the log. The follow-up has offline regression coverage and awaits a
+bench run after the arm has been supported, powered down and cooled.

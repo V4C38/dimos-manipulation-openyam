@@ -240,9 +240,6 @@ class ManipulationService:
                 {"status": "rejected", "code": "stopping", "message": "Stopping"},
             )
             return
-        if request.action == "prepare_shutdown":
-            self._quiescing = True
-            self._updates.clear()
         if request.action == "update":
             self._updates[client_id] = (request, clock_offset)
             key = (client_id, "update")
@@ -263,6 +260,9 @@ class ManipulationService:
                 {"status": "rejected", "message": "request already pending or server busy"},
             )
             return
+        if request.action == "prepare_shutdown":
+            self._quiescing = True
+            self._updates.clear()
         if request.action == "gripper":
             self._gripper_inflight.add((client_id, request.request_id))
         self._spawn(self._dispatch(request, client_id, clock_offset), key)
@@ -498,7 +498,8 @@ class ManipulationService:
             generation = self._snapshot_generation
             observed = False
             try:
-                snapshot = await self._rpc.call("ar_manipulation_snapshot")
+                snapshot = dict(await self._rpc.call("ar_manipulation_snapshot"))
+                confirmed_estop = snapshot.pop("confirmed_estop", None)
                 observed = True
                 if generation == self._snapshot_generation and self._on_feedback is not None:
                     self._on_feedback(snapshot.get("available") is True)
@@ -516,6 +517,8 @@ class ManipulationService:
                         self._following_retirement_pending = False
                     self._latest_snapshot = prepared
                     if self._on_snapshot is not None:
+                        if confirmed_estop is not None:
+                            snapshot["confirmed_estop"] = tuple(confirmed_estop)
                         self._on_snapshot(snapshot)
                     if isinstance(snapshot.get("stopped"), bool):
                         self._safety_observation_generation = generation

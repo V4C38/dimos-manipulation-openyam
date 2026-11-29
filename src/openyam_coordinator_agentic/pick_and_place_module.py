@@ -72,8 +72,8 @@ class GraspExecutionConfig(PickAndPlaceModuleConfig):
     max_detection_attempts: int = Field(default=5, ge=1)
     max_quality_rescans: int = Field(default=1, ge=0)
     retry_frame_settle_s: float = Field(default=0.5, gt=0)
-    contact_position_tolerance_m: float = Field(default=0.005, gt=0)
-    contact_orientation_tolerance_deg: float = Field(default=3.0, gt=0)
+    contact_position_tolerance_m: float = Field(default=0.025, gt=0, le=0.025)
+    contact_orientation_tolerance_deg: float = Field(default=8.0, gt=0, le=8.0)
     transit_position_tolerance_m: float = Field(default=0.025, gt=0, le=0.025)
     settle_timeout_s: float = Field(default=3.0, gt=0)
     max_joint_state_age_s: float = Field(default=0.5, gt=0)
@@ -407,11 +407,20 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 "Reached pose does not retain object support/clearance; jaws kept open",
             )
             failure.metadata["contact_quality"] = report
+            shift = report.get("closing_fit", {}).get("recoverable_shift_m")
+            if apple_shell is not None and shift is not None:
+                failure.metadata["apple_contact_correction"] = True
+                failure.metadata["apple_closing_fit_shift_m"] = shift
             return reached, failure
         if apple_shell is not None:
             usable, depth, balance = self._grasp_quality.apple_bite(pose_matrix(actual), apple_shell)
             report["apple_bite_depth_m"] = depth
             logger.info("OpenYAM measured apple bite", depth_m=depth, pad_travel_difference_m=balance)
+            if report.get("closing_fit", {}).get("fits_physical_aperture") and balance is not None:
+                # Both physical pads can contact at this measured pose. The
+                # preference for more even travel is useful during planning.
+                report["close_without_correction"] = True
+                return reached, None
             if not usable:
                 failure = WorkflowOutcome.fail(
                     "CONTACT_NOT_SUPPORTED", "Apple needs a deeper, balanced grip",
@@ -435,6 +444,10 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             pose_matrix(attained), shell, cloud, scene, support_z=self.config.support_plane_z_m,
             raw_score=raw_score, historical_fallback=historical_fallback,
             requested=pose_matrix(requested),
+            closing_fit_shift_m=(
+                original_failure.metadata.get("apple_closing_fit_shift_m")
+                if original_failure is not None else None
+            ),
         )
         for correction in options:
             if failure := self._observation_failure(cloud) or self._before_pick_effect(object_id):
@@ -1143,12 +1156,12 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                         historical_fallback=metrics.get("historical_fallback", False),
                         apple_shell=apple_shell,
                     )
+                    attained_quality = self._last_grasp_quality.get("attained_contact", {})
                     correction_requested = (
                         failure.metadata.get("apple_contact_correction")
                         if failure is not None else
-                        self._last_grasp_quality.get("attained_contact", {}).get(
-                            "apple_bite_depth_m", 0.0,
-                        ) > APPLE_PREFERRED_BITE_DEPTH_M
+                        not attained_quality.get("close_without_correction")
+                        and attained_quality.get("apple_bite_depth_m", 0.0) > APPLE_PREFERRED_BITE_DEPTH_M
                     )
                     if (attained is not None and apple_shell is not None
                             and correction_requested and not correction_attempted):

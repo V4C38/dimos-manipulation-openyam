@@ -51,6 +51,7 @@ test("box drag carries its laser contact and explicit Execute presents both reta
   let taskRevision = 0;
   const executed: (typeof retained)[] = [];
   let clockOffset = 0;
+  const retainedPlaybackS = .15;
   const serverNow = () => performance.now() / 1000 + clockOffset;
   const publishStage = (send: (value: object) => void, index: number) => {
     const stage = stages[index];
@@ -59,7 +60,7 @@ test("box drag carries its laser contact and explicit Execute presents both reta
     send({ type: "motion_preview", preview_id: stage.previewId, plan_id: stage.trajectory.plan_id,
       task_id: "placement-task", task_generation: 1, target_revision: submitted.target_revision,
       scene_revision: 1, attachment_revision: 1, model_signature: fixture.model.visual_signature,
-      bulk_epoch: "fixture-epoch", duration_s: 1, deadline_ts: serverNow() + 5,
+      bulk_epoch: "fixture-epoch", duration_s: retainedPlaybackS, deadline_ts: serverNow() + 5,
       trajectory: stage.trajectory });
   };
   const runtime = await bootstrap(page, "controller", { manipulation: true, onCommand(command, send) {
@@ -80,7 +81,7 @@ test("box drag carries its laser contact and explicit Execute presents both reta
     }
     if (command.type === "motion_preview_receipt_request") {
       expect(command.status).toBe("completed");
-      expect(performance.now() - previewStarted).toBeGreaterThanOrEqual(900);
+      expect(performance.now() - previewStarted).toBeGreaterThanOrEqual(retainedPlaybackS * 900);
       const stage = stages[executed.length];
       expect(command).toMatchObject({ preview_id: stage.previewId, plan_id: stage.trajectory.plan_id,
         task_id: "placement-task", task_generation: 1, target_revision: submitted.target_revision });

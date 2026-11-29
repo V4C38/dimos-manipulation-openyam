@@ -21,7 +21,7 @@ from dimos.ar.manipulation.operation import (
     PlanPreview,
     TargetRetirement,
 )
-from dimos.ar.manipulation.payload import split_finger_sweeps
+from dimos.ar.manipulation.payload import extend_released_retreat, split_finger_sweeps
 from dimos.ar.manipulation.ports import ManipulationBackend
 from dimos.ar.manipulation.protocol import (
     ExecutionNotStartedError,
@@ -59,7 +59,7 @@ class ManipulationRuntime:
         self.started = False
         self.tasks = TaskFence()
         self._task_command_lock = threading.Lock()
-        self._retreat_contact: tuple[TaskContext, str, tuple[str, ...]] | None = None
+        self._retreat_contact: tuple[TaskContext, str, tuple[str, ...], PoseStamped | None] | None = None
         self._pending_native: NativeAdmission | None = None
         self._target_retirement: TargetRetirement | None = None
         self._authority = ManipulationAuthorityFence()
@@ -71,6 +71,7 @@ class ManipulationRuntime:
         self._control_deadline = 0.0
         self._control_revision = -1
         self._retired_control_epochs: set[str] = set()
+        self._estop_admission: tuple[str, int] | None = None
 
     def reserve_task(self, context: TaskContext) -> None:
         with self.lock:
@@ -138,6 +139,21 @@ class ManipulationRuntime:
             return self.adapter.get_state()
         if action == "gripper_measurement":
             return self.fresh_gripper(context.group_id)
+        if action == "full_scene_clear_at_feedback":
+            feedback = self.fresh(context.group_id).joints
+            scene = self.adapter.scene_snapshot()
+            collision_free = self.adapter._get_worker(advisory=False).call(
+                "check_configuration", feedback, scene=scene,
+            )
+            context = self.task_read(context, "task_context", {})
+            with self.lock:
+                if scene != self.adapter.scene_snapshot():
+                    raise ManipulationError("retired", "Scene changed during retreat verification")
+                self.tasks.require(context)
+                permit = self._retreat_contact
+                if collision_free and permit is not None and permit[0].identity == context.identity:
+                    self._retreat_contact = None
+            return bool(collision_free)
         if action == "list_planning_groups":
             return self.adapter.list_planning_groups()
         if action == "measured_group_samples":
@@ -190,7 +206,9 @@ class ManipulationRuntime:
                             replace(obstacle, touch_links=())
                         ):
                             raise ValueError("Could not register placed object for retreat")
-                        self._retreat_contact = (context, obstacle.name, contacts) if contacts else None
+                        self._retreat_contact = (
+                            (context, obstacle.name, contacts, None) if contacts else None
+                        )
                     self.adapter.replace_payload(body.get("payload"))
                 result = {"status": "completed"}
             elif action == "clear_retreat_obstacle":
@@ -218,11 +236,20 @@ class ManipulationRuntime:
                 "plan_retreat_after_release",
             }:
                 options = {}
+                continuation = None
                 if action == "plan_retreat_after_release":
                     permit = self._retreat_contact
                     if permit is None or (permit[0].identity, permit[1]) != (context.identity, body.get("obstacle")):
                         raise ValueError("No released object contact permit for this task")
-                    options["retreat_contact"] = permit[1:]
+                    previous_goal = permit[3]
+                    if (previous_goal is not None) != (body.get("retreat_extension") is True):
+                        raise ValueError("No released object contact permit for this retreat stage")
+                    if previous_goal is None:
+                        retreat_target = self.pose(body)
+                        continuation = (*permit[:3], retreat_target)
+                    else:
+                        retreat_target = extend_released_retreat(previous_goal)
+                    options["retreat_contact"] = permit[1:3]
                     self._retreat_contact = None
                 self.fresh(context.group_id)
                 with self.lock:
@@ -261,7 +288,7 @@ class ManipulationRuntime:
                     else:
                         result_plan = self.adapter._plan(
                             "plan_absolute_cartesian",
-                            self.pose(body),
+                            retreat_target if action == "plan_retreat_after_release" else self.pose(body),
                             planning_group=context.group_id,
                             **options,
                         )
@@ -274,6 +301,8 @@ class ManipulationRuntime:
                         if generation != self.session.generation:
                             raise ManipulationError("retired", "task planning retired")
                         self.operation.plan = cast("PlanPreview", result)
+                        if continuation is not None:
+                            self._retreat_contact = continuation
                 finally:
                     self.planning.release()
             elif action == "execute_retained_plan":
@@ -1347,6 +1376,9 @@ class ManipulationRuntime:
                 "evaluation": self.evaluation.wire() if self.evaluation is not None else None,
                 "stopped": self.session.stopped,
                 "stop_confirmed": self.session.stop_confirmed,
+                "confirmed_estop": self._estop_admission
+                if self.session.stopped and self.session.stop_confirmed
+                else None,
                 "plan": self.operation.plan,
                 "operation": self.operation.kind
                 if self.operation.kind in {"resetting", "parking"}
@@ -1422,6 +1454,8 @@ class ManipulationRuntime:
                 raise ManipulationError("retired", "execution generation retired")
             if epoch is not None and revision is not None:
                 self.authority().stop(epoch, revision)
+                if self._estop_admission is None or revision >= self._estop_admission[1]:
+                    self._estop_admission = (epoch, revision)
             self.tasks.retire()
             self._retreat_contact = None
             self.session.latch_stop()

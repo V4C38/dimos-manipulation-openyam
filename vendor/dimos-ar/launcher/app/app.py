@@ -121,6 +121,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             except asyncio.CancelledError:
                 pass
         try:
+            logger.info("Launcher lifespan stopping owned runtime")
             await manager.stop_armodule()
         except Exception:
             logger.exception("ARModule stop during launcher shutdown failed")

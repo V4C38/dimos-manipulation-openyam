@@ -203,6 +203,14 @@ def test_tcp_arrival_does_not_require_the_advisory_ik_posture():
     assert tail.arrived(observation, now=0.51)
 
 
+def test_tcp_tail_accepts_stationary_twenty_millimeter_tracking_error():
+    tail, observation = measured_tail()
+    observation.end_effector_pose = PoseStamped(position=[0.12, 0.2, 0.3])
+    assert not tail.arrived(observation, now=0.0)
+    observation.joints.ts = 0.51
+    assert tail.arrived(observation, now=0.51)
+
+
 def test_wrong_tcp_cannot_complete_via_matching_joints_and_stalls():
     tail, observation = measured_tail()
     observation.joints.position = [0.0]
@@ -249,7 +257,7 @@ def test_slow_progress_prevents_stall_timeout():
     tail, observation = measured_tail()
     for i in range(9):
         observation.joints.ts = i * 0.5
-        observation.end_effector_pose = PoseStamped(position=[0.14 - i * 0.003, 0.2, 0.3])
+        observation.end_effector_pose = PoseStamped(position=[0.16 - i * 0.003, 0.2, 0.3])
         assert not tail.arrived(observation, now=i * 0.5)
         assert not tail.stalled(now=i * 0.5)
 

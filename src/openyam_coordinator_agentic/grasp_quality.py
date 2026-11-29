@@ -23,6 +23,7 @@ _HISTORICAL_TOP_MAX_TILT_DEG = 45.0
 _HISTORICAL_SIDE_MIN_TILT_DEG = 60.0
 _HISTORICAL_SIDE_SCORE_SCALE = 0.5
 APPLE_PREFERRED_BITE_DEPTH_M = 0.040
+APPLE_MAX_CORRECTION_M = 0.014
 AppleShell = tuple[np.ndarray, np.ndarray, float, np.ndarray]
 
 
@@ -49,6 +50,9 @@ class GraspQualityConfig(BaseConfig):
     diversity_distance_m: float = Field(default=0.01, gt=0)
     diversity_angle_deg: float = Field(default=15.0, gt=0)
     max_candidates: int = Field(default=100, gt=0)
+    apple_tracking_samples: tuple[
+        tuple[tuple[float, float, float], tuple[float, float, float]], ...
+    ] = Field(default=(), max_length=5)
 
 
 def pose_matrix(candidate: GraspCandidate | Pose) -> np.ndarray:
@@ -223,14 +227,15 @@ class GraspQualityFilter:
         raw_score: float,
         historical_fallback: bool,
         requested: np.ndarray | None = None,
+        closing_fit_shift_m: float | None = None,
     ) -> list[np.ndarray]:
         """Propose short, open-jaw corrections from a measured contact."""
         depth, pads = self._apple_bite_geometry(attained, shell)
-        if pads is None or cloud.frame_id != scene.frame_id:
+        if (pads is None and closing_fit_shift_m is None) or cloud.frame_id != scene.frame_id:
             return []
-        balanced = abs(pads[0] - pads[1]) <= 0.009
+        balanced = pads is not None and abs(pads[0] - pads[1]) <= 0.009
         improve_depth = balanced and APPLE_PREFERRED_BITE_DEPTH_M < depth <= 0.046
-        if balanced and not improve_depth:
+        if balanced and not improve_depth and closing_fit_shift_m is None:
             return []
 
         scene_points = scene.points_f32()
@@ -265,7 +270,7 @@ class GraspQualityFilter:
                 (insertion_bias, insertion_rotation),
                 (correction_bias, np.eye(3)),
             ))
-        centering = (pads[0] - pads[1]) / 2
+        centering = (pads[0] - pads[1]) / 2 if pads is not None else 0.0
         rotations = tuple(Rotation.from_euler("y", pitch, degrees=True) for pitch in (0, -4, 4))
         header = Header(float(cloud.ts), cloud.frame_id)
         corrections = []
@@ -287,13 +292,21 @@ class GraspQualityFilter:
                 cross_shifts = (0.0, 0.004, -0.004)
                 along_shifts = (1.0, 1.25, 1.6)
                 depths = (0.002, 0.004, 0.006)
+            closing_shifts = [along * centering for along in along_shifts]
+            if closing_fit_shift_m is not None:
+                # The aperture miss is the minimum lateral adjustment. Try
+                # additional room for the residual and the fitted pad travel.
+                direction = np.sign(closing_fit_shift_m)
+                closing_shifts.extend(
+                    closing_fit_shift_m + direction * extra for extra in (0.001, 0.003, 0.006)
+                )
             family = []
-            for cross, along, deeper, turn in product(
-                cross_shifts, along_shifts, depths, rotations,
+            for cross, closing_shift, deeper, turn in product(
+                cross_shifts, closing_shifts, depths, rotations,
             ):
-                shift = np.array([cross, along * centering, -deeper])
+                shift = np.array([cross, closing_shift, -deeper])
                 distance = float(np.linalg.norm(shift))
-                if distance > 0.014:
+                if not 0 < distance <= APPLE_MAX_CORRECTION_M:
                     continue
                 world_shift = axes @ shift
                 target = attained.copy()
@@ -309,9 +322,10 @@ class GraspQualityFilter:
             retained = 0
             # A short list from each family preserves a deeper option when a
             # lateral move cannot absorb the measured approach error.
+            check_limit = 16 if closing_fit_shift_m is not None else 8
             for rank, target, shift_world, turn_vector in sorted(
                 family, key=lambda option: option[0], reverse=True,
-            )[:8]:
+            )[:check_limit]:
                 if not clear(target):
                     continue
                 steps = max(2, int(np.ceil(-rank[-1] / 0.002)))
@@ -329,6 +343,7 @@ class GraspQualityFilter:
                     supported, _ = self.filter(
                         GraspCandidateArray(header, [proposal]), cloud, scene, support_z=support_z,
                         approach_distance=0, historical_fallback=historical_fallback,
+                        stationary_close=True,
                     )
                     if not supported.candidates:
                         continue
@@ -463,9 +478,78 @@ class GraspQualityFilter:
                     "fitted_sweep_margin_m": margin,
                     "fitted_pad_contact_travel_m": list(pads),
                 })
-            if len(accepted) == 3:
+            if len(accepted) == (12 if self.config.apple_tracking_samples else 3):
                 break
+        if accepted and self.config.apple_tracking_samples:
+            ranked = self._rank_apple_contacts(header, accepted, report, cloud, scene, support_z, fit)
+            accepted = [candidate for candidate, _ in ranked]
+            report["retained"] = [item for _, item in ranked]
         return GraspCandidateArray(header, accepted), report
+
+    def _rank_apple_contacts(
+        self,
+        header: Header,
+        candidates: list[GraspCandidate],
+        report: dict[str, Any],
+        cloud: PointCloud2,
+        scene: PointCloud2,
+        support_z: float,
+        shell: AppleShell,
+    ) -> list[tuple[GraspCandidate, dict[str, Any]]]:
+        """Prefer measured tracking headroom among already checked contacts."""
+        points = cloud.points_f32()
+        scene_points = scene.points_f32()
+        scene_points = scene_points[np.isfinite(scene_points).all(axis=1)]
+        scene_tree = cKDTree(scene_points)
+        tracking_samples = [
+            (np.asarray(world_offset), Rotation.from_rotvec(tool_rotation, degrees=True).as_matrix())
+            for world_offset, tool_rotation in self.config.apple_tracking_samples
+        ]
+        ranked = []
+        for candidate, item in zip(candidates, report["retained"], strict=True):
+            nominal = pose_matrix(candidate)
+            passes = 0
+            for offset, rotation in tracking_samples:
+                expected = nominal.copy()
+                expected[:3, 3] += offset
+                expected[:3, :3] = nominal[:3, :3] @ rotation
+                if not self.apple_bite(expected, shell)[0]:
+                    continue
+                if self.geometry.obstruction(
+                    expected, scene_points, scene_tree, points, support_z=support_z,
+                    clearance=self.config.clearance_m, approach_distance=0,
+                ) is not None:
+                    continue
+                proposal = GraspCandidate(Pose(
+                    position=expected[:3, 3].tolist(),
+                    orientation=Rotation.from_matrix(expected[:3, :3]).as_quat().tolist(),
+                ), item["raw_score"])
+                supporting, _ = self.filter(
+                    GraspCandidateArray(header, [proposal]), cloud, scene, support_z=support_z,
+                    approach_distance=0, historical_fallback=True, stationary_close=True,
+                )
+                passes += int(bool(supporting.candidates))
+            item["tracking_samples_passed"] = passes
+            ranked.append((candidate, item))
+        ranked.sort(key=lambda option: (
+            -option[1]["tracking_samples_passed"], option[1]["tilt_deg"],
+            -option[1]["capture_reserve"],
+        ))
+        # Keep three alternatives, preferring distinct approaches for retry.
+        selected: list[tuple[GraspCandidate, dict[str, Any]]] = []
+        nearby = []
+        for candidate, item in ranked:
+            proposed = pose_matrix(candidate)
+            if any(
+                similar_grasp(proposed, pose_matrix(other), 0.004, 5)
+                for other, _ in selected
+            ):
+                nearby.append((candidate, item))
+                continue
+            selected.append((candidate, item))
+            if len(selected) == 3:
+                break
+        return (selected + nearby)[:3]
 
     def filter(
         self,
@@ -554,7 +638,8 @@ class GraspQualityFilter:
             sweep_geometry = (*key_geometry, {})
             self._sweep_geometry = sweep_geometry
         sweep_checks = sweep_geometry[3]
-        half_width = self._open_extents[0] / 2 - cfg.jaw_margin_m
+        physical_half_width = self._open_extents[0] / 2
+        half_width = physical_half_width - cfg.jaw_margin_m
         interior_limits = np.concatenate(([half_width], self._open_extents[1:] / 2))
         interior_limits -= cfg.preferred_capture_margin_m
         proposals = candidates.candidates
@@ -602,16 +687,34 @@ class GraspQualityFilter:
                 reject("insufficient_capture_support")
                 continue
             lo, hi = _closing_span_bounds(local[slab, 0])
-            if lo < -half_width or hi > half_width or hi - lo < cfg.min_closing_span_m:
+            spans_jaws = hi - lo >= cfg.min_closing_span_m
+            fit_width = half_width
+            if lo < -half_width or hi > half_width or not spans_jaws:
+                physically_fits = stationary_close and spans_jaws and (
+                    -physical_half_width <= lo and hi <= physical_half_width
+                )
                 if stationary_close:
+                    shift = None
+                    if cfg.min_closing_span_m <= hi - lo < 2 * half_width:
+                        if hi > half_width and lo >= -half_width:
+                            shift = hi - half_width
+                        elif lo < -half_width and hi <= half_width:
+                            shift = lo + half_width
                     report["closing_fit"] = {
                         "bounds_m": [lo, hi],
                         "half_aperture_m": half_width,
+                        "physical_half_aperture_m": physical_half_width,
                         "minimum_span_m": cfg.min_closing_span_m,
                     }
-                reject("object_does_not_fit")
-                continue
-            capture = slab & (np.abs(local[:, 0]) <= half_width)
+                    if physically_fits:
+                        report["closing_fit"]["fits_physical_aperture"] = True
+                    elif shift is not None and abs(shift) < APPLE_MAX_CORRECTION_M:
+                        report["closing_fit"]["recoverable_shift_m"] = float(shift)
+                if not physically_fits:
+                    reject("object_does_not_fit")
+                    continue
+                fit_width = physical_half_width
+            capture = slab & (np.abs(local[:, 0]) <= fit_width)
             n = int(capture.sum())
             if n < cfg.min_capture_points or n / len(points) < cfg.min_capture_fraction:
                 report["capture_blocked"].append(index)

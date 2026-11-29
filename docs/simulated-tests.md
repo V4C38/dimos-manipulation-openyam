@@ -31,3 +31,18 @@ For contact geometry, `tools/replay-grasp-contact.py` applies recorded translati
 ```
 
 Record separately what was replayed from measured data, what was simulated, and what actually happened on the bench. A checked trajectory or a passing replay demonstrates the modeled behavior. Successful physical grip, placement, and recovery require physical evidence.
+
+## Compare WebXR planning and execution wait
+
+After formatting each batch, run the timing tool on the formatted run directory.
+
+```bash
+python3 tools/measure-webxr-bench.py "$BATCH"
+```
+
+Compare the same input and outcome across builds. Preview compute runs from
+the request to the first advisory motion payload. Execute wait runs from the
+request to its matching terminal result, less the union of commanded arm
+trajectory intervals. This includes planning, presentation, settling, and
+control handoffs. Report incomplete attempts separately. Do not compare a
+shorter failure to a completed placement as evidence of a speedup.

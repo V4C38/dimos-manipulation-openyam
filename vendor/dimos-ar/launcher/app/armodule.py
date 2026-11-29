@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -1615,6 +1616,8 @@ class RuntimeProcesses:
         ready: asyncio.Event | None = None,
     ) -> None:
         async def on_line(line: str) -> None:
+            if line.startswith("Arm supervisor "):
+                logging.getLogger("uvicorn.error").info("%s", line)
             if (
                 self.backend.process is proc
                 and self.host.status.phase != Phase.STOPPING

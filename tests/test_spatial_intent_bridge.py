@@ -7,6 +7,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from dimos.ar.replication.interaction import InteractionCoordinator, InteractionRequest
 from dimos.ar.replication.spatial_intent import SpatialIntentBridge
@@ -113,38 +114,23 @@ def stage(owner):
     return SpatialIntentRequest("place", "cup", 1, target.revision, "map", "odom", owner.epoch)
 
 
-def test_staged_preparation_is_reused_only_with_fresh_exact_native_facts():
+def test_staged_preparation_warms_observation_without_starting_a_path_plan():
     app, owner, sent, admitted, _ = bridge()
     app._spatial_objects["cup"]["label"] = "apple"
-    request = stage(owner)
+    stage(owner)
     target = owner.target_for("object", "cup")
     prepared = []
-    native = {"joints": {"joint": 0.0}, "scene": "checked", "generation": 1}
-    app._spatial_intent.ar_spatial_placement_preview_state = lambda: native
-
-    def plan(staged, admission, *, speculative):
-        assert speculative is True
-        prepared.append((staged, admission))
-        return {"plan_id": "prepared", "_prepared_state": dict(native)}
-
     async def run():
         app._loop = asyncio.get_running_loop()
-        app._spatial_intent.ar_spatial_preview_placement = plan
+        app._spatial_intent.ar_spatial_prepare_pickup_preview = (
+            lambda object_id, revision: prepared.append((object_id, revision))
+        )
+        app._spatial_intent.ar_spatial_preview_placement = lambda *_: pytest.fail(
+            "Release must leave path planning to explicit Preview"
+        )
         app._prepare_released_placement("a", target)
         await app._placement_preparation
-        staged, admission = prepared[-1]
-        assert staged["target_revision"] == request.target_revision
-        assert admission["control_epoch"] == request.epoch
-        native["scene"] = "different"
-        assert await app._ready_placement("a", staged, admission) is None
-        native["scene"] = "checked"
-        assert await app._ready_placement("b", staged, admission) is None
-        assert await app._ready_placement("a", staged, admission) == {"plan_id": "prepared"}
-        assert await app._ready_placement("a", staged, admission) is None
-        app._prepare_released_placement("a", target)
-        await app._placement_preparation
-        app._retire_spatial_task("stop", "a")
-        assert await app._ready_placement("a", staged, admission) is None
+        assert prepared == [("cup", 1)]
         assert admitted == sent == []
 
     app._spatial_intent.ar_spatial_stop = lambda *_: None
@@ -154,7 +140,7 @@ def test_staged_preparation_is_reused_only_with_fresh_exact_native_facts():
         app._placement_prepare_worker.close()
 
 
-def test_running_preparation_never_delays_explicit_lookup_after_reset():
+def test_reset_detaches_running_geometry_preparation_without_publishing_a_plan():
     from threading import Event
 
     app, owner, _, _, _ = bridge()
@@ -166,23 +152,18 @@ def test_running_preparation_never_delays_explicit_lookup_after_reset():
     def plan(*args, **kwargs):
         entered.set()
         assert finish.wait(2)
-        return {"plan_id": "stale", "_prepared_state": {}}
 
     async def run():
         app._loop = asyncio.get_running_loop()
-        app._spatial_intent.ar_spatial_preview_placement = plan
+        app._spatial_intent.ar_spatial_prepare_pickup_preview = plan
         app._prepare_released_placement("a", target)
         job = app._placement_preparation
         assert await asyncio.to_thread(entered.wait, 1)
-        staged, admission = app._placement_admission(
-            request, "a", target, app._spatial_objects["cup"],
-        )
-        assert await app._ready_placement("a", staged, admission) is None
         app._broadcast_interaction = lambda: None
         app._on_spatial_intent_request(replace(request, action="reset"), "a")
         finish.set()
         await asyncio.gather(job, return_exceptions=True)
-        assert await app._ready_placement("a", staged, admission) is None
+        assert app._placement_preparation is None
 
     try:
         asyncio.run(run())

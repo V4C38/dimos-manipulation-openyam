@@ -75,3 +75,18 @@ Start comparisons in `dimos-ar/dimos/ar/manipulation/` and `dimos-ar/dimos/ar/re
   status before the later stale-target rejection arrives. Examine Core's
   source invalidation and the server's target check around async asset
   preparation when hardening simultaneous scan and preview.
+
+### Follow-up for the ten-attempt apple batch
+
+- Spatial Preview now shares observation-bound geometry from the paired
+  detection frame and avoids competing whole-path speculative work. Place
+  still corroborates live depth before any motion. Port the spatial Preview
+  bridge with its internal preparation hook and invalidation coverage.
+- The native endpoint check reuses exact FK for repeated encoder positions
+  while retaining distinct sample time and velocity. Forward that fresh
+  same-task stillness evidence through the arm handoff.
+- Confirmed E-stop retires pending admissions through its native authority
+  watermark. Late results from those admissions cannot restore Executing.
+  Resume reconciliation waits for fresh evidence for the same attachment,
+  and rejected shutdown admission leaves Reset available. Main ARModule
+  validation remains pending for these follow-ups.

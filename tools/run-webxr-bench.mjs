@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 
 const readJson = path => JSON.parse(fs.readFileSync(path, "utf8"));
 const vector = value => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
@@ -12,9 +13,10 @@ const finiteNumbers = value => value && typeof value === "object" &&
 const validBounds = policy => vector(policy.min_m) && vector(policy.max_m) &&
   policy.min_m.every((value, axis) => value <= policy.max_m[axis]);
 
-function validateChoice(choice, id, requiresPermit) {
+function validateChoice(choice, id, mode) {
   if (!vector(choice.shift_m)) throw Error(`Set an XYZ shift_m for ${id}`);
   const policy = choice.authorization;
+  if (policy?.mode !== mode) throw Error(`Use one authorization mode for all choices in ${id}`);
   if (policy?.mode === "permit") {
     if (!vector(policy.source_m) || !vector(policy.destination_m))
       throw Error(`Set verified source_m and destination_m for ${id}`);
@@ -24,8 +26,8 @@ function validateChoice(choice, id, requiresPermit) {
         (("min_m" in policy || "max_m" in policy) && !validBounds(policy)))
       throw Error(`Set a positive permit tolerance and verified bounds when exceeding 2 mm for ${id}`);
     validatePlacement(policy, policy.source_m, policy.destination_m);
-  } else if (requiresPermit || policy?.mode !== "workspace" || !validBounds(policy)) {
-    throw Error(`Set a verified ${requiresPermit ? "permit" : "workspace or permit"} policy for ${id}`);
+  } else if (policy?.mode !== "workspace" || !validBounds(policy)) {
+    throw Error(`Set a verified workspace or permit policy for ${id}`);
   }
 }
 
@@ -37,8 +39,8 @@ export function validateConfig(input, base) {
   if (webxr.protocol !== "https:" || !["localhost", "127.0.0.1", "[::1]"].includes(webxr.hostname))
     throw Error("Use the bench's loopback HTTPS WebXR URL");
   if (!finiteNumbers(input.home_joints)) throw Error("Provide the calibrated home joints");
-  if (!Array.isArray(input.attempts) || input.attempts.length < 3)
-    throw Error("Configure at least three attempts");
+  if (!Array.isArray(input.attempts) || input.attempts.length < 1)
+    throw Error("Configure at least one attempt");
   const attemptIds = new Set();
   for (const attempt of input.attempts) {
     if (typeof attempt.id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(attempt.id) ||
@@ -50,7 +52,7 @@ export function validateConfig(input, base) {
     const alternatives = attempt.alternatives ?? [];
     if (!Array.isArray(alternatives)) throw Error(`Set an alternatives array for ${attempt.id}`);
     for (const choice of [attempt, ...alternatives])
-      validateChoice(choice, attempt.id, alternatives.length > 0);
+      validateChoice(choice, attempt.id, attempt.authorization?.mode);
   }
   return {
     ...input,
@@ -67,6 +69,7 @@ export function selectPlacement(attempt, source) {
     const destination = source.map((value, axis) => value + choice.shift_m[axis]);
     try {
       validatePlacement(choice.authorization, source, destination);
+      if (choice.authorization.mode === "workspace") return { index, choice };
       fits.push({ index, choice });
     } catch (error) {
       if (!(attempt.alternatives?.length > 0)) throw error;
@@ -76,6 +79,10 @@ export function selectPlacement(attempt, source) {
     throw Error(fits.length ? "Multiple checked placements match the fresh detection" :
       "No checked placement matches the fresh detection");
   return fits[0];
+}
+
+export function requiresAdvisoryPreview(attempt, execute) {
+  return !execute || attempt.authorization.mode === "permit" || attempt.preview === true;
 }
 
 export function validatePlacement(policy, source, destination) {
@@ -118,14 +125,82 @@ export function verifiedHome(state, group, joints, now) {
   };
 }
 
-async function poll(fn, description, timeout = 20_000) {
-  const deadline = performance.now() + timeout;
-  while (performance.now() < deadline) {
-    const result = await fn();
-    if (result) return result;
-    await new Promise(resolve => setTimeout(resolve, 125));
+export function interruptible(action, signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return action();
+    }).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+export async function poll(fn, description, timeout, signal) {
+  const deadline = AbortSignal.timeout(timeout);
+  const active = AbortSignal.any([signal, deadline]);
+  try {
+    while (!active.aborted) {
+      const result = await interruptible(fn, active);
+      if (result) return result;
+      await delay(125, null, { signal: active });
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!deadline.aborted) throw error;
   }
+  signal.throwIfAborted();
   throw Error(`Timed out: ${description}`);
+}
+
+export class ExecutionTrace {
+  constructor(active, target) {
+    this.active = active;
+    this.target = target;
+    this.queries = new Set();
+    this.terminals = new Map();
+    this.result = null;
+  }
+
+  observe(direction, record) {
+    const active = this.active;
+    if (direction === "framesent" && record.type === "spatial_intent_request" &&
+        Object.entries(this.target).every(([key, value]) => record[key] === value)) {
+      if (record.action === "execute" && !active.request_id) {
+        active.request_id = record.request_id;
+        return true;
+      }
+      if (record.action === "status") this.queries.add(record.request_id);
+    }
+    if (direction !== "framereceived" || this.result) return false;
+    if (record.type === "spatial_task" && record.outcome) {
+      this.terminals.set(record.task_id, record);
+      if (record.task_id === active.task_id) this.result = record;
+    }
+    if (record.type === "spatial_intent_result" &&
+        (record.request_id === active.request_id || this.queries.has(record.request_id))) {
+      if (record.status === "accepted" && record.task_id) {
+        if (active.task_id && active.task_id !== record.task_id) {
+          this.result = {
+            outcome: "interrupted", uncertain: true,
+            reason: "Matched Place receipt changed its task identity",
+          };
+        } else {
+          active.task_id = record.task_id;
+          this.result = this.terminals.get(active.task_id) ?? null;
+          if (!this.result) return true;
+        }
+      } else if (record.status !== "accepted" && !active.task_id) {
+        this.result = { outcome: "rejected", reason: record.reason || record.status };
+      }
+    }
+    if (!this.result) return false;
+    active.outcome = this.result.outcome;
+    active.reason = this.result.reason;
+    active.uncertain = this.result.uncertain ?? false;
+    return true;
+  }
 }
 
 async function run(config, execute) {
@@ -133,7 +208,23 @@ async function run(config, execute) {
   fs.mkdirSync(dirname(config.output), { recursive: true });
   fs.mkdirSync(config.output);
   const batchLog = join(config.output, "batch.jsonl");
-  const results = [];
+  const attempts = config.attempts.map(({ id }) => ({ id, outcome: "not_started" }));
+  let active;
+  let batchError;
+  const stop = new AbortController();
+  const interrupt = reason => stop.abort(Error(reason));
+  const interrupts = new Map(["SIGINT", "SIGTERM"].map(signal => [
+    signal, () => interrupt(`Runner received ${signal}`),
+  ]));
+  const wait = (fn, description, timeout = 20_000) => poll(fn, description, timeout, stop.signal);
+  const checkpoint = () => {
+    const path = join(config.output, "summary.json");
+    fs.writeFileSync(path + ".tmp", JSON.stringify({
+      planned_attempts: config.attempts.length, execute, results: attempts,
+      ...(batchError && { reason: batchError }),
+    }, null, 2) + "\n");
+    fs.renameSync(path + ".tmp", path);
+  };
   let prefix = config.output;
   let attemptId;
   const report = entry => {
@@ -149,26 +240,43 @@ async function run(config, execute) {
     const frame = readJson(config.live_color_file);
     fs.writeFileSync(join(prefix, `${label}.jpg`), Buffer.from(frame.jpeg, "base64"));
   };
-  const browser = await chromium.launch({
-    headless: true,
-    args: ["--ignore-certificate-errors", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-      "--disable-background-timer-throttling", "--disable-renderer-backgrounding"],
-  });
+  for (const [signal, handle] of interrupts) process.on(signal, handle);
+  let browser;
+  let ending = false;
+  checkpoint();
   try {
+    report({ type: "runner-started" });
+    browser = await chromium.launch({
+      headless: true, handleSIGINT: false, handleSIGTERM: false,
+      args: ["--ignore-certificate-errors", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+        "--disable-background-timer-throttling", "--disable-renderer-backgrounding"],
+    });
+    stop.signal.throwIfAborted();
+    browser.on("disconnected", () => {
+      if (!ending) interrupt("WebXR browser disconnected");
+    });
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await context.newPage();
-    const get = action => page.evaluate(fn => {
+    const get = action => interruptible(() => page.evaluate(fn => {
       const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
       return (0, eval)(fn)(c);
-    }, action.toString());
+    }, action.toString()), stop.signal);
 
     let controlCount = 0;
-    let controlClosed = false;
+    let execution;
+    page.on("close", () => {
+      if (!ending) interrupt("WebXR page closed");
+    });
     page.on("pageerror", error => console.warn("Browser exception:", error.message));
     page.on("websocket", socket => {
       if (!new URL(socket.url()).pathname.endsWith("/ar")) return;
       controlCount++;
-      socket.on("close", () => { controlClosed = true; });
+      if (controlCount !== 1) interrupt("WebXR control socket changed");
+      for (const event of ["close", "socketerror"]) {
+        socket.on(event, () => {
+          if (!ending) interrupt(`WebXR control socket ${event}`);
+        });
+      }
       const tracked = new Set([
         "localization_result", "spatial_scan_result", "spatial_scene", "spatial_intent_request",
         "spatial_intent_result", "spatial_held_object", "spatial_task", "motion_preview",
@@ -187,9 +295,12 @@ async function run(config, execute) {
                 continue;
               }
               report({ direction, ...record });
+              if (execution?.observe(direction, record)) {
+                checkpoint();
+                if (execution.result?.task_id) snapshotColor("terminal");
+              }
               if (record.type === "motion_preview" && /^[a-zA-Z0-9_-]+$/.test(record.preview_id))
                 snapshotColor(`${record.preview_id}-before`);
-              if (record.type === "spatial_task" && record.outcome) snapshotColor("terminal");
             } catch (error) {
               console.warn("Trace/camera:", error.message);
             }
@@ -223,6 +334,17 @@ async function run(config, execute) {
     const url = new URL(config.webxr_url);
     url.searchParams.set("debug", "1");
     url.searchParams.set("connection", "local");
+    await wait(async () => {
+      try {
+        const response = await context.request.get(url.href, { timeout: 800, maxRedirects: 0 });
+        const ready = response.ok();
+        await response.dispose();
+        return ready;
+      } catch {
+        return false;
+      }
+    }, "bench WebXR landing page", 60_000);
+    report({ type: "landing-ready" });
     await page.goto(url.href);
     if (new URL(page.url()).origin !== url.origin) throw Error("WebXR left the bench origin");
     await page.selectOption("#hmd", "quest3");
@@ -253,34 +375,44 @@ async function run(config, execute) {
     }, fixedCamera);
     await page.getByRole("button", { name: "Grant Permissions" }).click();
     await page.getByRole("button", { name: "Enter AR", exact: true }).click();
-    await poll(() => get(c => c.session.view().connection === "ready"), "AR control socket");
+    await wait(() => get(c => c.session.view().connection === "ready"), "AR control socket");
     await get(c => c.ui.nextSetup());
-    const origin = await poll(() => get(c => c.ui.setupCompleted && c.session.view().hasTrackingOrigin
+    const origin = await wait(() => get(c => c.ui.setupCompleted && c.session.view().hasTrackingOrigin
                                             && c.originStore.T_map_tracking), "live fiducial localization", 35000);
     report({ type: "localized", origin, execute });
     const home = async () => verifiedHome(
       await get(c => c.session.view().manipulation), config.group, config.home_joints, Date.now() / 1000,
     );
-    for (const attempt of config.attempts) {
-      attemptId = attempt.id;
-      prefix = join(config.output, "attempts", attempt.id);
-      fs.mkdirSync(prefix, { recursive: true });
-      report({ type: "bench-test", execute });
-      const before = await poll(home, "verified home before attempt", 5000);
-      fs.writeFileSync(join(prefix, "home-before.json"), JSON.stringify(before) + "\n");
-
+    const detect = async pattern => {
       const prior = Object.fromEntries(await get(c => c.session.spatial.objects.map(
         box => [box.object_id, box.observation_revision],
       )));
+      report({ type: "detection-requested" });
       await get(c => c.session.scanObjects());
-      const observed = await poll(() => page.evaluate(({ prior, pattern }) => {
+      return wait(() => page.evaluate(({ prior, pattern }) => {
         const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
         const boxes = c.session.spatial.objects.filter(box =>
           new RegExp(pattern, "i").test(box.label) && box.state === "observed"
         );
         return !c.session.spatial.scanStatus.pending && boxes.length === 1 &&
           boxes[0].observation_revision > (prior[boxes[0].object_id] ?? 0) ? boxes[0] : null;
-      }, { prior, pattern: attempt.target }), "one newly detected target", 35_000);
+      }, { prior, pattern }), "one newly detected target", 35_000);
+    };
+    for (const [attemptIndex, attempt] of config.attempts.entries()) {
+      stop.signal.throwIfAborted();
+      attemptId = attempt.id;
+      prefix = join(config.output, "attempts", attempt.id);
+      fs.mkdirSync(prefix, { recursive: true });
+      active = attempts[attemptIndex];
+      active.outcome = "started";
+      active.home_verified = false;
+      execution = undefined;
+      checkpoint();
+      report({ type: "bench-test", execute });
+      const before = await wait(home, "verified home before attempt", 5000);
+      fs.writeFileSync(join(prefix, "home-before.json"), JSON.stringify(before) + "\n");
+
+      const observed = await detect(attempt.target);
       snapshotColor("fresh-detection");
       report({ type: "observed", source_m: observed.position, revision: observed.observation_revision });
       const { index, choice } = selectPlacement(attempt, observed.position);
@@ -289,7 +421,7 @@ async function run(config, execute) {
         const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
         if (!c.begin(id)) throw Error("Bounding box refused acquisition");
       }, observed.object_id);
-      await poll(() => get(c => c.session.spatial.owns()), "server box lease");
+      await wait(() => get(c => c.session.spatial.owns()), "server box lease");
       await page.evaluate(({ observed, shift }) => {
         const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
         c.aim({
@@ -298,7 +430,7 @@ async function run(config, execute) {
         });
         c.end(true);
       }, { observed, shift: choice.shift_m });
-      const staged = await poll(() => get(c => c.session.spatial.canPlaceAction("preview") &&
+      const staged = await wait(() => get(c => c.session.spatial.canPlaceAction("preview") &&
         c.session.spatial.draft), "server staged revision");
       report({
         type: "staged", choice: index, destination_m: staged.position,
@@ -307,15 +439,15 @@ async function run(config, execute) {
       validatePlacement(choice.authorization, observed.position, staged.position);
 
       const requirePermit = choice.authorization.mode === "permit";
-      if (!execute || requirePermit || attempt.preview) {
+      if (requiresAdvisoryPreview(attempt, execute)) {
         await get(c => {
           if (!c.session.spatial.previewPlacement()) throw Error("Staged preview did not submit");
         });
-        const result = await poll(() => get(c => c.session.spatial.status?.terminal &&
+        const result = await wait(() => get(c => c.session.spatial.status?.terminal &&
           c.session.spatial.status), "no-motion placement preview", 120_000);
         if (result.tone !== "success") throw Error(result.text);
         report({ type: "preview_complete", status: result.text });
-        await page.screenshot({ path: join(prefix, "preview.png") });
+        if (!execute) await page.screenshot({ path: join(prefix, "preview.png") });
       }
 
       if (execute) {
@@ -327,13 +459,19 @@ async function run(config, execute) {
         });
         if (requirePermit) {
           const permit = join(prefix, "execute.permit");
-          await poll(() => fs.existsSync(permit) && fs.readFileSync(permit, "utf8").trim() === token,
+          await wait(() => fs.existsSync(permit) && fs.readFileSync(permit, "utf8").trim() === token,
             "operator acceptance of this exact preview", 40_000);
           fs.unlinkSync(permit);
         }
-        if (controlCount !== 1 || controlClosed) throw Error("Bench client connection changed");
-        await poll(home, "verified home before physical Execute", 5000);
-        await page.evaluate(({ observed, staged }) => {
+        if (controlCount !== 1) throw Error("Bench client connection changed");
+        await wait(home, "verified home before physical Execute", 5000);
+        execution = new ExecutionTrace(active, {
+          object_id: observed.object_id, observation_revision: observed.observation_revision,
+          target_revision: staged.target_revision,
+        });
+        active.outcome = "dispatched";
+        checkpoint();
+        await interruptible(() => page.evaluate(({ observed, staged }) => {
           const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
           const view = c.session.view();
           const state = c.session.collaboration.raw();
@@ -348,31 +486,47 @@ async function run(config, execute) {
               JSON.stringify(spatial.draft.position) !== JSON.stringify(staged.position))
             throw Error("Arm, localization or staged target changed before physical Execute");
           if (!spatial.execute()) throw Error("Staged Execute did not submit");
-        }, { observed, staged });
-        const task = await poll(() => get(c => c.session.spatial.task?.outcome && c.session.spatial.task),
-          "physical placement task", 220_000);
-        results.push({ id: attempt.id, outcome: task.outcome, reason: task.reason, uncertain: task.uncertain });
-        report({ type: "attempt_result", task_id: task.task_id, outcome: task.outcome, reason: task.reason });
+        }, { observed, staged }), stop.signal);
+        const task = await wait(() => execution.result, "physical placement task", 220_000);
+        execution = undefined;
+        report({
+          type: "attempt_result", request_id: active.request_id, task_id: active.task_id,
+          outcome: task.outcome, reason: task.reason, uncertain: active.uncertain,
+        });
         if (task.uncertain) throw Error("Task ended with uncertain physical effect");
       } else {
-        results.push({ id: attempt.id, outcome: "previewed" });
+        active.outcome = "previewed";
       }
 
-      const after = await poll(home, "verified home after attempt", 5000);
+      const after = await wait(home, "verified home after attempt", 5000);
       fs.writeFileSync(join(prefix, "home-after.json"), JSON.stringify(after) + "\n");
+      active.home_verified = true;
+      checkpoint();
       report({ type: "verified-home", error_rad: after.error_rad, jaws: after.jaws });
-      if (controlCount !== 1 || controlClosed) throw Error("Bench client connection changed");
+      if (execute) snapshotColor("after-reset");
+      stop.signal.throwIfAborted();
     }
   } catch (error) {
-    report({ type: "batch_stopped", reason: error.message });
+    batchError = error.message;
+    if (active && ["started", "dispatched"].includes(active.outcome)) {
+      active.uncertain = active.outcome === "dispatched";
+      active.outcome = "interrupted";
+      active.reason = batchError;
+    }
+    report({
+      type: "batch_stopped", reason: batchError,
+      request_id: active?.request_id, task_id: active?.task_id,
+    });
     throw error;
   } finally {
-    fs.writeFileSync(join(config.output, "summary.json"), JSON.stringify({
-      planned_attempts: config.attempts.length, execute, results,
-    }, null, 2) + "\n");
-    await browser.close();
+    ending = true;
+    checkpoint();
+    for (const [signal, handle] of interrupts) process.removeListener(signal, handle);
+    await browser?.close();
   }
-  return results.every(result => result.outcome === (execute ? "completed" : "previewed"));
+  return attempts.every(attempt => execute
+    ? attempt.outcome === "completed" && attempt.home_verified
+    : attempt.outcome === "previewed");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

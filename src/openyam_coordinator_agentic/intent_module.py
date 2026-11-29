@@ -61,15 +61,13 @@ class TaskWorkflowSpec(Spec, Protocol):
         self, object_id: str, observation_revision: int, group: str, source: Any,
         destination: Any, box_size: tuple[float, float, float], held: HeldObject | None = None,
         label: str = "",
-        *,
-        speculative: bool = False,
     ) -> dict[str, Any]: ...
-    def placement_preview_state(self) -> dict[str, Any] | None: ...
+    def prepare_pickup_preview_geometry(self, object_id: str, observation_revision: int) -> None: ...
 
 
 class ManipulationIntentConfig(ModuleConfig):
     task_lease_s: float = Field(default=5.0, gt=0)
-    preview_duration_s: float = Field(default=0.4, gt=0)
+    preview_duration_s: float = Field(default=0.15, gt=0)
     preview_timeout_s: float = Field(default=5.0, gt=0)
 
 
@@ -95,6 +93,9 @@ class ManipulationIntentModule(Module):
         self._lock = threading.RLock()
         self._running: set[str] = set()
         self._resume_confirmed = False
+        self._resume_generation = 0
+        self._resume_retry_generation: int | None = None
+        self._reconcile_lock = threading.Lock()
 
     def _reserve(self, intent: AcceptedIntent, *, manual: bool = False) -> None:
         from dimos.ar.manipulation.task import TaskContext
@@ -183,7 +184,7 @@ class ManipulationIntentModule(Module):
 
     @rpc
     def ar_spatial_preview_placement(
-        self, staged: dict[str, Any], admission: dict[str, Any], *, speculative: bool = False,
+        self, staged: dict[str, Any], admission: dict[str, Any],
     ) -> dict[str, Any]:
         import numpy as np
 
@@ -200,7 +201,6 @@ class ManipulationIntentModule(Module):
                 raise ValueError("Held attachment changed")
             if held is None and target.attachment_revision is not None:
                 raise ValueError("Held attachment changed")
-        options = {"speculative": True} if speculative else {}
         return self._task_workflow.preview_staged_placement(
             target.object_id, target.observation_revision, admission["group_id"],
             transform @ target.observed_box_pose,
@@ -208,12 +208,11 @@ class ManipulationIntentModule(Module):
             target.box_size,
             held,
             target.label,
-            **options,
         )
 
     @rpc
-    def ar_spatial_placement_preview_state(self) -> dict[str, Any] | None:
-        return self._task_workflow.placement_preview_state()
+    def ar_spatial_prepare_pickup_preview(self, object_id: str, observation_revision: int) -> None:
+        self._task_workflow.prepare_pickup_preview_geometry(object_id, observation_revision)
 
     @rpc
     def ar_motion_preview_receipt(
@@ -248,6 +247,7 @@ class ManipulationIntentModule(Module):
             )
             if actor_session is None or gateways:
                 self._resume_confirmed = False
+                self._resume_generation += 1
         for gateway in gateways:
             self._retire_spatial_gateway(gateway, reason)
         self._emit_snapshot()
@@ -328,10 +328,48 @@ class ManipulationIntentModule(Module):
     def ar_spatial_resolve_stopped_motion(self) -> None:
         with self._lock:
             self._resume_confirmed = True
-        if self._reconcile_stopped_motion_if_idle():
+            self._resume_generation += 1
+        if self._reconcile_or_retry_after_resume():
             self._emit_snapshot()
 
+    def _reconcile_or_retry_after_resume(self) -> bool:
+        if self._reconcile_stopped_motion_if_idle():
+            return True
+        with self._lock:
+            generation = self._resume_generation
+            if (
+                not self._resume_confirmed or not self.ar_spatial_quiescent()
+                or self._resume_retry_generation == generation
+            ):
+                return False
+            self._resume_retry_generation = generation
+        threading.Thread(
+            target=self._retry_resume_reconciliation, args=(generation,),
+            name="openyam-resume-reconciliation", daemon=True,
+        ).start()
+        return False
+
+    def _retry_resume_reconciliation(self, generation: int) -> None:
+        # A stale first sample need not strand a verified empty gripper.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            time.sleep(.1)
+            with self._lock:
+                if not self._resume_confirmed or generation != self._resume_generation:
+                    return
+            if self._reconcile_stopped_motion_if_idle():
+                self._emit_snapshot()
+                return
+
     def _reconcile_stopped_motion_if_idle(self) -> bool:
+        if not self._reconcile_lock.acquire(blocking=False):
+            return False
+        try:
+            return self._reconcile_stopped_motion()
+        finally:
+            self._reconcile_lock.release()
+
+    def _reconcile_stopped_motion(self) -> bool:
         with self._lock:
             if not self._resume_confirmed:
                 return False
@@ -339,28 +377,38 @@ class ManipulationIntentModule(Module):
             # another one through the shared worker.
             if not self.ar_spatial_quiescent():
                 return False
-            self._resume_confirmed = False
+            generation = self._resume_generation
             held = self._held
-            if held is not None:
-                if held.state != "uncertain":
-                    return False
-                task_ids = (task.task_id for task in reversed(self.ledger.snapshot()))
-                intent = next((item for item in map(self.ledger.resolve, task_ids)
-                               if item.object_id == held.object_id), None)
-                if intent is None:
-                    return False
-                try:
-                    cleared = self._task_runtime.ar_reconcile_empty_payload(
-                        intent.group_id, held.object_id, held.attachment_revision,
-                    )
-                except (RemoteError, RuntimeError, ValueError, OSError):
-                    logger.warning("Empty-jaw recovery could not be verified", exc_info=True)
-                    return False
-                if not cleared:
-                    return False
-                self._held = None
-                self._held_revision += 1
-        return self.ledger.resolve_stopped_motion() or held is not None
+            if held is None:
+                self._resume_confirmed = False
+                return self.ledger.resolve_stopped_motion()
+            if held.state != "uncertain":
+                self._resume_confirmed = False
+                return False
+            task_ids = (task.task_id for task in reversed(self.ledger.snapshot()))
+            intent = next((item for item in map(self.ledger.resolve, task_ids)
+                           if item.object_id == held.object_id), None)
+            if intent is None:
+                self._resume_confirmed = False
+                return False
+        try:
+            cleared = self._task_runtime.ar_reconcile_empty_payload(
+                intent.group_id, held.object_id, held.attachment_revision,
+            )
+        except (RemoteError, RuntimeError, ValueError, OSError):
+            logger.warning("Empty-jaw recovery could not be verified", exc_info=True)
+            return False
+        with self._lock:
+            if (
+                not cleared or generation != self._resume_generation or not self._resume_confirmed
+                or self._held is not held or not self.ar_spatial_quiescent()
+            ):
+                return False
+            self._resume_confirmed = False
+            self._held = None
+            self._held_revision += 1
+            self.ledger.resolve_stopped_motion()
+        return True
 
     @rpc
     def ar_spatial_snapshot(self) -> dict[str, Any]:
@@ -490,7 +538,7 @@ class ManipulationIntentModule(Module):
             finally:
                 with self._lock:
                     self._running.discard(task_id)
-                self._reconcile_stopped_motion_if_idle()
+                self._reconcile_or_retry_after_resume()
                 self._emit_snapshot()
 
 

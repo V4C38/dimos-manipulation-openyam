@@ -119,6 +119,94 @@ def test_off_center_contact_requires_clear_geometry_and_bilateral_bite(
     assert quality.filter.call_args.kwargs["stationary_close"] is True
 
 
+def test_one_sided_apple_fit_failure_requests_correction_without_authorizing_close():
+    pose = PoseStamped(frame_id="world")
+    corrected = np.eye(4)
+    corrected[1, 3] = .005
+    report = {
+        "rejected": {"object_does_not_fit": 1},
+        "closing_fit": {
+            "bounds_m": [-.0143, .0485], "half_aperture_m": .04395,
+            "recoverable_shift_m": .00455,
+        },
+    }
+    rejected = SimpleNamespace(candidates=[])
+    engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
+    engine.config = SimpleNamespace(
+        contact_orientation_tolerance_deg=3., support_plane_z_m=-.02,
+    )
+    engine._observation_failure = Mock(return_value=None)
+    engine._before_pick_effect = Mock(return_value=None)
+    engine._fresh_group_pose = Mock(return_value=pose)
+    engine._last_grasp_quality = {}
+    engine._servo = Mock(return_value=None)
+    quality = SimpleNamespace(
+        filter=Mock(return_value=(rejected, report)),
+        apple_contact_corrections=Mock(return_value=[corrected]),
+    )
+    engine._grasp_quality = quality
+    cloud = SimpleNamespace(ts=100., frame_id="world")
+    shell = (np.zeros(3), np.ones(3), .004, np.zeros(2))
+
+    _, unrecognized = engine._validate_attained_contact(pose, "arm", cloud, cloud, .75)
+    assert unrecognized is not None
+    assert "apple_contact_correction" not in unrecognized.metadata
+
+    attained, failure = engine._validate_attained_contact(
+        pose, "arm", cloud, cloud, .75, stage="preclose", apple_shell=shell,
+    )
+    assert attained is pose and failure is not None
+    assert failure.error_code == "CONTACT_NOT_SUPPORTED"
+    assert failure.metadata["apple_contact_correction"] is True
+    assert failure.metadata["apple_closing_fit_shift_m"] == pytest.approx(.00455)
+    assert "apple_recoverable_imbalance_m" not in failure.metadata
+
+    _, rechecked = engine._correct_apple_contact(
+        "apple", attained, pose, "arm", cloud, cloud, shell,
+        raw_score=.75, historical_fallback=True, original_failure=failure,
+    )
+    assert rechecked is not None and rechecked.error_code == "CONTACT_NOT_SUPPORTED"
+    assert quality.apple_contact_corrections.call_args.kwargs["closing_fit_shift_m"] == .00455
+    engine._servo.assert_called_once()
+    assert quality.filter.call_count == 3
+    assert quality.filter.call_args.kwargs["stationary_close"] is True
+
+
+@pytest.mark.parametrize("pad_difference_m", [.017, None])
+def test_measured_apple_fit_inside_physical_opening_can_close_when_both_pads_reach(
+    pad_difference_m,
+):
+    measured = PoseStamped(frame_id="world", position=[.0092, 0, 0])
+    report = {
+        "rejected": {},
+        "closing_fit": {
+            "bounds_m": [-.017, .0461], "half_aperture_m": .04395,
+            "physical_half_aperture_m": .04695, "fits_physical_aperture": True,
+        },
+    }
+    engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
+    engine.config = SimpleNamespace(
+        contact_orientation_tolerance_deg=3., support_plane_z_m=-.02,
+    )
+    engine._observation_failure = Mock(return_value=None)
+    engine._fresh_group_pose = Mock(return_value=measured)
+    engine._last_grasp_quality = {}
+    engine._grasp_quality = SimpleNamespace(
+        filter=Mock(side_effect=lambda batch, *_a, **_k: (batch, report)),
+        apple_bite=Mock(return_value=(False, .042, pad_difference_m)),
+    )
+    cloud = SimpleNamespace(ts=100., frame_id="world")
+    shell = (np.zeros(3), np.ones(3), .004, np.zeros(2))
+    reached, failure = engine._validate_attained_contact(
+        PoseStamped(frame_id="world"), "arm", cloud, cloud, .75, stage="preclose",
+        apple_shell=shell,
+    )
+    assert reached is measured
+    assert (failure is None) == (pad_difference_m is not None)
+    assert bool(report.get("close_without_correction")) == (pad_difference_m is not None)
+    assert engine._grasp_quality.filter.call_args.kwargs["stationary_close"]
+
+
 class Clock:
     def __init__(self) -> None:
         self.now = 100.0
@@ -185,7 +273,7 @@ def _settle(
     arm = MeasuredArm(samples, clock)
     arm.reply_delays = reply_delays or []
     config = SimpleNamespace(
-        contact_position_tolerance_m=0.005,
+        contact_position_tolerance_m=pick_module.GraspExecutionConfig().contact_position_tolerance_m,
         contact_orientation_tolerance_deg=3.0,
         settle_timeout_s=0.25,
         max_joint_state_age_s=0.5,
@@ -206,9 +294,10 @@ def _settle(
 @pytest.mark.parametrize(("position_error_m", "transit", "settled"), [
     (0.025, True, True),
     (0.026, True, False),
-    (0.025, False, False),
+    (0.025, False, True),
+    (0.026, False, False),
 ])
-def test_measured_transit_accepts_more_position_error_than_contact(
+def test_measured_arrival_accepts_stationary_tracking_error(
     monkeypatch, position_error_m, transit, settled,
 ):
     config = pick_module.GraspExecutionConfig()

@@ -153,9 +153,10 @@ def test_task_motion_prefers_native_completion_while_holding(task_motion):
 
 @pytest.mark.parametrize(("case", "reason"), [
     ("stationary", None),
+    ("offset_stationary", None),
     ("moving", "joint velocity too high"),
     ("gap", "feedback gap"),
-    ("outside", "sample outside tight pose"),
+    ("outside", "sample outside endpoint range"),
     ("missing", "joint feedback incomplete"),
     ("stale", "latest sample too old"),
     ("ownership", "task ownership unavailable"),
@@ -168,8 +169,11 @@ def test_live_task_endpoint_can_reuse_contiguous_stationary_feedback(
     logger = Mock()
     monkeypatch.setattr("dimos.ar.manipulation.operation.logger", logger)
     operation, backend, advance = task_motion
+    if case == "offset_stationary":
+        backend.get_state.return_value.groups["arm"].end_effector_pose.position.x = .018
     if case == "uncertain":
         backend.cancel.return_value.status.name = "UNCERTAIN"
+    position_x = {"outside": .027, "offset_stationary": .018}.get(case, .009)
 
     def history(group, after):
         assert group == "arm"
@@ -183,7 +187,7 @@ def test_live_task_endpoint_can_reuse_contiguous_stationary_feedback(
                     name=["joint"], position=[.032], ts=after + i * .01,
                     velocity=[] if case == "missing" else [.05 if case == "moving" else .001],
                 ),
-                PoseStamped(position=[.018 if case == "outside" else .009, 0, 0]),
+                PoseStamped(position=[position_x, 0, 0]),
             )
             for i in range(1, 43 if case == "stale" else 50)
             if not (case == "gap" and 20 < i < 30)
@@ -192,13 +196,14 @@ def test_live_task_endpoint_can_reuse_contiguous_stationary_feedback(
     assert not advance(1.0, task_endpoint_samples=history)
     assert not advance(1.4, task_endpoint_samples=history)
     backend.cancel.assert_not_called()
-    assert advance(1.55, task_endpoint_samples=history) is (case == "stationary")
-    if case in {"stationary", "uncertain"}:
+    stationary = case in {"stationary", "offset_stationary"}
+    assert advance(1.55, task_endpoint_samples=history) is stationary
+    if stationary or case == "uncertain":
         backend.cancel.assert_called_once()
     else:
         backend.cancel.assert_not_called()
-    assert (operation.completed_id == "move") is (case == "stationary")
-    if case != "stationary":
+    assert (operation.completed_id == "move") is stationary
+    if not stationary:
         backend.cancel.return_value.status.name = "COMPLETED"
         for offset in (1.9, 2.2):
             callback = history if case == "malformed" else None

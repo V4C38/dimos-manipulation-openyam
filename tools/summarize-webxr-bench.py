@@ -26,30 +26,42 @@ def backend_seconds(event: Record) -> float:
     return datetime.fromisoformat(event["timestamp"]).timestamp()
 
 
-def attempt_report(path: Path, events: list[Record]) -> Record:
+def attempt_report(path: Path, events: list[Record], checkpoint: Record) -> Record:
     control = read_events(path / "control.jsonl")
     start = control[0]["at"] / 1000
     home_file = path / "home-after.json"
     home = json.loads(home_file.read_text()) if home_file.exists() else None
-    end = home["ts"] + .6 if home else control[-1]["at"] / 1000
-    task = next((event for event in reversed(control)
-                 if event["type"] == "spatial_task" and event.get("outcome")), {})
+    end = max(control[-1]["at"] / 1000, home["ts"] + .6 if home else start)
     ready = next((event for event in control if event["type"] == "ready"), {})
     preview = next((event for event in control if event["type"] == "preview_complete"), {})
     observed = next((event for event in control if event["type"] == "observed"), {})
     staged = next((event for event in control if event["type"] == "staged"), {})
     execute = next((event for event in control
                     if event["type"] == "spatial_intent_request" and event.get("action") == "execute"), {})
+    request_id = checkpoint.get("request_id", execute.get("request_id"))
+    receipt = next((event for event in control if event["type"] == "spatial_intent_result"
+                    and event.get("request_id") == request_id and event.get("task_id")), {})
+    task_id = checkpoint.get("task_id", receipt.get("task_id"))
+    task = next((event for event in reversed(control) if event["type"] == "spatial_task"
+                 and task_id and event.get("task_id") == task_id and event.get("outcome")), {})
+    verification = next(
+        (event for event in reversed(control) if event["type"] == "placement-verification"), {}
+    )
+    outcome = checkpoint.get("outcome")
+    if outcome in (None, "started", "dispatched"):
+        outcome = task.get("outcome") or ("previewed" if preview and not execute else "interrupted")
     rows = [event for event in events if start <= backend_seconds(event) <= end]
-    if task.get("task_id"):
-        dispatches = [event for event in rows if event.get("task_id") == task["task_id"]
+    if task_id:
+        dispatches = [event for event in rows if event.get("task_id") == task_id
                       and event.get("event") == "OpenYAM retained dispatch timing"]
     else:
         dispatches = []
     stages = [
         (event["at"] / 1000, event["type"], event) for event in control
-        if event["type"] in {"spatial_scan_result", "motion_preview", "spatial_intent_request", "ready"}
-        or (event["type"] == "spatial_task" and event.get("outcome"))
+        if event["type"] in {
+            "spatial_scan_result", "motion_preview", "spatial_intent_request", "ready",
+            "placement-verification",
+        } or event is task
     ]
     for event in rows:
         name = event.get("event", "")
@@ -60,17 +72,22 @@ def attempt_report(path: Path, events: list[Record]) -> Record:
     return {
         "id": path.name,
         "path": str(path),
-        "task_id": task.get("task_id"),
-        "outcome": task.get("outcome") or ("previewed" if preview and not execute else "incomplete"),
-        "reason": task.get("reason") or next((
+        "request_id": request_id,
+        "task_id": task_id,
+        "outcome": outcome,
+        "reason": checkpoint.get("reason") or task.get("reason") or next((
             event.get("reason") for event in reversed(control) if event["type"] == "batch_stopped"
         ), None),
-        "uncertain": task.get("uncertain"),
+        "uncertain": checkpoint.get("uncertain", task.get("uncertain", bool(execute and not task))),
         "source_m": ready.get("source_m", observed.get("source_m")),
         "destination_m": ready.get("destination_m", staged.get("destination_m")),
         "preview_to_execute_s": (execute["at"] - preview["at"]) / 1000 if execute and preview else None,
         "execute_to_terminal_s": (task["at"] - execute["at"]) / 1000 if execute and task else None,
         "home_error_rad": home.get("error_rad") if home else None,
+        "placement": checkpoint.get("placement", {
+            field: value for field, value in verification.items()
+            if field in {"verified", "resting_m", "horizontal_error_m", "observation_revision", "reason"}
+        } or None),
         "dispatches": [
             {key: event.get(key) for key in ("plan_id", "presentation_s", "admission_s", "status")}
             for event in dispatches
@@ -140,11 +157,15 @@ def main() -> None:
 
     backend = read_events(args.backend)
     times, frames = frame_index(args.rgbd)
+    checkpoint = args.batch / "summary.json"
+    batch = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
+    results = {row["id"]: row for row in batch.get("results", [])}
     reports = []
-    for attempt in sorted((args.batch / "attempts").iterdir()):
+    attempts = args.batch / "attempts"
+    for attempt in sorted(attempts.iterdir()) if attempts.exists() else ():
         if not (attempt / "control.jsonl").exists():
             continue
-        report = attempt_report(attempt, backend)
+        report = attempt_report(attempt, backend, results.get(attempt.name, {}))
         rows = report.pop("_backend")
         stages = report.pop("_stages")
         (attempt / "backend.jsonl").write_text("".join(json.dumps(event) + "\n" for event in rows))
@@ -162,11 +183,19 @@ def main() -> None:
     summary = {
         "batch": str(args.batch.resolve()), "backend": str(args.backend.resolve()),
         "attempts": reports, "retained_dispatch_timing": timings,
+        "not_started": [row["id"] for row in results.values() if row["outcome"] == "not_started"],
+        "reason": batch.get("reason"),
+        "verified_placements": sum((row.get("placement") or {}).get("verified") is True
+                                    for row in reports),
     }
     (args.batch / "evidence-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps({
-        "attempts": [{key: row[key] for key in ("id", "outcome", "reason", "execute_to_terminal_s",
-                                               "home_error_rad", "rgbd_matches")} for row in reports],
+        "attempts": [{key: row[key] for key in (
+            "id", "task_id", "outcome", "reason", "execute_to_terminal_s",
+            "home_error_rad", "rgbd_matches", "placement",
+        )} for row in reports],
+        "not_started": summary["not_started"], "reason": summary["reason"],
+        "verified_placements": summary["verified_placements"],
         "retained_dispatch_timing": timings,
     }, indent=2))
 

@@ -3,19 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import shutil
 import sys
+from datetime import UTC, datetime
+from types import FrameType
 
 import uvicorn
 
 HOST = "127.0.0.1"
 PORT = 8790
+logger = logging.getLogger("uvicorn.error")
+
+
+class LauncherServer(uvicorn.Server):
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        logger.info(
+            "Launcher shutdown requested at %s pid=%s parent=%s signal=%s",
+            datetime.now(UTC).isoformat(), os.getpid(), os.getppid(), sig,
+        )
+        super().handle_exit(sig, frame)
 
 
 async def serve() -> None:
-    server = uvicorn.Server(
+    server = LauncherServer(
         uvicorn.Config("app:create_app", factory=True, host=HOST, port=PORT, timeout_graceful_shutdown=2)
     )
+    logger.info("Launcher started at %s pid=%s parent=%s",
+                datetime.now(UTC).isoformat(), os.getpid(), os.getppid())
     task = asyncio.create_task(server.serve())
     while not server.started and not task.done():
         await asyncio.sleep(0.05)

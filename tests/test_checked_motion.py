@@ -1,5 +1,6 @@
 """OpenYAM's alternate IK seed uses the calibrated base and respects its limits."""
 
+from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from openyam_coordinator_agentic.checked_motion import CheckedManipulationModule
 from openyam_coordinator_agentic.model_roles import COMMAND_JOINTS
 
 
-def test_measured_history_preserves_exact_native_fk_and_joint_samples():
+def test_measured_history_preserves_exact_native_fk_and_joint_samples(monkeypatch):
     from dimos.manipulation.planning.factory import create_planning_specs, create_world
     from openyam_coordinator_agentic.blueprints.ar import (
         ARCheckedManipulationConfig,
@@ -45,8 +46,8 @@ def test_measured_history_preserves_exact_native_fk_and_joint_samples():
             ts=100.0 + index / 100,
             frame_id="measured",
             name=names,
-            position=[.02 * joint + .0001 * index for joint in range(len(names))],
-            velocity=[.001] * len(names),
+            position=[.02 * joint + .0001 * (index // 3) for joint in range(len(names))],
+            velocity=[.001 * index] * len(names),
         )
         for index in range(48)
     ]
@@ -54,6 +55,8 @@ def test_measured_history_preserves_exact_native_fk_and_joint_samples():
         _world_monitor=monitor,
         _contact_trace_lock=Lock(),
         _measured_feedback=samples,
+        _feedback_pose_world=None,
+        _feedback_pose_cache=OrderedDict(),
         config=config,
         list_planning_groups=lambda: [
             SimpleNamespace(id=group.name, joint_names=group.joint_names)
@@ -61,7 +64,15 @@ def test_measured_history_preserves_exact_native_fk_and_joint_samples():
     )
     requested = samples[1:]
     expected = [monitor.get_group_ee_pose(group.name, sample) for sample in requested]
+    from unittest.mock import Mock
+
+    calculate = Mock(wraps=world.get_group_ee_pose)
+    monkeypatch.setattr(world, "get_group_ee_pose", calculate)
     observed = CheckedManipulationModule.measured_group_samples(module, group.name, samples[0].ts)
+    assert calculate.call_count == len({tuple(sample.position) for sample in requested})
+    repeated = CheckedManipulationModule.measured_group_samples(module, group.name, samples[0].ts)
+    assert calculate.call_count == 16
+    assert [pose.lcm_encode() for _, pose in repeated] == [pose.lcm_encode() for pose in expected]
 
     assert [pose.lcm_encode() for _, pose in observed] == [pose.lcm_encode() for pose in expected]
     indices = [names.index(name) for name in group.joint_names]

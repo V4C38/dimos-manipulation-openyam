@@ -32,7 +32,7 @@ async def test_supervisor_parks_before_signalling_dimos(monkeypatch):
     child = Child()
     monkeypatch.setattr(supervisor.asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
     loop = asyncio.get_running_loop()
-    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, callback: callback())
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, callback, *args: callback(*args))
 
     async def park():
         order.append("zero-confirmed")

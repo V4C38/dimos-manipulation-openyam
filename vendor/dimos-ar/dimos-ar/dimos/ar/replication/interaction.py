@@ -160,9 +160,9 @@ class InteractionCoordinator:
         self.preview: dict[str, Any] | None = None
         self._preview_aim: tuple[float, float, float, float] | None = None
         self.active_goal: dict[str, Any] | None = None
-        self._pending_arm_motion: set[str] = set()
+        self._pending_arm_motion: dict[str, tuple[str, int]] = {}
         self._arm_uncertain = False
-        self._arm_stop_pending = False
+        self._arm_stop_pending: tuple[str, int] | None = None
         self._arm_native_busy = False
         self._arm_retired_motion: tuple[str, int] | None = None
         self._agent_busy = False
@@ -204,7 +204,7 @@ class InteractionCoordinator:
             bool(self._pending_arm_motion)
             or self._arm_native_busy
             or self._arm_uncertain
-            or self._arm_stop_pending
+            or self._arm_stop_pending is not None
         )
 
     @property
@@ -517,7 +517,13 @@ class InteractionCoordinator:
             and execution in {"idle", "completed", "aborted", "rejected"}
         )
         if stopped:
-            self._arm_uncertain = self._arm_stop_pending = False
+            pending_stop = self._arm_stop_pending
+            if pending_stop is None:
+                self._arm_uncertain = False
+            elif snapshot.get("confirmed_estop") == pending_stop:
+                self._retire_arm_motion(*pending_stop)
+                self._arm_uncertain = False
+                self._arm_stop_pending = None
         self._update_manipulation_busy(previous_busy)
 
     def observe_manipulation_result(
@@ -525,7 +531,7 @@ class InteractionCoordinator:
     ) -> None:
         previous_busy = self.motion_busy
         if request.payload.get("authority_epoch", self.epoch) != self.epoch:
-            self._pending_arm_motion.discard(request.request_id)
+            self._pending_arm_motion.pop(request.request_id, None)
             self._update_manipulation_busy(previous_busy)
             return
         retired = self._arm_retired_motion
@@ -535,7 +541,7 @@ class InteractionCoordinator:
             and request.payload.get("authority_epoch") == retired[0]
             and revision <= retired[1]
         ):
-            self._pending_arm_motion.discard(request.request_id)
+            self._pending_arm_motion.pop(request.request_id, None)
             self._update_manipulation_busy(previous_busy)
             return
         if (
@@ -544,9 +550,8 @@ class InteractionCoordinator:
             and result.get("status")
             in {"cancelled", "completed", "aborted", "no_execution", "succeeded"}
         ):
-            self._arm_retired_motion = (self.epoch, revision)
-            self._pending_arm_motion.clear()
-            self._arm_native_busy = self._arm_uncertain = self._arm_stop_pending = False
+            self._retire_arm_motion(self.epoch, revision)
+            self._arm_native_busy = self._arm_uncertain = False
             self._update_manipulation_busy(previous_busy)
             return
         if request.action == "gripper" and result.get("status") == "completed":
@@ -556,7 +561,7 @@ class InteractionCoordinator:
             ):
                 self.set_manipulation_gripper(request.group_id, request.payload["value"])
         if request.action in {"execute", "reset_joints", "prepare_shutdown", "cancel"}:
-            self._pending_arm_motion.discard(request.request_id)
+            self._pending_arm_motion.pop(request.request_id, None)
             if result.get("status") in {"uncertain", "fault"} or (
                 request.action == "cancel"
                 and result.get("status")
@@ -567,6 +572,16 @@ class InteractionCoordinator:
                 self._arm_native_busy = True
             self._update_manipulation_busy(previous_busy)
 
+    def _retire_arm_motion(self, epoch: str, revision: int) -> None:
+        self._pending_arm_motion = {
+            request_id: admission
+            for request_id, admission in self._pending_arm_motion.items()
+            if admission[0] != epoch or admission[1] > revision
+        }
+        prior = self._arm_retired_motion
+        if epoch == self.epoch and (prior is None or prior[0] != epoch or prior[1] < revision):
+            self._arm_retired_motion = (epoch, revision)
+
     def _update_manipulation_busy(self, previous: bool) -> None:
         if previous != self.motion_busy:
             self._revision += 1
@@ -574,20 +589,22 @@ class InteractionCoordinator:
     def begin_manipulation_motion(self, request_id: str) -> None:
         if request_id in self._pending_arm_motion:
             return
-        previous_busy = self.motion_busy
-        self._pending_arm_motion.add(request_id)
         # A released lease is revoked through its last revision. Reserve a new
         # admission even if native busy facts have not changed since release.
         self._revision += 1
-        self._update_manipulation_busy(previous_busy)
+        self._pending_arm_motion[request_id] = (self.epoch, self._revision)
 
     def manipulation_motion_pending(self, request_id: str) -> bool:
         return request_id in self._pending_arm_motion
 
-    def request_manipulation_stop(self) -> None:
-        previous_busy = self.motion_busy
-        self._arm_stop_pending = True
-        self._update_manipulation_busy(previous_busy)
+    @property
+    def manipulation_stop_pending(self) -> bool:
+        return self._arm_stop_pending is not None
+
+    def request_manipulation_stop(self) -> int:
+        self._revision += 1
+        self._arm_stop_pending = (self.epoch, self._revision)
+        return self._revision
 
     def reserve_manipulation_admission(self) -> int:
         # A new command for a released target must follow its lease tombstone

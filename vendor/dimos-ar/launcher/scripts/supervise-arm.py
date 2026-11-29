@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 import json
 import os
 import signal
@@ -11,6 +12,10 @@ import time
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
+
+
+def lifecycle(message: str) -> None:
+    print(f"Arm supervisor {datetime.now(UTC).isoformat()} pid={os.getpid()} {message}", flush=True)
 
 
 async def prepare_shutdown() -> None:
@@ -62,29 +67,20 @@ async def prepare_shutdown() -> None:
                             arm = message
                         if hello and state and arm and not sent:
                             if arm.get("stopped"):
-                                print(
-                                    "Shutdown: E-stop active; zero-pose motion skipped.",
-                                    flush=True,
-                                )
+                                lifecycle("parking skipped: E-stop active")
                                 return
                             if (
                                 state.get("mode") != "manual"
                                 or state.get("authority") is not None
                                 or state.get("motion_busy")
                             ):
-                                print(
-                                    "Shutdown: robot busy; zero-pose motion skipped.",
-                                    flush=True,
-                                )
+                                lifecycle("parking skipped: motion or controls active")
                                 return
                             groups = arm.get("groups") or []
                             if not groups:
                                 continue
                             sent = True
-                            print(
-                                "Shutdown: returning arm to zero (maximum 60 seconds)…",
-                                flush=True,
-                            )
+                            lifecycle("parking started (maximum 60 seconds)")
                             await ws.send(
                                 json.dumps(
                                     {
@@ -98,18 +94,16 @@ async def prepare_shutdown() -> None:
                                 )
                             )
                         if sent and message.get("request_id") == "shutdown-zero":
-                            print(
-                                "Shutdown zero result: "
-                                + str(message.get("message") or message.get("status")),
-                                flush=True,
+                            lifecycle(
+                                f"parking result status={message.get('status')!r} "
+                                f"quiescent={message.get('quiescent') is True} "
+                                f"message={message.get('message')!r}"
                             )
                             return
     except (OSError, TimeoutError, ValueError, TypeError, KeyError, ConnectionClosed) as exc:
-        print(
-            f"Shutdown: zero pose not confirmed ({type(exc).__name__}: "
-            f"{str(exc) or 'no parking response within 60 seconds'}); "
-            "proceeding with requested shutdown.",
-            flush=True,
+        lifecycle(
+            f"parking unconfirmed: {type(exc).__name__}: "
+            f"{str(exc) or 'no parking response within 60 seconds'}."
         )
     finally:
         if bulk_task is not None:
@@ -131,8 +125,14 @@ async def main(command: list[str]) -> int:
             print(f"Idle sleep inhibition unavailable: {exc}", file=sys.stderr, flush=True)
     requested = asyncio.Event()
     loop = asyncio.get_running_loop()
+
+    def request_stop(sig: signal.Signals) -> None:
+        lifecycle(f"shutdown requested signal={sig.name} child={child.pid}")
+        requested.set()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, requested.set)
+        loop.add_signal_handler(sig, request_stop, sig)
+    lifecycle(f"started child={child.pid}")
     exited = asyncio.create_task(child.wait())
     stopping = asyncio.create_task(requested.wait())
     await asyncio.wait({exited, stopping}, return_when=asyncio.FIRST_COMPLETED)
@@ -142,24 +142,24 @@ async def main(command: list[str]) -> int:
         if child.returncode is not None:
             parking.cancel()
             await asyncio.gather(parking, return_exceptions=True)
-            stopping.cancel()
-            return child.returncode or 0
-        try:
-            await parking
-        finally:
+        else:
             try:
-                os.killpg(child.pid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(asyncio.shield(exited), 60)
-            except TimeoutError:
-                print(
-                    "dimOS shutdown timed out; terminating its process group.", flush=True
-                )
-                os.killpg(child.pid, signal.SIGKILL)
-                await exited
+                await parking
+            finally:
+                try:
+                    lifecycle(f"sending SIGINT to child={child.pid}")
+                    os.killpg(child.pid, signal.SIGINT)
+                except ProcessLookupError:
+                    pass
+                try:
+                    grace = float(os.environ.get("DIMOS_STOP_GRACE_SECONDS", "60"))
+                    await asyncio.wait_for(asyncio.shield(exited), grace)
+                except TimeoutError:
+                    lifecycle(f"child={child.pid} shutdown timed out; sending SIGKILL")
+                    os.killpg(child.pid, signal.SIGKILL)
+                    await exited
     stopping.cancel()
+    lifecycle(f"child={child.pid} exited returncode={child.returncode} requested={requested.is_set()}")
     return child.returncode or 0
 
 

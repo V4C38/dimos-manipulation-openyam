@@ -41,6 +41,7 @@ WORKER_ACTIONS = frozenset(
         "plan_grasp_transit",
         "plan_absolute_cartesian",
         "evaluate_grasp_contact",
+        "check_configuration",
     }
 )
 
@@ -272,7 +273,9 @@ def main(fd: int, *, advisory: bool = False) -> None:
                     active_overlay = overlay
                     previous_scene = scene
                 world.sync_from_joint_state(feedback)
-                if action == "evaluate":
+                if action == "check_configuration":
+                    result = world.check_config_collision_free(feedback)
+                elif action == "evaluate":
                     group, pose = args
                     context = kwargs.pop("seed_context", None)
                     if context != previous_context:

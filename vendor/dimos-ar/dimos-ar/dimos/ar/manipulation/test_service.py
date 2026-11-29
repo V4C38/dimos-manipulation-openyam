@@ -498,6 +498,25 @@ async def test_only_explicit_quiescence_suppresses_teardown_stop(result, quiesce
 
 
 @pytest.mark.asyncio
+async def test_rejected_parking_does_not_quiesce_service():
+    from unittest.mock import Mock
+
+    messages = []
+    runtime = Mock()
+    runtime.ar_manipulation_command.return_value = {"status": "completed"}
+    service = ManipulationService(runtime, lambda _, message: messages.append(message), lambda _: None)
+    service.connect("supervisor")
+    service._pending.add(("supervisor", "prepare_shutdown"))
+    service.submit(ManipulationRequest("parking", "prepare_shutdown", "arm", {}), "supervisor")
+    assert "server busy" in messages[-1] and not service._quiescing
+    service._pending.clear()
+    service.submit(ManipulationRequest("reset", "reset_joints", "arm", {}), "supervisor")
+    await asyncio.gather(*service._tasks)
+    assert runtime.ar_manipulation_command.call_args.args[1]["action"] == "reset_joints"
+    await service.close()
+
+
+@pytest.mark.asyncio
 async def test_emergency_stop_uses_the_service_task_owner():
     from unittest.mock import Mock
 

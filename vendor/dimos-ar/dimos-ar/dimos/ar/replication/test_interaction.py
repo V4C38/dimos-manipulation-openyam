@@ -468,11 +468,38 @@ def test_unconfirmed_motion_cannot_be_cleared_by_idle_feedback(fixture):
     owner.observe_manipulation_snapshot({"available": True, "execution": "idle"})
     assert owner.motion_busy
     assert acquire(owner).status == "busy"
-    owner.request_manipulation_stop()
+    stop_revision = owner.request_manipulation_stop()
     owner.observe_manipulation_snapshot({"available": True, "execution": "idle",
-                                         "stopped": True, "stop_confirmed": True})
+                                         "stopped": True, "stop_confirmed": True,
+                                         "confirmed_estop": (owner.epoch, stop_revision)})
     assert not owner.motion_busy
     assert acquire(owner, identity="after-stop").status == "accepted"
+
+
+@pytest.mark.parametrize("action", ["execute", "reset_joints"])
+def test_confirmed_estop_retires_only_old_admissions_and_late_results(fixture, action):
+    from dimos.ar.manipulation.protocol import ManipulationRequest
+
+    owner, _ = fixture
+    owner.begin_manipulation_motion("old")
+    old = ManipulationRequest("old", action, "arm", {
+        "authority_epoch": owner.epoch, "authority_revision": owner.revision,
+    })
+    prior_stop = owner.request_manipulation_stop()
+    stop = owner.request_manipulation_stop()
+    snapshot = {"available": True, "execution": "idle", "stopped": True, "stop_confirmed": True}
+    owner.observe_manipulation_snapshot({**snapshot, "confirmed_estop": (owner.epoch, prior_stop)})
+    assert owner.manipulation_stop_pending and owner.manipulation_motion_pending("old")
+    owner.begin_manipulation_motion("new")
+    owner.observe_manipulation_snapshot({**snapshot, "confirmed_estop": (owner.epoch, stop)})
+    assert not owner.manipulation_stop_pending and not owner.manipulation_motion_pending("old")
+    assert owner.manipulation_motion_pending("new")
+    owner.observe_manipulation_result(old, {"status": "accepted"})
+    assert owner.manipulation_motion_pending("new")
+    owner.observe_manipulation_result(ManipulationRequest("new", "reset_joints", "arm", {
+        "authority_epoch": owner.epoch, "authority_revision": owner.revision,
+    }), {"status": "completed"})
+    assert not owner.motion_busy
 
 
 def test_cancel_fence_advances_even_without_a_remaining_draft(fixture):

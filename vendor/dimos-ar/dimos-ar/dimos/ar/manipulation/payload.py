@@ -8,6 +8,8 @@ import pickle
 from typing import Any
 import xml.etree.ElementTree as ET
 
+from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+from dimos.msgs.geometry_msgs.Vector3 import Vector3
 from dimos.robot.assets.model import RobotModel
 
 _PAYLOAD_LINK = "observed_payload_box"
@@ -75,6 +77,15 @@ def retreat_contact_scene(scene: bytes, name: str, contacts: tuple[str, ...]) ->
         [replace(obstacle, touch_links=contacts) if obstacle.name == name else obstacle
          for obstacle in obstacles], None,
     ), protocol=5)
+
+
+def extend_released_retreat(target: PoseStamped) -> PoseStamped:
+    """Give a checked release retreat up to the transit tracking allowance."""
+    return PoseStamped(
+        frame_id=target.frame_id,
+        position=target.position + target.orientation.rotate_vector(Vector3(0, 0, 0.025)),
+        orientation=target.orientation,
+    )
 
 
 @dataclass(frozen=True)

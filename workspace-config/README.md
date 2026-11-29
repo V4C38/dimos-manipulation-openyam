@@ -102,6 +102,12 @@ The folded zero-joint `home_joints` match Git HEAD's power-off-safe resting pose
   conservatively against the scene, while intended finger/object contact is allowed.
   Within valid grasps, ranking favors up to 12 mm of modeled bench clearance
   to leave room for tracking error at contact.
+- `grasp_quality.apple_tracking_samples` stores world translation in metres
+  and tool rotation vectors in degrees for apple contact ranking. The current
+  entries represent 75% of the five measured insertion residuals in the
+  29 November 2026 100 mm batch. Preview and execution rank up to 12 nominally
+  checked fitted poses and keep three alternatives. The sampled offsets
+  influence ranking only. Execution verifies the attained grasp before closing.
 - WebXR preview and pickup retry the same proposals with the September bench
   approach policy if the strict filter retains nothing at either standoff. The
   fallback accepts top (0–45°) and lateral (60–90°) approaches and ranks lateral
@@ -146,10 +152,14 @@ The folded zero-joint `home_joints` match Git HEAD's power-off-safe resting pose
   the object-fit, capture, opposing-contact, approach-direction, palm, scene,
   and table-clearance gates again. This is checked at the measured pose, and
   the measured pose becomes the lift origin. `CONTACT_NOT_SUPPORTED` means this
-  recheck failed and the jaws were kept open. This does not correct the underlying
-  encoder tracking error, whose joint positions, velocities and efforts are now
-  included in tracking logs. Close-command/readback events distinguish a skipped
-  close from a gripper actuation failure.
+  recheck failed and the jaws were kept open. The stationary check can use
+  the calibrated 93.9 mm jaw opening when a pose exceeds the padded approach
+  aperture. A fitted apple closes there when both pads can make contact and
+  the physical jaw sweep is clear. A one-sided miss of the physical opening
+  can try one checked open-jaw adjustment of up to 14 mm from a clear attained
+  start. The arm verifies contact again after the adjustment.
+  Close-command and readback events distinguish a skipped close from a
+  gripper actuation failure.
 - Confirmed empty closes can retry after retreating to the absolute pregrasp and
   clearing the camera view. New frames and an unambiguous nearby object match are
   required. Failed poses are excluded relative to the latest object centroid.
@@ -393,3 +403,10 @@ shared 3° command margin. For this committed profile it is
 `[0, 0.05235988, 0.05235988, 0, 0, 0]` radians in joint order 1–6.
 The home, retry-home, reset and parking paths use this command envelope; this
 computed value is configuration evidence, not a hardware arrival measurement.
+
+Measured task and released manual-follow arrival allow up to 25 mm and 8° when
+fresh encoder feedback is stationary. Placement uses the attained payload
+transform and permits ordinary lateral tracking error while requiring the
+payload center to stay within 10 mm of its planned release height. IK endpoint
+precision, checked trajectory admission, collision clearance, home support,
+and motor protection use their separate existing checks.

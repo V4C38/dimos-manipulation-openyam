@@ -27,6 +27,8 @@ logger = setup_logger()
 _TASK_ENDPOINT_HOLD_GRACE_S = 1.5
 _TASK_ENDPOINT_SAMPLE_INTERVAL_S = 0.4
 _TASK_ENDPOINT_SAMPLE_MAX_GAP_S = 0.05
+_TASK_STATIONARY_ENDPOINT_RADIUS_M = 0.025
+_TASK_STATIONARY_ENDPOINT_ANGLE_RAD = math.radians(8)
 
 
 class EndpointSamplesUnavailableError(RuntimeError):
@@ -53,8 +55,11 @@ def _stationary_endpoint_failure(
         invalid = None
         if joints.ts <= after or not measurement_is_fresh(joints.ts, now, feedback_max_age_s):
             invalid = "sample outside feedback window"
-        elif not (distance <= 0.012 and angle <= math.radians(3)):
-            invalid = "sample outside tight pose"
+        elif not (
+            distance <= _TASK_STATIONARY_ENDPOINT_RADIUS_M
+            and angle <= _TASK_STATIONARY_ENDPOINT_ANGLE_RAD
+        ):
+            invalid = "sample outside endpoint range"
         elif not (
             joints.name and len(joints.name) == len(joints.position) == len(joints.velocity)
             and all(math.isfinite(value) for value in (*joints.position, *joints.velocity))
@@ -419,15 +424,15 @@ class ManipulationOperation:
                         and hold_age >= _TASK_ENDPOINT_HOLD_GRACE_S
                     )
                     stationary_endpoint = False
-                    tight_pose = (
-                        distance is not None and distance <= 0.012
-                        and angle is not None and angle <= math.radians(3)
+                    within_endpoint_range = (
+                        distance is not None and distance <= _TASK_STATIONARY_ENDPOINT_RADIUS_M
+                        and angle is not None and angle <= _TASK_STATIONARY_ENDPOINT_ANGLE_RAD
                     )
                     if (
                         not stopped and not near_pose_fallback and pose_settled
                         and hold_age is not None and hold_age >= _TASK_ENDPOINT_SAMPLE_INTERVAL_S
                         and operation.group is not None and target is not None
-                        and tight_pose
+                        and within_endpoint_range
                         and task_endpoint_samples is not None
                     ):
                         wall_now = time.time()
@@ -449,8 +454,11 @@ class ManipulationOperation:
                         if failure is not None:
                             operation.stationary_failure = failure
                         near_pose_fallback = stationary_endpoint
-                    elif not near_pose_fallback and hold_age is not None and pose_settled and not tight_pose:
-                        operation.stationary_failure = "endpoint outside tight pose"
+                    elif (
+                        not near_pose_fallback and hold_age is not None
+                        and pose_settled and not within_endpoint_range
+                    ):
+                        operation.stationary_failure = "endpoint outside range"
                     if stopped or (not near_pose_fallback and not task_timed_out):
                         return False
                     receipt = backend.cancel()
@@ -672,7 +680,7 @@ class FollowingTail:
         pose = getattr(observation, "end_effector_pose", None)
         if pose is not None and self.target_pose is not None:
             distance, angle = pose_error(pose, self.target_pose)
-            close = distance <= 0.01 and angle <= math.radians(3)
+            close = distance <= 0.025 and angle <= math.radians(8)
             error = (distance, angle)
         else:
             delta = max(
