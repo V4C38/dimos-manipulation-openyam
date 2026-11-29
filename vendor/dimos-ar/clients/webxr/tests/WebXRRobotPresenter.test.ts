@@ -126,8 +126,8 @@ describe("robot presentation", () => {
     expect(label.scale.x).toBe(1);
     robot.feedback({ tone: "success", activity: "Idle" });
     expect(label.children).toHaveLength(4);
-    robot.feedback({ tone: "success", activity: "Thinking" });
-    expect((label.children[2] as { text?: string }).text).toBe("Thinking");
+    robot.feedback({ tone: "success", activity: "Planning" });
+    expect((label.children[2] as { text?: string }).text).toBe("Planning");
     expect((label.children[2] as unknown as { fontSize: number }).fontSize).toBeGreaterThan((label.children[1] as unknown as { fontSize: number }).fontSize);
     const axes = [
       { direction: [0, 0, -1], color: 0xff0000 },
@@ -349,6 +349,6 @@ it("presents Stopped on the navigation robot while shared E-stop is latched", ()
   expect(robot.object.userData.activity).toBe("Stopped");
   current.state!.safety!.stopped = false;
   showAligned(robot, current);
-  expect(robot.object.userData.activity).toBe("Following Path");
+  expect(robot.object.userData.activity).toBe("Executing");
   robot.dispose();
 });

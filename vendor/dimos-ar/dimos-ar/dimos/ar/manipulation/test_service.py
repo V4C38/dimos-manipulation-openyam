@@ -21,6 +21,46 @@ def shared_frame(position=(10.0, 20.0, 0.0), yaw=90.0):
     return FrameSnapshot("vps:room", "odom", 1, frozen_matrix(transform), frozen_matrix(np.eye(4)))
 
 
+@pytest.mark.asyncio
+async def test_agent_waiter_returns_native_result_and_keeps_existing_wire_receipt():
+    entered, release, reported, wire = threading.Event(), threading.Event(), [], []
+
+    class Native:
+        def ar_manipulation_disconnect(self, client_id):
+            pass
+
+        def ar_manipulation_stop(self, *args):
+            pass
+
+        def ar_manipulation_command(self, client_id, request):
+            assert client_id == "wearer" and request["action"] == "reset_joints"
+            entered.set()
+            assert release.wait(2)
+            return {"status": "completed", "message": "Arm reset"}
+
+    service = ManipulationService(
+        Native(), lambda client, payload: wire.append((client, json.loads(payload))),
+        lambda _: None, on_result=lambda request, result: reported.append((request, result)),
+    )
+    request = ManipulationRequest("reset", "reset_joints", "arm", {"speed_scale": 0.5})
+    assert (await service.submit_and_wait(request, "wearer"))["status"] == "rejected"
+    service.connect("wearer")
+    task = asyncio.create_task(service.submit_and_wait(request, "wearer"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        assert not task.done()
+        release.set()
+        assert (await task)["message"] == "Arm reset"
+        assert reported[0][0] == request
+        assert wire[0][1]["request_id"] == "reset"
+        assert wire[0][1]["message"] == "Arm reset"
+        assert not service._command_receipts
+    finally:
+        release.set()
+        service.disconnect("wearer")
+        await service.close()
+
+
 def test_manipulation_projection_covers_global_poses_without_changing_native_assets():
     from copy import deepcopy
 

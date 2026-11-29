@@ -51,6 +51,32 @@ describe("manipulation shared authority", () => {
     expect(f.core.snapshot()).toMatchObject({ sharedDraft: true, blocked: false, canExecute: false });
     expect(f.sent).toEqual([]);
   });
+  it("retires the displayed draft when selecting and unselecting without hiding newer revisions", () => {
+    const f = fixture();
+    const publish = (revision: number, z: number) => {
+      f.state.targets = [{ ...pose(z), domain: "manipulation", group_id: "arm",
+        revision, phase: "draft", sample_ts: 100, sequence: revision }];
+      f.state.revision++;
+      f.collaboration.apply({ ...f.state });
+      f.tick();
+    };
+
+    publish(1, .3);
+    expect(f.core.target).toEqual(pose(.3));
+    f.core.setSelected(true);
+    f.tick();
+    expect(f.core.target).toBeNull();
+
+    publish(2, .4);
+    expect(f.core.target).toEqual(pose(.4));
+    f.core.setSelected(false);
+    f.tick();
+    expect(f.core.target).toBeNull();
+
+    publish(3, .5);
+    expect(f.core.target).toEqual(pose(.5));
+    expect(f.native()).toEqual([]);
+  });
   it.each(["before", "after"])("ignores a native following tail arriving %s a newer planning acquisition", arrival => {
     const f = fixture();
     const tail = { generation: 1, group_id: "arm", status: "finishing" as const, target_revision: 1, ...pose(.2), joints: { j: .2 } };
@@ -420,7 +446,7 @@ it.each(["reply", "snapshot"])("plans only after both halves of the release ackn
   if (first === "reply") reply();
   else f.collaboration.apply(state);
   f.tick(); f.tick();
-  expect(f.core.snapshot().activity).toBe("Waiting for target release");
+  expect(f.core.snapshot().activity).toBe("Planning");
   expect(f.sent.filter(c => c.type === "interaction_request" && c.action === "acquire")).toHaveLength(1);
   expect(f.native().filter(c => c.action === "plan" || c.action === "execute")).toEqual([]);
   if (first === "reply") f.collaboration.apply(state);

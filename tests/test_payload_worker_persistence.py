@@ -1,5 +1,6 @@
 """A completed macro task cannot drop attachment geometry from later manual plans."""
 
+import pickle
 import threading
 import time
 from types import SimpleNamespace
@@ -32,29 +33,37 @@ def test_manual_checked_worker_retains_payload_after_task_retirement(monkeypatch
         config=WorkerConfig(model=RobotModelConfig(model=model, joint_names=["arm"])),
         clear_planned_path=Mock(),
         _control_coordinator=Mock(),
-        _world_monitor=SimpleNamespace(world=SimpleNamespace(get_obstacles=lambda: [])),
-        _command_lock=threading.Lock(),
+        _world_monitor=SimpleNamespace(world=SimpleNamespace(get_obstacles=list)),
+        _command_lock=threading.RLock(),
         _begin=Mock(return_value=1),
         _finish=Mock(return_value=True),
     )
     adapter = DimOSManipulationAdapter(module)
     runtime = ManipulationRuntime(adapter)
-    context = TaskContext("task", 1, "actor", "arm", "epoch", time.monotonic() + 10)
-    runtime.reserve_task(context)
-    payload = PayloadBox("object", 3, "tcp", (0.04, 0.04, 0.08), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
-    runtime.task_command(context, "set_payload", {"payload": payload})
-    runtime.retire_task(context)
     worker = Mock(closed=False)
     worker.call.return_value = PlanResult(
         PlanStatus.SUCCEEDED, plan=SimpleNamespace(plan_id="manual")
     )
     factory = Mock(return_value=worker)
     monkeypatch.setattr("dimos.ar.manipulation.adapter.PlanningWorker", factory)
-    result = adapter.plan_to_poses({"arm": PoseStamped()}, speed_scale=1.0)
-    assert result.succeeded
+    poses = {"arm": PoseStamped()}
+    assert adapter.plan_to_poses(poses, speed_scale=1.0).succeeded
+
+    context = TaskContext("task", 1, "actor", "arm", "epoch", time.monotonic() + 10)
+    runtime.reserve_task(context)
+    payload = PayloadBox("object", 3, "tcp", (0.04, 0.04, 0.08), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    runtime.task_command(context, "set_payload", {"payload": payload})
+    runtime.retire_task(context)
     assert runtime.tasks.current is None
-    worker_config = factory.call_args.args[0]
-    assert "observed_payload_box" in worker_config.model.model.load().xml
-    assert "observed_payload_box" not in module.config.model.model.load().xml
     assert adapter.payload is payload
-    assert worker.call.call_args.args[0] == "plan_to_poses"
+    assert adapter.plan_to_poses(poses, speed_scale=1.0).succeeded
+
+    # The same startup config serves each call. The worker selects the exact
+    # baked model from the payload supplied by the authoritative snapshot.
+    factory.assert_called_once_with(module.config, advisory=False)
+    worker.close.assert_not_called()
+    before, after = worker.call.call_args_list
+    assert before.args[0] == after.args[0] == "plan_to_poses"
+    assert pickle.loads(before.kwargs["scene"]) == ([], None)
+    assert pickle.loads(after.kwargs["scene"]) == ([], payload)
+    assert "planning_model" not in after.kwargs

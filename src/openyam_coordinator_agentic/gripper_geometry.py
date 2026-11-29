@@ -1,5 +1,6 @@
 """Collision geometry in TCP coordinates for grasp and insertion filtering."""
 
+from functools import lru_cache
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -7,7 +8,14 @@ import numpy as np
 from scipy.spatial import ConvexHull, cKDTree
 import trimesh
 
-from openyam_coordinator_agentic.collision_model import origin_matrix
+from openyam_coordinator_agentic.collision_model import STROKE_M, origin_matrix
+
+_SHELL_HEIGHT = np.linspace(-1, 1, 1900)
+_SHELL_AZIMUTH = np.arange(len(_SHELL_HEIGHT)) * np.pi * (3 - np.sqrt(5))
+_SHELL_RADIUS = np.sqrt(1 - _SHELL_HEIGHT**2)
+_ELLIPSOID_SHELL = np.column_stack(
+    (_SHELL_RADIUS * np.cos(_SHELL_AZIMUTH), _SHELL_RADIUS * np.sin(_SHELL_AZIMUTH), _SHELL_HEIGHT)
+)
 
 
 class GripperGeometry:
@@ -20,47 +28,64 @@ class GripperGeometry:
         self.gripper_from_tcp = origin_matrix(tip_joint.find("origin"))
         tcp_from_gripper = np.linalg.inv(self.gripper_from_tcp)
 
-        def mesh_vertices(element: ET.Element) -> np.ndarray:
+        def mesh_in_tcp(element: ET.Element) -> trimesh.Trimesh:
             mesh = element.find("geometry/mesh")
             path = Path(mesh.get("filename"))
             if not path.is_absolute():
                 path = model_path.parent / path
-            vertices = np.asarray(trimesh.load(path, force="mesh").vertices)
-            vertices = vertices * np.fromstring(mesh.get("scale", "1 1 1"), sep=" ")
+            cad = trimesh.load(path, force="mesh")
+            vertices = np.asarray(cad.vertices) * np.fromstring(mesh.get("scale", "1 1 1"), sep=" ")
             transform = tcp_from_gripper @ origin_matrix(element.find("origin"))
-            return vertices @ transform[:3, :3].T + transform[:3, 3]
+            cad.vertices = vertices @ transform[:3, :3].T + transform[:3, 3]
+            return cad
+
+        self._bounds: dict[str, tuple[np.ndarray, float, np.ndarray, np.ndarray]] = {}
+
+        def convex_part(name: str, vertices: np.ndarray) -> tuple[str, np.ndarray, np.ndarray]:
+            hull = ConvexHull(vertices)
+            surface = vertices[hull.vertices]
+            center = surface.mean(axis=0)
+            self._bounds[name] = (
+                center, float(np.linalg.norm(surface - center, axis=1).max()),
+                surface.min(axis=0), surface.max(axis=0),
+            )
+            return name, surface, hull.equations
 
         # Manufacturer jaw meshes describe actual contact. The collision sweeps
-        # deliberately extend farther and are used only for clearance.
+        # deliberately extend farther during approach and retreat.
         self._physical_fingers: dict[str, np.ndarray] = {}
+        self._stationary_parts: list[tuple[str, np.ndarray, np.ndarray]] = []
         for visual in gripper_link.findall("visual"):
             mesh = visual.find("geometry/mesh")
             if mesh is None:
                 continue
             name = Path(mesh.get("filename")).stem
             if name in {"tip_left", "tip_right"}:
-                self._physical_fingers[name] = mesh_vertices(visual)
+                cad = mesh_in_tcp(visual)
+                self._physical_fingers[name] = np.asarray(cad.vertices)
+                inward = STROKE_M if name == "tip_left" else -STROKE_M
+                for index, component in enumerate(cad.split(only_watertight=False)):
+                    opened = np.asarray(component.vertices)
+                    # Convexity covers every intermediate displacement of the
+                    # complete connected component, including early contact.
+                    sweep = np.vstack((opened, opened + [0, inward, 0]))
+                    self._stationary_parts.append(convex_part(f"{name}_physical_{index}", sweep))
         if self._physical_fingers.keys() != {"tip_left", "tip_right"}:
             raise ValueError("OpenYAM manufacturer finger meshes are missing")
 
         self.parts: list[tuple[str, np.ndarray, np.ndarray]] = []
-        self._bounds: dict[str, tuple[np.ndarray, float, np.ndarray, np.ndarray]] = {}
+        housing = False
         for collision in gripper_link.findall("collision"):
-            vertices = mesh_vertices(collision)
-            hull = ConvexHull(vertices)
             name = collision.get("name", "")
-            vertices = vertices[hull.vertices]
-            center = vertices.mean(axis=0)
-            self._bounds[name] = (
-                center,
-                float(np.linalg.norm(vertices - center, axis=1).max()),
-                vertices.min(axis=0),
-                vertices.max(axis=0),
-            )
-            self.parts.append((name, vertices, hull.equations))
-        if not self.parts:
-            raise ValueError("Gripper collision geometry is missing")
+            part = convex_part(name, np.asarray(mesh_in_tcp(collision).vertices))
+            self.parts.append(part)
+            if name == "gripper_cad":
+                housing = True
+                self._stationary_parts.append(part)
+        if not housing:
+            raise ValueError("Gripper housing collision geometry is missing")
         self.vertices = np.concatenate([part[1] for part in self.parts])
+        self._stationary_vertices = np.concatenate([part[1] for part in self._stationary_parts])
 
     def validate_capture(self, gripper: dict, grasp_frame_to_tcp: list) -> None:
         grasp_from_gripper = np.asarray(grasp_frame_to_tcp) @ np.linalg.inv(self.gripper_from_tcp)
@@ -88,7 +113,13 @@ class GripperGeometry:
         self, name: str, planes: np.ndarray, points: np.ndarray, clearance: float
     ) -> bool:
         _, _, low, high = self._bounds[name]
-        points = points[np.all((points >= low - clearance) & (points <= high + clearance), axis=1)]
+        lower, upper = low - clearance, high + clearance
+        x, y, z = points.T
+        points = points[
+            (x >= lower[0]) & (x <= upper[0])
+            & (y >= lower[1]) & (y <= upper[1])
+            & (z >= lower[2]) & (z <= upper[2])
+        ]
         # A few separating planes reject most points in an elongated hull's
         # bounding box. Check those first, then verify every remaining plane.
         stride = max(1, len(planes) // 32)
@@ -97,19 +128,89 @@ class GripperGeometry:
             chunk = points[start : start + 128]
             distances = np.einsum("ij,kj->ik", chunk, broad[:, :3]) + broad[:, 3]
             chunk = chunk[np.all(distances <= clearance, axis=1)]
-            if not len(chunk):
-                continue
-            distances = np.einsum(
-                "ij,kj->ik", chunk, planes[:, :3]
-            ) + planes[:, 3]
-            if np.any(np.all(distances <= clearance, axis=1)):
-                return True
+            # One point inside all planes is sufficient. Check one before
+            # allocating the full point-by-plane distance matrix.
+            if len(chunk):
+                distances = np.einsum("j,kj->k", chunk[0], planes[:, :3]) + planes[:, 3]
+                if np.all(distances <= clearance):
+                    return True
+            for offset in range(1, len(chunk), 32):
+                distances = np.einsum(
+                    "ij,kj->ik", chunk[offset : offset + 32], planes[:, :3]
+                ) + planes[:, 3]
+                if np.any(np.all(distances <= clearance, axis=1)):
+                    return True
         return False
 
-    def support_clearance(self, tcp_pose: np.ndarray, support_z: float) -> float:
-        """Vertical separation of the lowest conservative sweep from the bench."""
-        lowest = (self.vertices @ tcp_pose[2, :3]).min() + tcp_pose[2, 3]
+    def support_clearance(
+        self, tcp_pose: np.ndarray, support_z: float, *, stationary_close: bool = False,
+    ) -> float:
+        """Vertical separation of the selected full-stroke cover from the bench."""
+        vertices = self._stationary_vertices if stationary_close else self.vertices
+        lowest = (vertices @ tcp_pose[2, :3]).min() + tcp_pose[2, 3]
         return float(lowest - support_z)
+
+    @lru_cache(maxsize=4)
+    def _finger_contact_hulls(
+        self, approach_distance: float,
+    ) -> tuple[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray], ...]:
+        parts = []
+        for name, vertices in self._physical_fingers.items():
+            distal = vertices[vertices[:, 2] < 0]
+            swept = np.vstack((vertices, vertices + [0, 0, approach_distance]))
+            parts.append((
+                1 if name == "tip_left" else -1,
+                ConvexHull(swept).equations,
+                ConvexHull(distal).equations,
+                distal.min(axis=0),
+                distal.max(axis=0),
+            ))
+        return tuple(parts)
+
+    def ellipsoid_finger_contact(
+        self, tcp_pose: np.ndarray, center: np.ndarray, radii: np.ndarray,
+        *, approach_distance: float, clearance: float, jaw_travel: float,
+    ) -> tuple[float, tuple[float, float]] | None:
+        """Certify open approach separation and estimate first contact at both distal pads."""
+        axes, position = tcp_pose[:3, :3], tcp_pose[:3, 3]
+        local_center = (center - position) @ axes
+        local_radii = radii[:, None] * axes
+        parts = self._finger_contact_hulls(approach_distance)
+        separation = []
+        for _, swept, _, _, _ in parts:
+            normals = swept[:, :3]
+            # A separating hull face proves clearance for the whole linear
+            # open-finger approach, including all points of the fitted shell.
+            supported = np.linalg.norm(normals @ local_radii.T, axis=1)
+            separation.append(float(np.max(normals @ local_center + swept[:, 3] - supported)))
+        margin = min(separation)
+        if margin < clearance:
+            return None
+
+        shell = _ELLIPSOID_SHELL @ local_radii + local_center
+        contacts = []
+        for inward, _, pad, minimum, maximum in parts:
+            low, high = minimum.copy(), maximum.copy()
+            if inward > 0:
+                high[1] += jaw_travel
+            else:
+                low[1] -= jaw_travel
+            points = shell[np.all((shell >= low) & (shell <= high), axis=1)]
+            if not len(points):
+                return None
+            rates = inward * pad[:, 1]
+            advance, withdraw = rates > 1e-8, rates < -1e-8
+            fixed = ~(advance | withdraw)
+            plane_errors = points @ pad[:, :3].T + pad[:, 3]
+            start = np.maximum(0, (plane_errors[:, advance] / rates[advance]).max(axis=1))
+            end = np.minimum(
+                jaw_travel, (plane_errors[:, withdraw] / rates[withdraw]).min(axis=1)
+            )
+            touches = (start <= end) & np.all(plane_errors[:, fixed] <= 0, axis=1)
+            if not np.any(touches):
+                return None
+            contacts.append(float(start[touches].min()))
+        return margin, (contacts[0], contacts[1])
 
     def obstruction(
         self,
@@ -122,17 +223,21 @@ class GripperGeometry:
         clearance: float,
         approach_distance: float,
         step: float = 0.005,
+        stationary_close: bool = False,
     ) -> str | None:
+        if stationary_close and approach_distance != 0:
+            raise ValueError("Stationary jaw clearance requires zero approach distance")
         rotation = tcp_pose[:3, :3]
         # A half-space covers the support plane under the object even where
         # object exclusion removed its depth pixels.
-        if self.support_clearance(tcp_pose, support_z) < clearance:
+        if self.support_clearance(tcp_pose, support_z, stationary_close=stationary_close) < clearance:
             return "support_plane_collision"
+        parts = self._stationary_parts if stationary_close else self.parts
         for distance in np.linspace(
             0, approach_distance, int(np.ceil(approach_distance / step)) + 1
         ):
             position = tcp_pose[:3, 3] + rotation[:, 2] * distance
-            for name, _, planes in self.parts:
+            for name, _, planes in parts:
                 center, radius, _, _ = self._bounds[name]
                 if scene_tree is not None:
                     indices = scene_tree.query_ball_point(

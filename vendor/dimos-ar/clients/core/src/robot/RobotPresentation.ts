@@ -26,7 +26,7 @@ export class RobotSelection {
   }
 }
 
-export type RobotActivityState = "Stopped" | "Idle" | "Following Path" | "Thinking" | "Responding" | "Listening";
+export type RobotActivityState = "Idle" | "Executing" | "Planning" | "Stopped";
 
 export type RobotMarkerApplyInput =
   | { mode: "hidden" }
@@ -58,16 +58,12 @@ export function deriveRobotMarkerApplyInput(input: {
   return { mode: "hidden" };
 }
 
-export function getRobotActivityState(view: ARModuleSessionState, voice?: { ttsPlaying: boolean; asrRunning: boolean }): RobotActivityState {
-  if (view.state?.safety?.stopped === true) return "Stopped";
-  if (view.nav !== null && view.nav.state === "following_path") {
-    return "Following Path";
-  }
-  if (view.state?.agent.idle === false) {
-    return "Thinking";
-  }
-  if (voice?.ttsPlaying) return "Responding";
-  if (voice?.asrRunning) return "Listening";
+export function getRobotActivityState(view: ARModuleSessionState, _voice?: { ttsPlaying: boolean; asrRunning: boolean }): RobotActivityState {
+  const arm = view.manipulation;
+  if (view.state?.safety?.stopped === true || arm?.stopped) return "Stopped";
+  if (view.nav?.state === "following_path" || arm?.execution === "executing" ||
+      arm?.operation || (arm?.following && !arm.following_at_target)) return "Executing";
+  if (arm?.execution === "planning") return "Planning";
   return "Idle";
 }
 

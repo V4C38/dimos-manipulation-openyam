@@ -58,7 +58,10 @@ def proposal(transform: np.ndarray, score: float) -> GraspCandidate:
     return GraspCandidate(Pose(stamped.position, stamped.orientation), score)
 
 
-def replay(workspace: Path, archive: Path, logs: list[Path], limit: int) -> dict:
+def replay(
+    workspace: Path, archive: Path, logs: list[Path], limit: int, *,
+    stationary_close: bool = False,
+) -> dict:
     config = load_workspace_config(workspace)
     quality = GraspQualityFilter(
         config.gripper.model_dump(), config.grasp_frame_to_tcp, config.grasp_quality,
@@ -102,6 +105,7 @@ def replay(workspace: Path, archive: Path, logs: list[Path], limit: int) -> dict
                     GraspCandidateArray(raw.header, [proposal(attained, score)]), cloud, scene,
                     support_z=config.bench_top_z_m, approach_distance=0.0,
                     historical_fallback=fallback,
+                    stationary_close=stationary_close,
                 )
                 cache[key] = (
                     "accepted" if survivors.candidates
@@ -138,6 +142,7 @@ def replay(workspace: Path, archive: Path, logs: list[Path], limit: int) -> dict
         "measured_errors": len(errors), "contacts": contacts, "aggregate": aggregate,
         "translation_median_mm": float(np.median(magnitudes_mm)),
         "proposal_rejections": report["rejected"],
+        "stationary_close": stationary_close,
     }
 
 
@@ -147,11 +152,18 @@ def main() -> None:
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--log", type=Path, action="append", required=True)
     parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument(
+        "--stationary-close", action="store_true",
+        help="Use the physical jaw sweep for attained contact checks",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("--limit must be positive")
-    result = replay(args.workspace, args.archive, args.log, args.limit)
+    result = replay(
+        args.workspace, args.archive, args.log, args.limit,
+        stationary_close=args.stationary_close,
+    )
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result["aggregate"], indent=2))
 

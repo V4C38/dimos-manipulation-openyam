@@ -2,12 +2,17 @@
 
 import pickle
 
+from dimos.ar.manipulation.module import ARManipulationModuleConfig
 from dimos.ar.manipulation.payload import (
     PayloadBox,
     configure_payload_collision_pairs,
+    install_preview_payload,
+    remove_preview_payload,
     retreat_contact_scene,
     split_finger_sweeps,
+    supports_preview_payload_overlay,
 )
+from dimos.ar.manipulation.planner_worker import PlanningWorker
 from dimos.manipulation.planning.groups.models import PlanningGroupDefinition
 from dimos.manipulation.planning.spec.config import RobotModelConfig
 from dimos.manipulation.planning.spec.enums import ObstacleType
@@ -124,3 +129,93 @@ def test_native_payload_environment_overlap_and_rotated_clearance():
         )
     )
     assert unloaded.check_config_collision_free(JointState(name=["arm"], position=[0.0]))
+
+
+def test_retained_execution_worker_matches_a_baked_payload_worker_then_releases():
+    base, _ = split_finger_sweeps(config())
+    settings = ARManipulationModuleConfig(model=base)
+    payload = PayloadBox(
+        "object", 1, "tcp", (0.16, 0.04, 0.04), (0.30, 0.0, 0.0), (0.0, 0.0, 0.0),
+    )
+    baked = settings.model_copy(update={"model": payload.model_config(base)})
+    wall = Obstacle(
+        name="wall",
+        obstacle_type=ObstacleType.BOX,
+        pose=PoseStamped(position=[0.37, 0.0, 0.0]),
+        dimensions=[0.01, 0.01, 0.01],
+    )
+    unloaded_scene = pickle.dumps(([wall], None), protocol=5)
+    carried_scene = pickle.dumps(([wall], payload), protocol=5)
+    retained = PlanningWorker(settings)
+    baseline = None
+    try:
+        baseline = PlanningWorker(baked)
+
+        def plan(worker, scene, start):
+            state = JointState(name=["arm"], position=[start])
+            target = JointState(name=["arm"], position=[start + 0.15])
+            return worker.call("plan_to_joints", state, {"arm": target}, scene=scene)
+
+        assert plan(retained, unloaded_scene, 0.0).succeeded
+        blocked = plan(retained, carried_scene, 0.0)
+        expected_blocked = plan(baseline, unloaded_scene, 0.0)
+        assert not blocked.succeeded and "collision" in blocked.message.lower()
+        assert blocked.status == expected_blocked.status
+        assert blocked.message == expected_blocked.message
+
+        carried = plan(retained, carried_scene, 1.0)
+        expected = plan(baseline, unloaded_scene, 1.0)
+        assert carried.succeeded and expected.succeeded
+        assert carried.plan.trajectory.joint_names == expected.plan.trajectory.joint_names
+        assert carried.plan.trajectory.points == expected.plan.trajectory.points
+        assert plan(retained, unloaded_scene, 0.0).succeeded
+        assert not plan(retained, carried_scene, 0.0).succeeded
+    finally:
+        retained.close()
+        if baseline is not None:
+            baseline.close()
+
+
+def test_advisory_payload_overlay_matches_baked_pairs_and_removes_retired_geometry():
+    unsplit = config()
+    base, _ = split_finger_sweeps(unsplit)
+    assert not supports_preview_payload_overlay(unsplit)
+    assert supports_preview_payload_overlay(base)
+    advisory = RoboPlanWorld()
+    advisory.load_model(prepare_robot_model(base))
+    advisory.finalize()
+    wall = Obstacle(
+        name="wall",
+        obstacle_type=ObstacleType.BOX,
+        pose=PoseStamped(position=[0.37, 0.0, 0.0]),
+        dimensions=[0.01, 0.01, 0.01],
+    )
+    assert advisory.add_obstacle(wall)
+    ctx = advisory.get_live_context()
+    states = [JointState(name=["arm"], position=[angle]) for angle in (0.0, 0.2, 0.8, 1.57)]
+
+    def clearance():
+        clear = []
+        for state in states:
+            advisory.set_joint_state(ctx, state)
+            clear.append(advisory.is_collision_free(ctx))
+        return clear
+
+    unloaded = clearance()
+    assert all(unloaded)
+    for offset in (0.30, 0.0):
+        payload = PayloadBox("object", 1, "tcp", (0.16, 0.04, 0.04), (offset, 0., 0.), (0., 0., 0.))
+        model = payload.model_config(base)
+        assert not supports_preview_payload_overlay(model)
+        baked = world(offset)
+        assert baked.add_obstacle(wall)
+        expected = [baked.check_config_collision_free(state) for state in states]
+        assert not expected[0]
+        if offset:
+            assert expected[-1]
+        else:
+            assert not any(expected)
+        install_preview_payload(advisory, payload, model)
+        assert clearance() == expected
+        remove_preview_payload(advisory)
+        assert clearance() == unloaded

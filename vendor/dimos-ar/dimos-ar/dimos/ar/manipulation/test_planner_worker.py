@@ -71,6 +71,25 @@ def test_scene_replacement_preserves_environment_obstacles_and_removes_retired_o
     assert not obstacles
 
 
+def test_partial_native_scene_update_retires_worker_before_another_request():
+    worker = object.__new__(PlanningWorker)
+    worker.channel, child = socket.socketpair()
+    worker.lock = threading.Lock()
+    worker._closed = False
+    worker.process = Mock()
+    try:
+        send(child, (None, "Advisory planning world retired: native pair update failed"))
+        with pytest.raises(RuntimeError, match="native pair update failed"):
+            worker.call("plan_to_poses", None)
+        assert worker.closed
+        worker.process.terminate.assert_called_once()
+        with pytest.raises(RuntimeError, match="retired"):
+            worker.call("plan_to_poses", None)
+    finally:
+        child.close()
+        worker.close()
+
+
 def test_changed_scene_retires_a_plan_before_execution():
     from types import SimpleNamespace
 
@@ -86,6 +105,136 @@ def test_changed_scene_retires_a_plan_before_execution():
     module.clear_planned_path.assert_called_once()
 
 
+@pytest.mark.parametrize("changed", [None, "start", "scene", "retired"])
+def test_prechecked_transit_can_only_adopt_matching_current_native_plan(changed):
+    import time
+    from types import SimpleNamespace
+
+    from dimos.ar.manipulation.adapter import DimOSManipulationAdapter
+    from dimos.ar.manipulation.protocol import ManipulationError
+    from dimos.manipulation.manipulation_spec import PlanResult, PlanStatus
+    from dimos.msgs.sensor_msgs.JointState import JointState
+
+    module = SimpleNamespace(
+        config=SimpleNamespace(feedback_max_age_s=0.5),
+        _command_lock=threading.RLock(),
+        _begin=Mock(return_value=1), _finish=Mock(return_value=True),
+        clear_planned_path=Mock(), execute=Mock(),
+    )
+    adapter = DimOSManipulationAdapter(module)
+    adapter.scene_snapshot = Mock(return_value=b"scene")
+    sample = JointState(name=["joint"], position=[0.0], ts=time.time())
+    adapter.feedback = sample
+
+    def result(plan_id):
+        trajectory = SimpleNamespace(
+            joint_names=["joint"], points=[SimpleNamespace(positions=[0.0])]
+        )
+        return PlanResult(
+            PlanStatus.SUCCEEDED, "", SimpleNamespace(plan_id=plan_id, trajectory=trajectory),
+        )
+
+    worker = Mock(closed=False)
+    worker.call.return_value = result("fallback")
+    adapter.worker = worker
+
+    def checked():
+        if changed == "start":
+            adapter.feedback = JointState(name=["joint"], position=[0.01], ts=time.time())
+        if changed == "retired":
+            adapter.clear_planned_path()
+        return result("checked"), sample, b"old" if changed == "scene" else b"scene"
+
+    if changed == "retired":
+        with pytest.raises(ManipulationError, match="retired"):
+            adapter._plan("plan_grasp_transit", {}, checked_transit=checked)
+        worker.call.assert_not_called()
+        return
+    plan = adapter._plan("plan_grasp_transit", {}, checked_transit=checked)
+    if changed:
+        assert plan.plan.plan_id == "fallback"
+        worker.call.assert_called_once()
+        return
+    assert plan.plan.plan_id == "checked"
+    worker.call.assert_not_called()
+    module._finish.assert_called_once_with(1, message="", plan=plan.plan)
+    adapter.feedback = JointState(name=["joint"], position=[0.01], ts=time.time())
+    with pytest.raises(ManipulationError, match="Arm moved since pregrasp"):
+        adapter.execute(blocking=False, plan_id="checked")
+    module.execute.assert_not_called()
+
+
+def test_payload_change_retires_inflight_plan_without_replacing_workers():
+    import pickle
+    from types import SimpleNamespace
+
+    from dimos.ar.manipulation.adapter import DimOSManipulationAdapter
+    from dimos.ar.manipulation.payload import PayloadBox
+    from dimos.ar.manipulation.protocol import ManipulationError
+    from dimos.manipulation.manipulation_module import ManipulationModule
+    from dimos.manipulation.manipulation_spec import PlanResult, PlanStatus
+    from dimos.robot.manipulators.openyam.config import make_openyam_model_config
+
+    module = ManipulationModule(model=make_openyam_model_config())
+    module._started = True
+    module._world_monitor = SimpleNamespace(
+        world=SimpleNamespace(get_obstacles=list), cancel_preview_animation=Mock()
+    )
+    adapter = DimOSManipulationAdapter(module)
+    entered, release = threading.Event(), threading.Event()
+    payload = PayloadBox("apple", 1, "tcp", (0.06, 0.05, 0.05), (0.0,) * 3, (0.0,) * 3)
+    requests, retired = [], []
+
+    def plan(action, feedback, targets, *, scene, **kwargs):
+        requests.append((action, pickle.loads(scene)[1]))
+        if len(requests) == 1:
+            entered.set()
+            assert release.wait(2)
+        return PlanResult(
+            PlanStatus.SUCCEEDED, "", SimpleNamespace(plan_id=f"native-{len(requests)}")
+        )
+
+    execution = Mock(closed=False)
+    execution.call.side_effect = plan
+    advisory = Mock(closed=False)
+    adapter.worker = execution
+    adapter.evaluation_worker = advisory
+
+    def plan_before_attachment():
+        try:
+            adapter.plan_to_joints({}, speed_scale=0.2)
+        except ManipulationError as error:
+            retired.append(str(error))
+
+    thread = threading.Thread(target=plan_before_attachment)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        adapter.replace_payload(payload)
+        release.set()
+        thread.join(2)
+        assert retired == ["Planning result retired"]
+        assert module._pending_plan is None
+
+        adapter._plan("plan_absolute_cartesian", object(), planning_group="arm")
+        assert module._pending_plan.plan_id == "native-2"
+        adapter.replace_payload(None)
+        with pytest.raises(ValueError, match="scene changed"):
+            adapter.execute(blocking=False, plan_id="native-2")
+        adapter.plan_to_poses({}, speed_scale=0.2)
+        assert module._pending_plan.plan_id == "native-3"
+        assert requests == [
+            ("plan_to_joints", None), ("plan_absolute_cartesian", payload), ("plan_to_poses", None),
+        ]
+        assert adapter.worker is execution and adapter.evaluation_worker is advisory
+        execution.close.assert_not_called()
+        advisory.close.assert_not_called()
+    finally:
+        release.set()
+        thread.join(2)
+        adapter.close_workers()
+
+
 def test_next_target_replaces_timed_out_transport_and_uses_the_current_scene(monkeypatch):
     from types import SimpleNamespace
 
@@ -98,7 +247,7 @@ def test_next_target_replaces_timed_out_transport_and_uses_the_current_scene(mon
         PlanStatus.SUCCEEDED, "new target checked", SimpleNamespace(plan_id="new-target-plan")
     )
 
-    def factory(config):
+    def factory(config, *, advisory):
         worker = object.__new__(PlanningWorker)
         worker.channel, child = socket.socketpair()
         worker.channel.settimeout(0.03 if not workers else 2)
@@ -177,7 +326,7 @@ def test_shutdown_during_replacement_startup_cannot_publish_or_resurrect_a_worke
     entered, release = threading.Event(), threading.Event()
     replacement = Mock(closed=False)
 
-    def factory(config):
+    def factory(config, *, advisory):
         entered.set()
         assert release.wait(2)
         return replacement
@@ -224,7 +373,7 @@ def test_concurrent_replacement_requests_share_one_worker_startup(monkeypatch, a
     entered, release = threading.Event(), threading.Event()
     replacement = Mock(closed=False)
 
-    def factory(config):
+    def factory(config, *, advisory):
         entered.set()
         assert release.wait(2)
         return replacement
@@ -273,7 +422,7 @@ def test_module_shutdown_closes_worker_owner_before_waiting_for_startup_thread(m
     entered, release = threading.Event(), threading.Event()
     replacement = Mock(closed=False)
 
-    def factory(config):
+    def factory(config, *, advisory):
         entered.set()
         assert release.wait(2)
         return replacement

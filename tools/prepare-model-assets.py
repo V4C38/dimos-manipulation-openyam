@@ -86,7 +86,9 @@ def main() -> None:
     roles = select_model_roles(profile.collision_model, OPENYAM)
     roles.hardware_model.load()  # Resolve meshes in the isolated source, without hardware.
     roles.gravity_model.load()
-    selected = profile.planning_model(model_config(profile.collision_model, robot="arm").model)
+    # Link-local legacy assets are shared across bench calibrations.
+    reference = profile.model_copy(update={"planning_joint_zero_offsets_rad": {}})
+    selected = reference.planning_model(model_config(profile.collision_model, robot="arm").model)
     asset = prepare_ar_model_asset(profile.collision_model, selected.load().xml)
     print(f"Hardware model: {source} @ {HARDWARE_REVISION}")
     print(f"WebXR legacy asset: {asset['asset_url']} ({asset['visual_signature']})")

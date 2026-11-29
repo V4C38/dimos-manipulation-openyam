@@ -280,8 +280,7 @@ it("deselection and speed changes retire pending execution targets", () => {
     trajectory: [{ time: 0, positions: [0] }],
     duration: 0,
   });
-  // The shared draft survives reselection; obsolete local execute intent does not.
-  expect(f.interaction.target).toEqual(pose);
+  expect(f.interaction.target).toBeNull();
   expect(f.sent.some((c) => c.action === "execute")).toBe(false);
   f.interaction.setSpeedScale(0.4);
   expect(f.interaction.speedScale).toBe(0.4);
@@ -541,7 +540,7 @@ it("keeps an infeasible following target grabbed, recovers, and finishes moving 
   });
   expect(f.interaction.dragging).toBe(true);
   expect(f.interaction.target).toEqual(pose);
-  expect(f.interaction.snapshot().activity).toBe("Joint limit");
+  expect(f.interaction.snapshot().activity).toBe("Executing");
   expect(f.interaction.rejection).not.toBeNull();
   f.interaction.aim({ ...pose, position: [0, 0, 0.2] });
   f.advance(0.2);
@@ -922,7 +921,7 @@ it("shows recorded observations while refusing all arm control actions", () => {
   f.view.manipulation.read_only = true;
   f.view.hello = { source: {kind: "recording", read_only: true, name: "arm.db"} };
   expect(f.interaction.snapshot().canManipulate).toBe(false);
-  expect(f.interaction.snapshot().activity).toBe("Recording");
+  expect(f.interaction.snapshot().activity).toBe("Idle");
   f.interaction.begin(); f.interaction.setSelected(true); f.interaction.execute(); f.advance(0); f.interaction.cancel();
   expect(f.sent).toEqual([]);
 });
@@ -975,10 +974,10 @@ it("uses fresh correlated following arrival without releasing a held grab", () =
   expect(f.interaction.dragging).toBe(true);
   expect(f.sent.some(c => c.action === "release")).toBe(false);
   f.view.manipulation.following_goal = { ...pose, position: [1, 0, 0] };
-  expect(f.interaction.snapshot().activity).toBe("Moving");
+  expect(f.interaction.snapshot().activity).toBe("Executing");
   f.view.manipulation.following_goal = pose;
   f.advance(1, false);
-  expect(f.interaction.snapshot().activity).not.toBe("Idle");
+  expect(f.interaction.snapshot().activity).toBe("Idle");
 });
 
 it("shows the executing state from observed arm feedback", () => {
@@ -1222,7 +1221,7 @@ it("retains recorded EOF observations without refreshing measurement age or acqu
   expect(f.interaction.feedbackFresh).toBe(false);
   expect(f.view.manipulation.observations.arm).toBe(observed);
   expect(observed.measured_at).toBe(100);
-  expect(f.interaction.snapshot()).toMatchObject({ activity: "Recording", fresh: false,
+  expect(f.interaction.snapshot()).toMatchObject({ activity: "Idle", fresh: false,
     canExecute: false, canManipulate: false, canReset: false, canResume: false });
   expect(f.interaction.begin()).toBe(false);
   f.interaction.setSpeedScale(.7); f.interaction.setGripper(1); f.interaction.execute();

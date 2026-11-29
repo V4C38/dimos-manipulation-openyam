@@ -58,6 +58,7 @@ class InteractionPorts:
     operation_stopped: Callable[[], bool] = lambda: False
     retire_navigation: Callable[[], object] = lambda: None
     commit_map: Callable[[NavigationMapTarget], SharedTarget | None] | None = None
+    prepare_placement: Callable[[str, SharedTarget], None] | None = None
 
 
 class InteractionController:
@@ -231,6 +232,15 @@ class InteractionController:
                 self._state.set_active_goal(None)
                 self.broadcast(force=True)
                 self._ports.broadcast_state()
+            if (
+                authority.kind == "object_placement" and reason == "released"
+                and authority.object_id is not None and self._ports.prepare_placement is not None
+            ):
+                target = self._state.target_for("object", authority.object_id)
+                if target is not None and self._state.staged_object(
+                    authority.object_id, target.revision, authority.client_id, self._state.epoch,
+                ) == target:
+                    self._ports.prepare_placement(authority.client_id, target)
 
     def handle_request(self, request: InteractionRequest, client_id: str) -> None:
         if self._closed:
@@ -643,6 +653,28 @@ class InteractionController:
         self, request: ManipulationRequest, result: dict[str, Any]
     ) -> None:
         self._state.observe_manipulation_result(request, result)
+
+    async def command_agent_arm(
+        self, request: ManipulationRequest, client_id: str,
+    ) -> dict[str, Any]:
+        service = self._ports.manipulation()
+        if self._closed or service is None or not service.has_client(client_id):
+            return {"status": "rejected", "message": "Arm control unavailable"}
+        self._state.poll()
+        self.drain_retirements()
+        if request.action != "cancel" and (
+            self.mode_task is not None
+            or self._native_mode_uncertain
+            or self._ports.operation_stopped()
+        ):
+            return {"status": "rejected", "message": "Arm control unavailable"}
+        admitted = admit_manipulation(
+            request, client_id, self._state, agent_turn=True,
+            following_retirement_pending=self.following_retirement_pending,
+        )
+        if not isinstance(admitted, ManipulationRequest):
+            return admitted
+        return await service.submit_and_wait(admitted, client_id)
 
     def handle_manipulation(
         self, request: ManipulationRequest, client_id: str, clock_offset: float

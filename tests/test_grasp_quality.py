@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from dimos.msgs.geometry_msgs.Pose import Pose
@@ -16,9 +17,170 @@ from dimos.msgs.manipulation_msgs.GraspCandidate import GraspCandidate
 from dimos.msgs.manipulation_msgs.GraspCandidateArray import GraspCandidateArray
 from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
 from dimos.msgs.std_msgs.Header import Header
-from openyam_coordinator_agentic.grasp_quality import GraspQualityConfig, GraspQualityFilter
+from openyam_coordinator_agentic.grasp_quality import (
+    APPLE_PREFERRED_BITE_DEPTH_M,
+    GraspQualityConfig,
+    GraspQualityFilter,
+    _closing_span_bounds,
+    fit_apple_shell,
+)
 from openyam_coordinator_agentic.gripper_geometry import GripperGeometry
 from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModule
+
+
+def test_apple_geometry_seed_keeps_measured_clearance_checks(monkeypatch):
+    workspace = Path(__file__).resolve().parents[1] / "workspace-config"
+    profile = json.loads((workspace / "openyam_bench.json").read_text())
+    geometry = GripperGeometry(workspace / "yam_collision.urdf")
+    quality = GraspQualityFilter(
+        profile["gripper"], profile["grasp_frame_to_tcp"],
+        GraspQualityConfig(**profile["grasp_quality"]), geometry,
+    )
+    height = np.linspace(-1, 1, 2300)
+    azimuth = np.arange(len(height)) * np.pi * (3 - np.sqrt(5))
+    radius = np.sqrt(1 - height**2)
+    shell = np.column_stack((radius * np.cos(azimuth), radius * np.sin(azimuth), height))
+    visible = shell[(shell @ [-0.495, 0.19, 0.81]) > 0.06]
+    points = visible * [0.043, 0.040, 0.035] + [0.010, -0.341, 0.015]
+    x, y = np.meshgrid(np.linspace(0.18, 0.29, 12), np.linspace(-0.35, -0.25, 12))
+    cloud = PointCloud2.from_numpy(points, "world", 4.0)
+    scene = PointCloud2.from_numpy(np.column_stack((x.ravel(), y.ravel(), np.full(x.size, -0.02))),
+                                   "world", 4.0)
+
+    shuffled = PointCloud2.from_numpy(np.random.default_rng(7).permutation(points), "world", 4.0)
+    shell_fit = fit_apple_shell(cloud, -.02)
+    shuffled_fit = fit_apple_shell(shuffled, -.02)
+    assert shell_fit is not None and shuffled_fit is not None
+    np.testing.assert_allclose(shell_fit[:2], shuffled_fit[:2], atol=1e-7)
+    assert shell_fit[2] == pytest.approx(shuffled_fit[2], abs=1e-7)
+
+    clear, report = quality.apple_candidates(
+        cloud, scene, support_z=-0.02, approach_distance=0.04,
+    )
+    assert 0 < len(clear.candidates) <= 3
+    assert report["proposal_source"] == "apple_geometry"
+    preferred_axes = clear.candidates[0].pose.orientation.to_rotation_matrix()
+    assert abs(preferred_axes[2, 1]) < 1e-9
+    assert preferred_axes[2, 2] >= np.cos(np.deg2rad(5)) - 1e-9
+    for candidate in report["retained"]:
+        assert candidate["checked_standoff"] == 0.04
+        assert candidate["fitted_sweep_margin_m"] >= 0.0035
+        assert np.ptp(candidate["fitted_pad_contact_travel_m"]) <= 0.005
+
+    collision_checks = []
+
+    def block(*args, **kwargs):
+        collision_checks.append(kwargs["approach_distance"])
+        return "scene_insertion_collision"
+
+    monkeypatch.setattr(geometry, "obstruction", block)
+    blocked, report = quality.apple_candidates(
+        cloud, scene, support_z=-0.02, approach_distance=0.041,
+    )
+    assert not blocked.candidates
+    assert collision_checks and all(distance == 0.041 for distance in collision_checks)
+    assert report["rejected"]["scene_insertion_collision"] == len(collision_checks)
+
+
+def test_apple_contact_correction_rebalances_jaws_with_a_checked_short_path(monkeypatch):
+    workspace = Path(__file__).resolve().parents[1] / "workspace-config"
+    profile = json.loads((workspace / "openyam_bench.json").read_text())
+    geometry = GripperGeometry(workspace / "yam_collision.urdf")
+    quality = GraspQualityFilter(
+        profile["gripper"], profile["grasp_frame_to_tcp"],
+        GraspQualityConfig(**profile["grasp_quality"]), geometry,
+    )
+    center = np.array([0.03256, -0.38765, 0.01611])
+    radii = np.array([0.03696, 0.03709, 0.03611])
+    fitted = center, radii, 0.003, np.array([0.02, 0.0])
+    height = np.linspace(-1, 1, 2300)
+    azimuth = np.arange(len(height)) * np.pi * (3 - np.sqrt(5))
+    radius = np.sqrt(1 - height**2)
+    shell = np.column_stack((radius * np.cos(azimuth), radius * np.sin(azimuth), height))
+    visible = shell[(shell @ [-0.495, 0.19, 0.81]) > 0.06]
+    cloud = PointCloud2.from_numpy(visible * radii + center, "world", 4.0)
+    x, y = np.meshgrid(np.linspace(0.18, 0.29, 12), np.linspace(-0.35, -0.25, 12))
+    scene = PointCloud2.from_numpy(np.column_stack((x.ravel(), y.ravel(), np.full(x.size, -0.02))),
+                                   "world", 4.0)
+    attained = np.eye(4)
+    attained[:3, :3] = Rotation.from_euler("ZY", [60, 16.8], degrees=True).as_matrix()
+    attained[:3, 3] = [0.04285, -0.38051, 0.06027]
+    requested = attained.copy()
+    requested[:3, 3] -= [0.00287, -0.00761, 0.00744]
+    options = dict(support_z=-0.02, raw_score=0.8, historical_fallback=True, requested=requested)
+    usable, initial_depth, initial_balance = quality.apple_bite(attained, fitted)
+    assert not usable and initial_balance is not None and initial_balance > 0.009
+
+    corrections = quality.apple_contact_corrections(attained, fitted, cloud, scene, **options)
+    assert 0 < len(corrections) <= 3
+    for pose in corrections:
+        valid, depth, balance = quality.apple_bite(pose, fitted)
+        assert valid and depth <= 0.046 and balance is not None and balance < initial_balance
+        shift = pose[:3, 3] - attained[:3, 3]
+        assert 0 < np.linalg.norm(shift) <= 0.014
+        assert shift @ attained[:3, 1] > 0
+
+    assert initial_depth <= 0.046
+    obstruction = geometry.obstruction
+
+    def block_depth_change(pose, *args, **kwargs):
+        shift = pose[:3, 3] - attained[:3, 3]
+        if abs(shift @ attained[:3, 2]) > 1e-8:
+            return "scene_insertion_collision"
+        return obstruction(pose, *args, **kwargs)
+
+    monkeypatch.setattr(geometry, "obstruction", block_depth_change)
+    lateral = quality.apple_contact_corrections(attained, fitted, cloud, scene, **options)
+    assert lateral
+    for pose in lateral:
+        shift = pose[:3, 3] - attained[:3, 3]
+        assert shift @ attained[:3, 2] == pytest.approx(0, abs=1e-8)
+
+    # An accepted but shallow bite can also be improved. A blocked moving
+    # correction leaves the already verified stationary pose available.
+    balanced = attained.copy()
+    balanced[:3, 3] += 0.006 * attained[:3, 1]
+    baseline = quality.apple_bite(balanced, fitted)
+    assert baseline[0]
+    assert baseline[1] > APPLE_PREFERRED_BITE_DEPTH_M
+    assert not quality.apple_contact_corrections(balanced, fitted, cloud, scene, **options)
+    assert quality.apple_bite(balanced, fitted) == baseline
+
+    monkeypatch.setattr(geometry, "obstruction", obstruction)
+    deeper = quality.apple_contact_corrections(balanced, fitted, cloud, scene, **options)
+    assert deeper
+    for pose in deeper:
+        valid, depth, _ = quality.apple_bite(pose, fitted)
+        assert valid and depth <= APPLE_PREFERRED_BITE_DEPTH_M
+        shift = pose[:3, 3] - balanced[:3, 3]
+        assert -0.006 - 1e-9 <= shift @ balanced[:3, 2] < 0
+
+    # Secure deep contacts do not inspect scene points or build a tree.
+    already_deep = deeper[0]
+    unused_scene = SimpleNamespace(
+        frame_id=scene.frame_id,
+        points_f32=lambda: pytest.fail("secure bite requested scene geometry"),
+    )
+    assert not quality.apple_contact_corrections(already_deep, fitted, cloud, unused_scene, **options)
+
+    checked_start = []
+
+    def block_start(pose, *_args, **_kwargs):
+        checked_start.append(pose.copy())
+        return "scene_insertion_collision"
+
+    monkeypatch.setattr(geometry, "obstruction", block_start)
+    assert not quality.apple_contact_corrections(attained, fitted, cloud, scene, **options)
+    assert len(checked_start) == 1
+    np.testing.assert_array_equal(checked_start[0], attained)
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 50, 51, 256, 1024])
+def test_closing_span_matches_numpy_linear_quantiles(count):
+    values = np.random.default_rng(count).normal(0.0, 0.03, count)
+    np.testing.assert_array_equal(
+        _closing_span_bounds(values.copy()), np.quantile(values, [0.02, 0.98])
+    )
 
 
 @pytest.mark.parametrize("allow_half_turn", [True, False])
@@ -80,7 +242,7 @@ def test_historical_approach_prioritizes_top_grasps_without_waiving_fit_or_clear
     scene = PointCloud2.from_numpy(points - [0, 0, 0.1], frame_id="world")
 
     class Geometry:
-        def support_clearance(self, tcp, support_z):
+        def support_clearance(self, tcp, support_z, **_kwargs):
             return tcp[2, 3] - support_z
 
         def obstruction(self, tcp, *_args, **kwargs):
@@ -137,7 +299,7 @@ def test_grasp_ranking_prefers_clearance_without_rejecting_a_valid_pose():
     scene = PointCloud2.from_numpy(points - [0, 0, .1], frame_id="world")
 
     class Geometry:
-        def support_clearance(self, tcp, _support_z):
+        def support_clearance(self, tcp, _support_z, **_kwargs):
             return .004 + tcp[2, 3]
 
         def obstruction(self, *_args, **_kwargs):
@@ -234,3 +396,132 @@ def test_capture_uses_manufacturer_fingertips_and_keeps_the_extended_collision_s
     assert len(recovered.candidates) == 1
     assert np.allclose(recovered.candidates[0].pose.position.to_list(), [0.008, 0, 0.045])
     assert recovery_report["recentered_contacts"][-1]["retreat_m"] == -0.009
+
+
+def test_stationary_close_checks_full_finger_stroke_and_real_scene_rays():
+    workspace = Path(__file__).parents[1] / "workspace-config"
+    geometry = GripperGeometry(workspace / "yam_collision.urdf")
+    assert len(geometry._stationary_parts) == 7
+    assert geometry._stationary_vertices[:, 2].min() == pytest.approx(-0.0268425)
+
+    def pose(position, quaternion):
+        transform = np.eye(4)
+        transform[:3, :3] = Rotation.from_quat(quaternion).as_matrix()
+        transform[:3, 3] = position
+        return transform
+
+    def check(tcp, points, *, stationary=False, distance=0.0):
+        return geometry.obstruction(
+            tcp, points, cKDTree(points), np.empty((0, 3)), support_z=-0.02,
+            clearance=0.003, approach_distance=distance, stationary_close=stationary,
+        )
+
+    # 161552 lateral A1, line 175. These depth rays touched only the additional
+    # transit padding around the right jaw.
+    first = pose([0.0372614, -0.3842592, 0.0588825], [-0.0428299, 0.0434323, 0.6078488, 0.7917064])
+    padded_only = np.array([
+        [-0.0048132, -0.3879012, 0.0150750],
+        [-0.0049361, -0.3869608, 0.0139192],
+        [-0.0054060, -0.3879129, 0.0148697],
+    ])
+    assert check(first, padded_only) == "scene_insertion_collision"
+    assert check(first, padded_only, stationary=True) is None
+
+    # 161552 lateral A2, line 338. The unowned pixel (934, 172) still
+    # intersects the physical finger cover, so both phases must reject it.
+    blocked = pose([0.0278936, -0.4002631, 0.0573836], [-0.0156886, 0.0044776, 0.3855742, 0.9225326])
+    physical_hit = np.array([[0.0340477, -0.4238574, 0.0380182]])
+    assert check(blocked, physical_hit, stationary=True) == "scene_insertion_collision"
+
+    for _, vertices, _ in geometry._stationary_parts:
+        local = np.vstack((vertices.mean(axis=0), vertices[np.argmin(vertices[:, 2])]))
+        unrelated = local @ first[:3, :3].T + first[:3, 3]
+        assert check(first, unrelated, stationary=True) == "scene_insertion_collision"
+    on_bench = pose([0, 0, 0], [0, 0, 0, 1])
+    assert check(on_bench, padded_only, stationary=True) == "support_plane_collision"
+    with pytest.raises(ValueError, match="zero approach distance"):
+        check(first, padded_only, stationary=True, distance=0.01)
+
+
+def test_repeated_grasp_checks_reuse_geometry_until_cloud_coordinates_change():
+    axis = np.linspace(-.02, .02, 20)
+    x, y = np.meshgrid(axis, axis)
+    points = np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size)))
+    cloud = PointCloud2.from_numpy(points, frame_id="world")
+    scene = PointCloud2.from_numpy(points - [0, 0, .1], frame_id="world")
+
+    class Geometry:
+        checks = 0
+
+        def support_clearance(self, _tcp, support_z, **_kwargs):
+            return -support_z
+
+        def obstruction(self, _tcp, scene, _tree, object_points, **_kwargs):
+            self.checks += 1
+            if np.any(scene[:, 2] > -.05):
+                return "scene_insertion_collision"
+            if np.any(object_points[:, 2] > .01):
+                return "palm_object_collision"
+
+    raw = GraspCandidateArray(Header(1., "world"), [GraspCandidate(Pose(), score=.9)])
+    geometry = Geometry()
+    checker = GraspQualityFilter(
+        {"extents_open": [.08, .08, .08], "offset_open": [0, 0, 0]},
+        np.eye(4).tolist(), GraspQualityConfig(), geometry,
+    )
+
+    def check(standoff=.06, **options):
+        return checker.filter(
+            raw, cloud, scene, support_z=-.1, approach_distance=standoff,
+            historical_fallback=True, **options,
+        )
+
+    assert len(check()[0].candidates) == 1
+    assert len(check()[0].candidates) == 1
+    assert geometry.checks == 1
+    assert len(check(.04)[0].candidates) == 1
+    assert geometry.checks == 2
+
+    cloud.points_f32()[0, 2] = .025
+    assert check()[1]["rejected"] == {"palm_object_collision": 1}
+    scene.points_f32()[0, 2] = 0.
+    assert check()[1]["rejected"] == {"scene_insertion_collision": 1}
+    assert geometry.checks == 4
+    assert check(0)[1]["rejected"] == {"scene_insertion_collision": 1}
+    assert check(0, stationary_close=True)[1]["stationary_close"] is True
+    assert check(0)[1]["rejected"] == {"scene_insertion_collision": 1}
+    assert geometry.checks == 6
+
+
+def test_apple_closing_center_completes_the_visible_surface_using_the_bench():
+    from openyam_coordinator_agentic.grasp_quality import apple_closing_center
+
+    radius = 0.035
+    center = np.array([0.03, -0.36, 0.015])
+    phi, theta = np.meshgrid(np.linspace(0.2, 1.2, 21), np.linspace(-1.0, 2.5, 31))
+    points = center + radius * np.column_stack((
+        (np.sin(phi) * np.cos(theta)).ravel(),
+        (np.sin(phi) * np.sin(theta)).ravel(),
+        np.cos(phi).ravel(),
+    ))
+    cloud = PointCloud2.from_numpy(points, "world", 10)
+
+    fitted = apple_closing_center(cloud, -0.02)
+
+    assert fitted is not None
+    np.testing.assert_allclose(fitted, center, atol=0.001)
+
+
+def test_level_closing_axis_preserves_orthogonal_forward_approach():
+    from scipy.spatial.transform import Rotation
+
+    from openyam_coordinator_agentic.grasp_quality import level_closing_axis
+
+    tilted = Rotation.from_euler("ZX", [40, 20], degrees=True).as_matrix()
+    leveled = level_closing_axis(tilted)
+
+    assert leveled is not None
+    assert leveled[2, 1] == 0
+    np.testing.assert_allclose(leveled.T @ leveled, np.eye(3), atol=1e-10)
+    assert np.linalg.det(leveled) == pytest.approx(1.0)
+    assert leveled[:, 2] @ tilted[:, 2] > 0.9

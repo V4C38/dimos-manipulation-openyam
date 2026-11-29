@@ -60,12 +60,16 @@ class TaskWorkflowSpec(Spec, Protocol):
     def preview_staged_placement(
         self, object_id: str, observation_revision: int, group: str, source: Any,
         destination: Any, box_size: tuple[float, float, float], held: HeldObject | None = None,
+        label: str = "",
+        *,
+        speculative: bool = False,
     ) -> dict[str, Any]: ...
+    def placement_preview_state(self) -> dict[str, Any] | None: ...
 
 
 class ManipulationIntentConfig(ModuleConfig):
     task_lease_s: float = Field(default=5.0, gt=0)
-    preview_duration_s: float = Field(default=1.0, gt=0)
+    preview_duration_s: float = Field(default=0.4, gt=0)
     preview_timeout_s: float = Field(default=5.0, gt=0)
 
 
@@ -179,7 +183,7 @@ class ManipulationIntentModule(Module):
 
     @rpc
     def ar_spatial_preview_placement(
-        self, staged: dict[str, Any], admission: dict[str, Any]
+        self, staged: dict[str, Any], admission: dict[str, Any], *, speculative: bool = False,
     ) -> dict[str, Any]:
         import numpy as np
 
@@ -196,13 +200,20 @@ class ManipulationIntentModule(Module):
                 raise ValueError("Held attachment changed")
             if held is None and target.attachment_revision is not None:
                 raise ValueError("Held attachment changed")
+        options = {"speculative": True} if speculative else {}
         return self._task_workflow.preview_staged_placement(
             target.object_id, target.observation_revision, admission["group_id"],
             transform @ target.observed_box_pose,
             None if target.target_revision == 0 else transform @ target.object_pose,
             target.box_size,
             held,
+            target.label,
+            **options,
         )
+
+    @rpc
+    def ar_spatial_placement_preview_state(self) -> dict[str, Any] | None:
+        return self._task_workflow.placement_preview_state()
 
     @rpc
     def ar_motion_preview_receipt(
@@ -370,11 +381,15 @@ class ManipulationIntentModule(Module):
         gateway = self._gateways[task_id]
         from uuid import uuid4
 
-        references = (
-            self._task_runtime.ar_task_read(gateway.context, "plan_context", {})
-            if references is None
-            else dict(references)
-        )
+        if references is None:
+            keys = ("scene_revision", "attachment_revision", "model_signature")
+            references = (
+                {key: plan[key] for key in keys}
+                if all(key in plan for key in keys)
+                else self._task_runtime.ar_task_read(gateway.context, "plan_context", {})
+            )
+        else:
+            references = dict(references)
         references.update(self._spatial_presenter.ar_spatial_actor_context(intent.actor_session))
         identity = PreviewIdentity(
             preview_id=uuid4().hex,
@@ -411,10 +426,11 @@ class ManipulationIntentModule(Module):
             # The task can retire between acknowledgement and dispatch. Native
             # admission still checks the reservation immediately before motion.
             try:
-                self.ledger.progress(task_id, "executing")
+                changed = self.ledger.progress(task_id, "executing")
             except RuntimeError:
                 return False
-            self._emit_snapshot()
+            if changed is not None:
+                self._emit_snapshot()
         return accepted
 
     @skill(uses=[CAP_MOVEMENT])

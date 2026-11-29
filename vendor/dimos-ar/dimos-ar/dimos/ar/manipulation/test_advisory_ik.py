@@ -21,8 +21,8 @@ def test_advisory_worker_retains_configured_solver_budget(monkeypatch):
     config.kinematics.max_iterations = 237
     workers = []
 
-    def worker(settings):
-        workers.append(settings)
+    def worker(settings, *, advisory):
+        workers.append((settings, advisory))
         return Mock()
 
     monkeypatch.setattr("dimos.ar.manipulation.adapter.PlanningWorker", worker)
@@ -30,9 +30,11 @@ def test_advisory_worker_retains_configured_solver_budget(monkeypatch):
     adapter = DimOSManipulationAdapter(SimpleNamespace(config=config))
     adapter.prepare_feedback()
     assert len(workers) == 2
-    assert workers[1] is not config
-    assert workers[0].kinematics.max_iterations == 237
-    assert workers[1].kinematics.max_iterations == 237
+    (execution_config, execution_advisory), (preview_config, preview_advisory) = workers
+    assert not execution_advisory and preview_advisory
+    assert preview_config is not config
+    assert execution_config.kinematics.max_iterations == 237
+    assert preview_config.kinematics.max_iterations == 237
     assert adapter.worker is not adapter.evaluation_worker
 
 

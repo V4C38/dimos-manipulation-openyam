@@ -76,6 +76,31 @@ def test_actual_intent_rpc_reserves_once_and_publishes_only_immutable_reference(
     assert module.ledger.resolve(accepted["task_id"]).native_destination[0][3] == 0
 
 
+def test_retained_preview_reuses_plan_identity_and_only_publishes_phase_transition(
+    intent_module, monkeypatch,
+):
+    module, _ = intent_module
+    task = module.ar_spatial_admit(*_admission())["task_id"]
+    module._task_runtime.ar_task_read = Mock(side_effect=AssertionError("Unexpected plan-context RPC"))
+    module._spatial_presenter.ar_spatial_actor_context = Mock(
+        return_value={"connection_id": "connection", "bulk_epoch": "bulk"},
+    )
+    module._spatial_presenter.ar_publish_spatial_task.reset_mock()
+    present = Mock(return_value=True)
+    monkeypatch.setattr(module.preview, "present", present)
+    plan = {"plan_id": "retained", "scene_revision": 17,
+            "attachment_revision": 3, "model_signature": "model"}
+
+    assert module.ar_present_retained_plan(task, plan)
+    assert module.ar_present_retained_plan(task, plan)
+    identity = present.call_args.args[0]
+    assert (identity.scene_revision, identity.attachment_revision, identity.model_signature) == (
+        17, 3, "model",
+    )
+    module._task_runtime.ar_task_read.assert_not_called()
+    module._spatial_presenter.ar_publish_spatial_task.assert_called_once()
+
+
 @pytest.mark.parametrize("expired", [False, True])
 def test_heartbeat_retires_the_task_and_releases_agent_slot(intent_module, expired):
     from dataclasses import replace

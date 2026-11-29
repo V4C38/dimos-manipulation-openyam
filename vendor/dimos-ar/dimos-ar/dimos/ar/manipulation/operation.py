@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import dataclass, field
 import math
@@ -14,6 +15,7 @@ from dimos.ar.manipulation.model import pose_error
 from dimos.ar.manipulation.ports import ManipulationBackend
 from dimos.ar.manipulation.protocol import ManipulationError
 from dimos.ar.numeric import measurement_is_fresh, wrapped_angle
+from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.utils.logging_config import setup_logger
 
@@ -23,6 +25,71 @@ if TYPE_CHECKING:
 logger = setup_logger()
 
 _TASK_ENDPOINT_HOLD_GRACE_S = 1.5
+_TASK_ENDPOINT_SAMPLE_INTERVAL_S = 0.4
+_TASK_ENDPOINT_SAMPLE_MAX_GAP_S = 0.05
+
+
+class EndpointSamplesUnavailableError(RuntimeError):
+    """The optional early endpoint check could not obtain authoritative history."""
+
+
+def _stationary_endpoint_failure(
+    samples: Sequence[tuple[JointState, PoseStamped]], target: PoseStamped, now: float,
+    feedback_max_age_s: float, after: float,
+) -> str | None:
+    """Explain a rejected encoder window from the current final-command hold."""
+    if not samples:
+        return "no samples"
+    reason = "stationary window too short"
+    settled_at = None
+    previous: JointState | None = None
+    for joints, pose in samples:
+        if previous is not None and joints.ts <= previous.ts:
+            if joints.ts < previous.ts:
+                settled_at = previous = None
+                reason = "out-of-order samples"
+            continue
+        distance, angle = pose_error(pose, target)
+        invalid = None
+        if joints.ts <= after or not measurement_is_fresh(joints.ts, now, feedback_max_age_s):
+            invalid = "sample outside feedback window"
+        elif not (distance <= 0.012 and angle <= math.radians(3)):
+            invalid = "sample outside tight pose"
+        elif not (
+            joints.name and len(joints.name) == len(joints.position) == len(joints.velocity)
+            and all(math.isfinite(value) for value in (*joints.position, *joints.velocity))
+        ):
+            invalid = "joint feedback incomplete"
+        elif any(abs(value) > 0.04 for value in joints.velocity):
+            invalid = "joint velocity too high"
+        if invalid is not None:
+            reason = invalid
+            settled_at = None
+        elif settled_at is None:
+            settled_at = joints.ts
+        elif previous is not None:
+            if (
+                previous.name != joints.name or len(previous.position) != len(joints.position)
+                or joints.ts - previous.ts > _TASK_ENDPOINT_SAMPLE_MAX_GAP_S
+            ):
+                reason = "feedback gap"
+                settled_at = joints.ts
+            elif any(
+                abs(value - before) > 0.004
+                for value, before in zip(joints.position, previous.position, strict=True)
+            ):
+                reason = "joint position step too large"
+                settled_at = joints.ts
+        previous = joints
+    if previous is not None and not measurement_is_fresh(
+        previous.ts, now, _TASK_ENDPOINT_SAMPLE_MAX_GAP_S,
+    ):
+        return "latest sample too old"
+    if previous is not None and settled_at is not None and (
+        previous.ts - settled_at >= _TASK_ENDPOINT_SAMPLE_INTERVAL_S
+    ):
+        return None
+    return reason
 
 
 @dataclass(frozen=True)
@@ -112,6 +179,8 @@ class ActiveOperation:
     last_diagnostic_at: float = 0.0
     endpoint_hold_since: float | None = None
     last_endpoint_observed_at: float | None = None
+    stationary_failure: str = "no eligible endpoint check"
+    stationary_read_ms: float | None = None
 
 
 @dataclass
@@ -210,7 +279,10 @@ class ManipulationOperation:
         return True
 
     def advance(
-        self, backend: ManipulationBackend, *, stopped: bool, feedback_max_age_s: float
+        self, backend: ManipulationBackend, *, stopped: bool, feedback_max_age_s: float,
+        task_endpoint_samples: Callable[
+            [str, float], Sequence[tuple[JointState, PoseStamped]]
+        ] | None = None,
     ) -> bool:
         operation = self.active
         if operation is None or operation.admitting or operation.kind in {"resetting", "parking"}:
@@ -346,10 +418,45 @@ class ManipulationOperation:
                         and hold_age is not None
                         and hold_age >= _TASK_ENDPOINT_HOLD_GRACE_S
                     )
+                    stationary_endpoint = False
+                    tight_pose = (
+                        distance is not None and distance <= 0.012
+                        and angle is not None and angle <= math.radians(3)
+                    )
+                    if (
+                        not stopped and not near_pose_fallback and pose_settled
+                        and hold_age is not None and hold_age >= _TASK_ENDPOINT_SAMPLE_INTERVAL_S
+                        and operation.group is not None and target is not None
+                        and tight_pose
+                        and task_endpoint_samples is not None
+                    ):
+                        wall_now = time.time()
+                        after = wall_now - min(hold_age, feedback_max_age_s)
+                        read_started = time.monotonic()
+                        try:
+                            samples = task_endpoint_samples(operation.group, after)
+                            operation.stationary_read_ms = (time.monotonic() - read_started) * 1000
+                            failure = _stationary_endpoint_failure(
+                                samples, target, time.time(), feedback_max_age_s, after,
+                            )
+                        except EndpointSamplesUnavailableError as exc:
+                            failure = str(exc)
+                        except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
+                            # Optional history must never interrupt the native
+                            # completion watchdog or discard its hold state.
+                            failure = "invalid measured history"
+                        stationary_endpoint = failure is None
+                        if failure is not None:
+                            operation.stationary_failure = failure
+                        near_pose_fallback = stationary_endpoint
+                    elif not near_pose_fallback and hold_age is not None and pose_settled and not tight_pose:
+                        operation.stationary_failure = "endpoint outside tight pose"
                     if stopped or (not near_pose_fallback and not task_timed_out):
                         return False
                     receipt = backend.cancel()
                     status = receipt.status.name
+                    if stationary_endpoint and status != "COMPLETED":
+                        operation.stationary_failure = f"native receipt {status.lower()}"
                     if status not in {"COMPLETED", "ABORTED", "NO_EXECUTION", "IDLE"}:
                         return False
                     if not near_pose_fallback or status != "COMPLETED":
@@ -360,6 +467,9 @@ class ManipulationOperation:
                         hold_age_s=hold_age,
                         distance_m=distance,
                         orientation_rad=angle,
+                        stationary_feedback=stationary_endpoint,
+                        stationary_failure=None if stationary_endpoint else operation.stationary_failure,
+                        stationary_read_ms=operation.stationary_read_ms,
                     )
                 else:
                     if not pose_settled:

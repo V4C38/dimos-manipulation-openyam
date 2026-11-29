@@ -7,6 +7,7 @@ import json
 import math
 import time
 from typing import Any, ClassVar, Literal
+from uuid import uuid4
 
 from dimos_lcm.std_msgs import Bool, String
 from langchain_core.messages.base import BaseMessage
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 import websockets.asyncio.server as ws_server
 
 from dimos.agents.annotation import skill
+from dimos.agents.capabilities import CAP_MOVEMENT
 from dimos.ar.async_execution import BoundedWorker
 from dimos.ar.localization.coordinator import LocalizationCoordinator
 from dimos.ar.localization.defaults import LOCALIZATION_POLICY_DEFAULTS
@@ -25,7 +27,7 @@ from dimos.ar.localization.vps.localizer import VpsLocalizer
 from dimos.ar.localization.vps.multiset_client import MultisetVpsClient, MultisetVpsClientConfig
 from dimos.ar.localization.vps.robot_observation_buffer import RobotObservationBuffer
 from dimos.ar.manipulation.model import ReferencePose
-from dimos.ar.manipulation.protocol import ARManipulationSpec, ManipulationRequest
+from dimos.ar.manipulation.protocol import ARManipulationSpec, ManipulationRequest, decode_request
 from dimos.ar.manipulation.service import ManipulationService
 from dimos.ar.navigation.control import (
     ARNavigationControlSpec,
@@ -453,6 +455,7 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
                 send=lambda client, text: self._ws_server.schedule_send_to_client(client, text),
                 broadcast=lambda text: self._ws_server.schedule_broadcast_text(text),
                 prepare_outbound=lambda body: self._ws_server.prepare_outbound_async(body),
+                prepare_placement=self._prepare_released_placement,
             )
         )
 
@@ -569,7 +572,8 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
                 logger.exception(
                     "AR service shutdown failed", service=name, error=type(exc).__name__
                 )
-        for name in ("_localization_worker", "_spatial_scan_worker", "_workbench_depth_worker", "_workbench_clear_worker"):
+        for name in ("_localization_worker", "_spatial_scan_worker", "_workbench_depth_worker",
+                     "_workbench_clear_worker", "_placement_prepare_worker"):
             worker = getattr(self, name, None)
             if worker is not None:
                 worker.close()
@@ -1485,6 +1489,54 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         self._update_spatial_agent_busy()
         if changed:
             self._broadcast_state()
+
+    async def _agent_arm_command(
+        self, actor: str, action: str, group_id: str,
+    ) -> dict[str, Any]:
+        if self._agent_service.active_actor != actor:
+            return {"status": "rejected", "message": "Agent turn ended"}
+        if not self._capabilities.supports(CapabilityName.MANIPULATION):
+            return {"status": "rejected", "message": "Arm control unavailable"}
+        controller = self._interaction_controller
+        command, body = {
+            "reset": ("reset_joints", {"speed_scale": 0.5}),
+            "stop": ("cancel", {}),
+            "open_gripper": ("gripper", {"value": 1.0}),
+            "close_gripper": ("gripper", {"value": 0.0}),
+        }[action]
+        request = decode_request({
+            "request_id": uuid4().hex, "group_id": group_id, "action": command,
+            "epoch": controller.state.epoch, **body,
+        })
+        return await controller.command_agent_arm(request, actor)
+
+    @skill(uses=[CAP_MOVEMENT])
+    def ar_arm_command(
+        self, action: Literal["reset", "stop", "open_gripper", "close_gripper"],
+        group_id: str = "manipulator",
+    ) -> str:
+        """Run an explicit arm command from the current AR user's instruction.
+
+        Use reset for the checked joint home pose, stop to cancel arm motion,
+        and open_gripper or close_gripper for direct jaw control. Use a
+        staged manipulation task for picking up or placing objects.
+        """
+        actor = self._agent_service.active_actor
+        if actor is None or self._loop is None or not self._loop.is_running():
+            return "rejected: No active AR agent turn"
+        if action not in {"reset", "stop", "open_gripper", "close_gripper"}:
+            return "rejected: Unsupported arm command"
+        future = asyncio.run_coroutine_threadsafe(
+            self._agent_arm_command(actor, action, group_id), self._loop
+        )
+        try:
+            result = future.result(timeout=62)
+        except TimeoutError:
+            return "uncertain: Arm command timed out"
+        except ValueError as exc:
+            return f"rejected: {exc}"
+        status, message = result["status"], result.get("message")
+        return f"{status}: {message}" if message else str(status)
 
     @skill
     def ar_place_marker(self, id: str, x: float, y: float, z: float, title: str = "") -> str:

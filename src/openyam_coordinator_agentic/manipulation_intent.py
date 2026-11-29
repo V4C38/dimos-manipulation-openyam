@@ -222,11 +222,13 @@ class IntentLedger:
         with self._lock:
             return self._accepted[task_id]
 
-    def progress(self, task_id: str, phase: str) -> TaskProgress:
+    def progress(self, task_id: str, phase: str) -> TaskProgress | None:
         with self._lock:
             current = self._progress[task_id]
             if current.outcome is not None:
                 raise RuntimeError("task is terminal")
+            if current.phase == phase:
+                return None
             current = replace(current, phase=phase, revision=current.revision + 1)
             self._progress[task_id] = current
             return current
@@ -348,7 +350,7 @@ class _Presentation:
 class ExactPlanPreview:
     """Wait for active XR presentation evidence, never for user approval."""
 
-    def __init__(self, *, duration_s: float = 1.0, timeout_s: float = 5.0) -> None:
+    def __init__(self, *, duration_s: float = 0.4, timeout_s: float = 5.0) -> None:
         if not 0 < duration_s < timeout_s:
             raise ValueError("preview duration must fit within its presentation deadline")
         self.duration_s = duration_s

@@ -97,6 +97,7 @@ class ManipulationService:
         self._latest_snapshot: dict[str, Any] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._pending: set[tuple[str, str]] = set()
+        self._command_receipts: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = {}
         self._closed = False
         self._poll: asyncio.Task[None] | None = None
         self._clients: set[str] = set()
@@ -198,6 +199,23 @@ class ManipulationService:
         self._submit_native(
             replace(request, payload=self._native_body(request.payload)), client_id, clock_offset
         )
+
+    def has_client(self, client_id: str) -> bool:
+        return not self._closed and client_id in self._clients
+
+    async def submit_and_wait(
+        self, request: ManipulationRequest, client_id: str,
+    ) -> dict[str, Any]:
+        if not self.has_client(client_id):
+            return {"status": "rejected", "message": "Client disconnected"}
+        key = (client_id, request.request_id)
+        receipt: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._command_receipts[key] = receipt
+        try:
+            self.submit(request, client_id)
+            return await asyncio.wait_for(receipt, timeout=60)
+        finally:
+            self._command_receipts.pop(key, None)
 
     def _submit_native(
         self, request: ManipulationRequest, client_id: str, clock_offset: float = 0
@@ -395,6 +413,9 @@ class ManipulationService:
                         self._submit_native(sample, client_id)
         if self._on_result is not None:
             self._on_result(request, result)
+        receipt = self._command_receipts.get((client_id, request.request_id))
+        if receipt is not None and not receipt.done():
+            receipt.set_result(result)
         if client_id in self._clients and not self._closed:
             self._send(
                 client_id,
@@ -665,6 +686,9 @@ class ManipulationService:
 
     async def close(self) -> None:
         self._closed = True
+        for receipt in self._command_receipts.values():
+            if not receipt.done():
+                receipt.set_result({"status": "uncertain", "message": "Arm service stopped"})
         self._pending_stop = None
         self._pending_controlled_stop = None
         self._pending_revoke = None
@@ -707,6 +731,7 @@ class ManipulationService:
 def admit_manipulation(
     request: ManipulationRequest, client_id: str, interaction: InteractionCoordinator, *,
     following_retirement_pending: bool = False,
+    agent_turn: bool = False,
 ) -> ManipulationRequest | dict[str, Any]:
     payload = request.payload
     authority = interaction.authority
@@ -731,6 +756,17 @@ def admit_manipulation(
     )
     unowned = authority is None and (interaction.mode == "manual" or idle_agent)
     allowed = epoch == interaction.epoch and (owns or unowned)
+    agent_command = (
+        agent_turn and interaction.mode == "agent" and interaction.agent_busy
+        and authority is None and interaction.following_tail is None
+        and not following_retirement_pending
+        and request.action in {"reset_joints", "cancel", "gripper"}
+        and (request.action == "cancel" or not interaction.motion_busy)
+    )
+    if agent_turn:
+        allowed = epoch == interaction.epoch and agent_command
+    elif request.action == "cancel" and interaction.mode == "agent" and authority is None:
+        allowed = epoch == interaction.epoch
     if request.action in {"acquire", "update"}:
         allowed = (
             allowed
@@ -743,7 +779,7 @@ def admit_manipulation(
     elif request.action in {"plan", "execute"}:
         allowed = allowed and valid_target
     elif request.action == "gripper":
-        allowed = allowed and owns
+        allowed = allowed and (owns or agent_command)
     if not allowed:
         return {
             "status": "rejected",
@@ -772,6 +808,8 @@ def admit_manipulation(
     if request.action == "cancel":
         interaction.cancel_manipulation_target(request.group_id)
     elif request.action == "plan" and unowned:
+        interaction.reserve_manipulation_admission()
+    if agent_command and request.action == "gripper":
         interaction.reserve_manipulation_admission()
     trusted = {
         **payload,

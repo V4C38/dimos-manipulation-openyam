@@ -74,7 +74,6 @@ export class ManipulationModelRenderer {
     if (this.disposed) return;
     this.clear();
     this.model = model;
-    // The arm meshes and their picking surfaces share a presentation-only offset.
     this.object.position.y = visualProfile(model).modelHeightM;
     const generation = ++this.assetGeneration;
     this.load(model, generation);

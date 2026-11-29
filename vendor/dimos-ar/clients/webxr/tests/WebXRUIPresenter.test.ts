@@ -167,13 +167,13 @@ it("reads selection eligibility from its owner and derives voice activity with w
   selection.setEligible(true); selection.setSelected(true);
   expect(ui.snapshot()).toMatchObject({ robotSelected: true, robotSelectable: true, activity: "Idle" });
   voice.asrRunning = true;
-  expect(ui.snapshot().activity).toBe("Listening");
+  expect(ui.snapshot().activity).toBe("Idle");
   voice.ttsPlaying = true;
-  expect(ui.snapshot().activity).toBe("Responding");
+  expect(ui.snapshot().activity).toBe("Idle");
   current = view({ state: { ...current.state!, agent: { idle: false } } });
-  expect(ui.snapshot().activity).toBe("Thinking");
+  expect(ui.snapshot().activity).toBe("Idle");
   current = view({ nav: { state: "following_path", outcome: null } });
-  expect(ui.snapshot().activity).toBe("Following Path");
+  expect(ui.snapshot().activity).toBe("Executing");
   selection.setEligible(false);
   expect(ui.snapshot()).toMatchObject({ robotSelected: false, robotSelectable: false });
 });

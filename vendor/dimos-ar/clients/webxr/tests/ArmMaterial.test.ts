@@ -25,10 +25,12 @@ it("preserves the legacy planning mesh axes without managed-model correction", (
   expect(visualProfile({visual_profile: "openyam"} as never).rootMeshRotationY).toBe(Math.PI / 2);
 });
 
-it("raises only the OpenYAM mesh group and clears the offset for another model", () => {
+it("applies the visual height calibration to both OpenYAM profiles", () => {
   const renderer = new ManipulationModelRenderer();
-  renderer.rebuild({ visual_profile: "openyam" } as never);
-  expect(renderer.object.position.toArray()).toEqual([0, .10, 0]);
+  for (const visual_profile of ["openyam", "openyam_legacy"]) {
+    renderer.rebuild({ visual_profile } as never);
+    expect(renderer.object.position.toArray()).toEqual([0, 0.10, 0]);
+  }
   renderer.rebuild({} as never);
   expect(renderer.object.position.toArray()).toEqual([0, 0, 0]);
   renderer.dispose();

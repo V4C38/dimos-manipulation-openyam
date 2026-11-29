@@ -139,33 +139,59 @@ def test_cached_connection_read_cannot_certify_empty_clear_or_hold(monkeypatch, 
         assert result.error_code == "HOLD_VERIFICATION_FAILED"
 
 
-def test_preview_worker_receives_checked_policy_and_exact_payload_model(monkeypatch):
-    from dimos.ar.manipulation.module import ARManipulationModuleConfig
-    from dimos.ar.manipulation.payload import PayloadBox
-    from openyam_coordinator_agentic import placement_preview
-    from openyam_coordinator_agentic.blueprints.ar import ARCheckedManipulationConfig
+def test_calibrated_display_and_planner_apply_the_same_encoder_offsets(monkeypatch):
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    from dimos.ar.manipulation.model import describe_model
+    from dimos.ar.manipulation.model_config import make_ar_openyam_model
 
     atom = next(atom for atom in _atoms(monkeypatch) if issubclass(atom.module, ARManipulationModule))
-    config = ARCheckedManipulationConfig(**atom.kwargs)
-    tip = config.model.planning_groups[0].tip_link
-    payload = PayloadBox("apple", 1, tip, (.06, .055, .05), (0., 0., -.04), (0., 0., .2))
-    worker_configs = []
-    monkeypatch.setattr(placement_preview, "PlanningWorker", worker_configs.append)
+    visible = describe_model(atom.kwargs["display_model"].load().xml, None)
+    factory = describe_model(make_ar_openyam_model().model.load().xml, None)
 
-    placement_preview._start_preview_worker(config, payload)
-    placement_preview._start_preview_worker(config)
+    assert atom.kwargs["model_asset_signature"] == factory["visual_signature"]
+    assert visible["revision"] != factory["revision"]
+    offsets = load_workspace_config().planning_joint_zero_offsets_rad
+    nominal_joints = {joint["name"]: joint for joint in factory["joints"]}
+    calibrated_joints = {joint["name"]: joint for joint in visible["joints"]}
+    assert len(offsets) == 6
+    for joint_name, offset in offsets.items():
+        nominal = nominal_joints[f"arm/{joint_name}"]
+        calibrated = calibrated_joints[f"arm/{joint_name}"]
+        expected = Rotation.from_quat(nominal["origin"]["orientation"]) * Rotation.from_rotvec(
+            np.asarray(nominal["axis"]) * offset
+        )
+        assert calibrated["origin"]["position"] == nominal["origin"]["position"]
+        assert calibrated["origin"]["orientation"] == pytest.approx(expected.as_quat())
 
-    assert [type(item) for item in worker_configs] == [ARManipulationModuleConfig] * 2
-    loaded, unloaded = worker_configs
-    assert loaded.model == payload.model_config(config.model)
-    assert unloaded.model == config.model
-    assert loaded.planning_worker_spec == unloaded.planning_worker_spec == config.planning_worker_spec
-    fields = set(ARManipulationModuleConfig.model_fields) - {"model"}
-    assert loaded.model_dump(include=fields) == config.model_dump(include=fields)
-    assert unloaded.model_dump(include=fields) == config.model_dump(include=fields)
 
 
-def test_ar_skill_inventory_contains_only_task_bound_movement_tools(monkeypatch):
+def test_checked_adapter_exposes_native_home_without_live_feedback(monkeypatch):
+    from dimos.ar.manipulation.adapter import DimOSManipulationAdapter
+    from dimos.manipulation.manipulation_spec import ExecutionStatus
+
+    atom = next(atom for atom in _atoms(monkeypatch) if issubclass(atom.module, ARManipulationModule))
+    native = atom.module(**atom.kwargs)
+    definition = native.config.model.planning_groups[0]
+    group = SimpleNamespace(
+        id=definition.name, joint_names=tuple(definition.joint_names),
+        base_link=definition.base_link, tip_link=definition.tip_link,
+    )
+    native._world_monitor = SimpleNamespace(planning_groups=SimpleNamespace(list=lambda: [group]))
+    native._execution_manager = SimpleNamespace(status=ExecutionStatus.IDLE)
+
+    state = DimOSManipulationAdapter(native).get_state().groups[group.id]
+    assert state.joints is None
+    home = state.joint_presets["home"]
+    assert home.name == list(group.joint_names)
+    home_positions = dict(zip(native.config.model.joint_names, native.config.model.home_joints))
+    assert home.position == [home_positions[name] for name in group.joint_names]
+
+
+def test_ar_skill_inventory_uses_spatial_tasks_or_fenced_arm_commands(monkeypatch):
+    from dimos.ar.module import ARModule
+
     movement = []
     for atom in _atoms(monkeypatch):
         for name in dir(atom.module):
@@ -176,6 +202,8 @@ def test_ar_skill_inventory_contains_only_task_bound_movement_tools(monkeypatch)
                 movement.append((atom.module, name, method))
     assert movement, "AR agent needs a task-bound manipulation tool"
     for module, name, method in movement:
+        if issubclass(module, ARModule) and name == "ar_arm_command":
+            continue
         assert getattr(method, "__task_bound__", False), (
             f"{module.__name__}.{name} exposes movement outside TaskManipulationGateway; "
             "inspect inherited as well as explicitly declared skills"

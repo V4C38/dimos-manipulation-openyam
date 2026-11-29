@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import inspect
 import pickle
 import threading
@@ -77,6 +78,7 @@ class DimOSManipulationAdapter:
         self._worker_builds: dict[bool, threading.Event] = {}
         self._planning_generation = 0
         self._plan_scene: bytes | None = None
+        self._adopted_start: tuple[str, dict[str, float]] | None = None
         self.payload: Any = None
 
     def prepare_feedback(self) -> None:
@@ -125,17 +127,11 @@ class DimOSManipulationAdapter:
             pending.wait()
         replacement: PlanningWorker | None = None
         try:
-            payload = self.payload
-            config = (
-                self.config.model_copy(deep=True)
-                if advisory or payload is not None
-                else self.config
-            )
-            if payload is not None:
-                config.model = self.payload.model_config(config.model)
-            replacement = PlanningWorker(config)
+            # Payload is selected from the authoritative scene for each request.
+            config = self.config.model_copy(deep=True) if advisory else self.config
+            replacement = PlanningWorker(config, advisory=advisory)
             with self._workers_lock:
-                if not self._workers_closed and payload == self.payload:
+                if not self._workers_closed:
                     if advisory:
                         self.evaluation_worker = replacement
                     else:
@@ -243,6 +239,7 @@ class DimOSManipulationAdapter:
                     else None,
                     end_effector_pose=poses.get(g.tip_frame),
                     gripper_position=self.gripper_positions.get(g.id),
+                    joint_presets=self.module._group_joint_presets(g),
                 )
                 for g in groups
             },
@@ -291,6 +288,7 @@ class DimOSManipulationAdapter:
 
     def clear_planned_path(self) -> None:
         self._planning_generation += 1
+        self._adopted_start = None
         self.module.clear_planned_path()
 
     def set_gripper_position(self, value: float, *, planning_group: str) -> CommandResult:
@@ -331,16 +329,34 @@ class DimOSManipulationAdapter:
             raise ExecutionNotStartedError(
                 "retired", "Planning scene changed; request a new checked plan"
             )
+        adopted = self._adopted_start
+        if adopted is not None and adopted[0] == plan_id:
+            with self.module._command_lock:
+                if self._plan_scene != self.scene_snapshot():
+                    self.clear_planned_path()
+                    raise ExecutionNotStartedError(
+                        "retired", "Planning scene changed; request a new checked plan"
+                    )
+                if self._fresh_start() != adopted[1]:
+                    self.clear_planned_path()
+                    raise ExecutionNotStartedError(
+                        "pregrasp_start_changed", "Arm moved since pregrasp was checked"
+                    )
+                if not blocking:
+                    return cast("ExecutionResult", self.module.execute(blocking=False, plan_id=plan_id))
         return cast("ExecutionResult", self.module.execute(blocking=blocking, plan_id=plan_id))
 
-    def replace_payload(self, payload: Any) -> tuple[PlanningWorker | None, PlanningWorker | None]:
-        with self._workers_lock:
+    def _fresh_start(self) -> dict[str, float] | None:
+        feedback = self.feedback
+        if feedback is None or not -0.1 <= time.time() - feedback.ts <= self.config.feedback_max_age_s:
+            return None
+        return dict(zip(feedback.name, feedback.position, strict=True))
+
+    def replace_payload(self, payload: Any) -> None:
+        with self.module._command_lock:
             self.payload = payload
             self._planning_generation += 1
-            workers = (self.worker, self.evaluation_worker)
-            self.worker = self.evaluation_worker = None
-        self.module.clear_planned_path()
-        return workers
+            self.module.clear_planned_path()
 
     def scene_snapshot(self) -> bytes:
         return pickle.dumps(
@@ -378,38 +394,65 @@ class DimOSManipulationAdapter:
         targets: Any,
         *,
         retreat_contact: tuple[str, tuple[str, ...]] | None = None,
+        checked_transit: Callable[[], tuple[PlanResult, JointState, bytes] | None] | None = None,
         **kwargs: Any,
     ) -> PlanResult:
         generation = self._planning_generation
         worker = self._get_worker(advisory=False)
-        scene = self.scene_snapshot()
-        planning_scene = retreat_contact_scene(scene, *retreat_contact) if retreat_contact else scene
         with self.module._command_lock:
+            if self._workers_closed or generation != self._planning_generation:
+                raise ManipulationError("retired", "Planning request retired")
+            scene = self.scene_snapshot()
+            planning_scene = retreat_contact_scene(scene, *retreat_contact) if retreat_contact else scene
             epoch = self.module._begin(OperationStatus.PLANNING)
         if epoch is None:
             raise ManipulationError("busy", "The native planner cannot accept another request")
         try:
+            checked = checked_transit() if checked_transit is not None else None
+            if checked is not None:
+                result, sample, checked_scene = checked
+                with self.module._command_lock, self._feedback_lock:
+                    start = dict(zip(sample.name, sample.position, strict=True))
+                    trajectory = result.plan.trajectory if result.plan is not None else None
+                    if (
+                        checked_scene == scene and start == self._fresh_start()
+                        and result.succeeded and result.plan is not None and trajectory is not None
+                        and trajectory.points
+                        and all(
+                            start.get(name) == position
+                            for name, position in zip(
+                                trajectory.joint_names, trajectory.points[0].positions, strict=True,
+                            )
+                        )
+                    ):
+                        self._store_plan(epoch, generation, scene, result)
+                        self._adopted_start = result.plan.plan_id, start
+                        return result
             result = worker.call(action, self.feedback, targets, scene=planning_scene, **kwargs)
-            if not isinstance(result, PlanResult):
-                raise TypeError("Planning worker returned an invalid plan result")
             with self.module._command_lock:
-                if (
-                    self._workers_closed
-                    or generation != self._planning_generation
-                    or scene != self.scene_snapshot()
-                    or not self.module._finish(
-                        epoch,
-                        message="" if result.succeeded else result.message,
-                        plan=result.plan if result.succeeded else None,
-                    )
-                ):
-                    raise ManipulationError("retired", "Planning result retired")
-                if result.succeeded:
-                    self._plan_scene = scene
+                self._store_plan(epoch, generation, scene, result)
         except Exception as exc:
             self.module._finish(epoch, message=str(exc))
             raise
         return result
+
+    def _store_plan(self, epoch: int, generation: int, scene: bytes, result: PlanResult) -> None:
+        if not isinstance(result, PlanResult):
+            raise TypeError("Planning worker returned an invalid plan result")
+        if (
+            self._workers_closed
+            or generation != self._planning_generation
+            or scene != self.scene_snapshot()
+            or not self.module._finish(
+                epoch,
+                message="" if result.succeeded else result.message,
+                plan=result.plan if result.succeeded else None,
+            )
+        ):
+            raise ManipulationError("retired", "Planning result retired")
+        self._adopted_start = None
+        if result.succeeded:
+            self._plan_scene = scene
 
     def list_planning_groups(self) -> tuple[PlanningGroupInfo, ...]:
         return cast("tuple[PlanningGroupInfo, ...]", self.module.list_planning_groups())

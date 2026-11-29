@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 import threading
 import time
 from typing import Protocol
@@ -29,6 +30,7 @@ from openyam_coordinator_agentic.model_roles import COMMAND_JOINTS, PLANNING_JOI
 from openyam_coordinator_agentic.outcomes import WorkflowOutcome
 
 logger = setup_logger()
+_ik_attempt_cap: ContextVar[int | None] = ContextVar("openyam_ik_attempt_cap", default=None)
 
 
 def pose_error(actual: PoseStamped, target: PoseStamped) -> tuple[float, float]:
@@ -140,21 +142,28 @@ class CheckedManipulationModule(ManipulationModule):
         indices = [self.config.model.joint_names.index(name) for name in group.joint_names]
         with self._contact_trace_lock:
             samples = [sample for sample in self._measured_feedback if sample.ts > after_ts]
+        if not samples:
+            return []
+        world = self._world_monitor.world
         result = []
-        for sample in samples:
-            try:
-                pose = self._world_monitor.get_group_ee_pose(planning_group, sample)
-            except (KeyError, ValueError, RuntimeError):
-                continue
-            group_sample = JointState(
-                ts=sample.ts,
-                frame_id=sample.frame_id,
-                name=list(group.joint_names),
-                position=[sample.position[index] for index in indices],
-                velocity=[sample.velocity[index] for index in indices] if sample.velocity else [],
-                effort=[sample.effort[index] for index in indices] if sample.effort else [],
-            )
-            result.append((group_sample, pose))
+        # Give each read its own scratch, shared only by this batch's exact FK queries.
+        with world.scratch_context() as context:
+            for sample in samples:
+                try:
+                    world.set_joint_state(context, sample)
+                    pose = world.get_group_ee_pose(context, planning_group)
+                    pose.ts = sample.ts
+                except (KeyError, ValueError, RuntimeError):
+                    continue
+                group_sample = JointState(
+                    ts=sample.ts,
+                    frame_id=sample.frame_id,
+                    name=list(group.joint_names),
+                    position=[sample.position[index] for index in indices],
+                    velocity=[sample.velocity[index] for index in indices] if sample.velocity else [],
+                    effort=[sample.effort[index] for index in indices] if sample.effort else [],
+                )
+                result.append((group_sample, pose))
         return result
 
     @rpc
@@ -331,6 +340,8 @@ class CheckedManipulationModule(ManipulationModule):
                     )
 
                 budget = self.config.ik_max_attempts
+                if (cap := _ik_attempt_cap.get()) is not None:
+                    budget = min(budget, cap)
                 seed = (
                     self._base_aligned_ik_seed(start, next(iter(targets.values())))
                     if isinstance(self.config.kinematics, PinkKinematicsConfig)
@@ -464,7 +475,7 @@ class CheckedManipulationModule(ManipulationModule):
         return WorkflowOutcome.ok("Checked transit commands completed", plan_id=plan_id)
 
     def _generate_contact_plan(
-        self, target: PoseStamped, planning_group: str
+        self, target: PoseStamped, planning_group: str, *, verify_grasp_limits: bool = False,
     ) -> GeneratedPlan | None:
         """Build absolute waypoints from the same joint snapshot as the planner."""
         if self._world_monitor is None or self._planner is None:
@@ -501,6 +512,9 @@ class CheckedManipulationModule(ManipulationModule):
                 self._finish(
                     epoch, f"Cartesian planning failed: {result.status.name}: {result.message}"
                 )
+                return None
+            if verify_grasp_limits and (failure := self._grasp_limit_failure([start, *result.path])):
+                self._finish(epoch, failure)
                 return None
             if failure := self._duration_failure(result):
                 self._finish(epoch, failure)
@@ -560,10 +574,22 @@ class CheckedPlanningModule(CheckedManipulationModule):
     remains owned by the live manipulation module and its native coordinator.
     """
 
-    def plan_absolute_cartesian(self, target: PoseStamped, planning_group: str):
+    def plan_to_poses_fast(self, targets: Mapping[str, PoseStamped]):
+        """Check an advisory pose using the measured and base-aligned seeds first."""
+        token = _ik_attempt_cap.set(2)
+        try:
+            return self.plan_to_poses(targets)
+        finally:
+            _ik_attempt_cap.reset(token)
+
+    def plan_absolute_cartesian(
+        self, target: PoseStamped, planning_group: str, *, verify_grasp_limits: bool = False,
+    ):
         from dimos.manipulation.manipulation_spec import PlanResult, PlanStatus
 
-        plan = self._generate_contact_plan(target, planning_group)
+        plan = self._generate_contact_plan(
+            target, planning_group, verify_grasp_limits=verify_grasp_limits,
+        )
         if plan is None:
             return self._planning_failure()
         if failure := self._endpoint_failure(self._final_state(plan), target, planning_group):

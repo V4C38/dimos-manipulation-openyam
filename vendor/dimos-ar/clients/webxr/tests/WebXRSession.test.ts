@@ -501,12 +501,12 @@ it("uses one activity derivation for the UI badge and robot through idle, recogn
   expect(f.client.ui.snapshot().activity).toBe("Idle");
   expect(feedback.mock.calls.at(-1)?.[0].activity).toBe("Idle");
   expect(f.client.speech.beginRecording()).toBe(true); f.tick();
-  expect(f.client.ui.snapshot().activity).toBe("Listening");
-  expect(feedback.mock.calls.at(-1)?.[0].activity).toBe("Listening");
+  expect(f.client.ui.snapshot().activity).toBe("Idle");
+  expect(feedback.mock.calls.at(-1)?.[0].activity).toBe("Idle");
   f.client.speech.endRecording(true);
   socket.receive({ type: "agent_message", text: "Ready to help" }); f.tick();
-  expect(f.client.ui.snapshot().activity).toBe("Responding");
-  expect(feedback.mock.calls.at(-1)?.[0].activity).toBe("Responding");
+  expect(f.client.ui.snapshot().activity).toBe("Idle");
+  expect(feedback.mock.calls.at(-1)?.[0].activity).toBe("Idle");
 });
 
 it("keeps navigation available during an advisory alignment review", () => {
@@ -553,12 +553,19 @@ it("excludes the arm handle from ray picking while another client owns control",
   expect(intersections().length).toBeGreaterThan(0);
 });
 
-it("restores its baseline in the adopted map when recovery setup is dismissed", () => {
+it("reopens the localization wizard from an aligned runtime and restores its baseline when dismissed", () => {
   const f = fixture(), socket = f.connect();
   submitAlignment(f.client, 9); socket.result([1, 2, 3]);
   f.client.ui.flow.finish();
-  f.client.ui.requestAlignmentReview("recovery");
+  expect(f.client.session.view()).toMatchObject({ connection: "ready", hasTrackingOrigin: true });
+  const restart = vi.spyOn(f.client.ui, "restartLocalization");
+
   f.client.realign();
+
+  expect(f.client.ui.snapshot()).toMatchObject({
+    setupCompleted: false, menuOpen: true, wizardStep: "localization",
+  });
+  expect(restart).toHaveBeenCalledOnce();
   socket.receive({ type: "localization_context", shared_frame_id: "vps", odom_reference_id: "fixture-odom", revision: 1,
     rebase: { previous_shared_frame_id: "fixture-map", position: [4, -3, .2], orientation: [0, 0, Math.SQRT1_2, Math.SQRT1_2] } });
   f.client.ui.flow.finish(); f.tick();

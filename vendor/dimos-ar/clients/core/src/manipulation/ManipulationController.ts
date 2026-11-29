@@ -654,7 +654,7 @@ export class ManipulationInteraction {
     this.status = "";
   }
 
-  private retireCompletedDraft(): void {
+  private retireDraft(): void {
     this.draft.suppressShared(this.session.collaboration.snapshot("manipulation", this.groupId ?? undefined).rawTarget?.revision ?? null);
     this.clearDraft();
   }
@@ -730,6 +730,7 @@ export class ManipulationInteraction {
       finishing: this.finishing,
       planning,
       executing,
+      robotPlanning: spatialActivity === "Planning" || blockedReason === "Planning",
       motionExecuting: state?.execution === "executing" || spatialActivity === "Executing",
       resetting,
       stopped,
@@ -845,7 +846,7 @@ export class ManipulationInteraction {
   setSelected(selected: boolean): void {
     if (selected !== this.selected) {
       this.interrupt();
-      this.clearDraft();
+      this.retireDraft();
     }
     this.selected = selected;
   }
@@ -971,7 +972,7 @@ export class ManipulationInteraction {
       this.reset();
     const execution = this.execution.observe(view.manipulation, this.hasPending("execute"),
       this.draft.view.generation, this.selected && !this.dragging, this.reachedValidatedGoal());
-    if (execution === "completed") this.retireCompletedDraft();
+    if (execution === "completed") this.retireDraft();
     if (execution === "aborted") {
       this.draft.retirePlan();
       this.status = view.manipulation?.message ?? "Target not reached";

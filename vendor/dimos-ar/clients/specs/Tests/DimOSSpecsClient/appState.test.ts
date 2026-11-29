@@ -151,13 +151,13 @@ describe("getRobotActivityState", () => {
     ).toBe("Idle");
   });
 
-  it("returns Following Path when nav is following_path, even while listening or thinking", () => {
+  it("returns Executing when nav is following_path, even while listening or thinking", () => {
     expect(
       getRobotActivityState(baseView({ nav: { state: "following_path", outcome: null } }), {
         asrRunning: true,
         ttsPlaying: true,
       }),
-    ).toBe("Following Path");
+    ).toBe("Executing");
     expect(
       getRobotActivityState(
         baseView({
@@ -172,10 +172,10 @@ describe("getRobotActivityState", () => {
         }),
         { asrRunning: true, ttsPlaying: true },
       ),
-    ).toBe("Following Path");
+    ).toBe("Executing");
   });
 
-  it("returns Thinking when the agent is not idle", () => {
+  it("keeps the robot Idle while the agent thinks", () => {
     expect(
       getRobotActivityState(
         baseView({
@@ -189,18 +189,18 @@ describe("getRobotActivityState", () => {
         }),
         { asrRunning: true, ttsPlaying: true },
       ),
-    ).toBe("Thinking");
+    ).toBe("Idle");
   });
 
-  it("returns Responding while TTS is playing", () => {
+  it("keeps the robot Idle during TTS", () => {
     expect(getRobotActivityState(baseView(), { asrRunning: true, ttsPlaying: true })).toBe(
-      "Responding",
+      "Idle",
     );
   });
 
-  it("returns Listening while ASR is running", () => {
+  it("keeps the robot Idle during ASR", () => {
     expect(getRobotActivityState(baseView(), { asrRunning: true, ttsPlaying: false })).toBe(
-      "Listening",
+      "Idle",
     );
   });
 });

@@ -1,12 +1,122 @@
 """The contact gate must reject rapid motion even at the requested TCP pose."""
 
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
 from openyam_coordinator_agentic import pick_and_place_module as pick_module
+from openyam_coordinator_agentic.grasp_quality import GraspQualityConfig, GraspQualityFilter
+from openyam_coordinator_agentic.gripper_geometry import GripperGeometry
+from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+
+
+def test_apple_correction_rechecks_measured_contact_after_one_motion():
+    engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
+    engine.config = SimpleNamespace(support_plane_z_m=-.02)
+    correction = np.eye(4)
+    correction[1, 3] = .009
+    engine._grasp_quality = SimpleNamespace(
+        apple_contact_corrections=Mock(return_value=[correction, correction]),
+    )
+    engine._before_pick_effect = Mock(return_value=None)
+    engine._observation_failure = Mock(return_value=None)
+    engine._servo = Mock(return_value=None)
+    actual = PoseStamped(frame_id="world")
+    unstable = WorkflowOutcome.fail("CONTACT_NOT_SUPPORTED", "Grip not secure")
+    engine._validate_attained_contact = Mock(return_value=(actual, unstable))
+    shell = (np.zeros(3), np.ones(3), .004, np.zeros(2))
+    cloud, scene = object(), object()
+
+    result = engine._correct_apple_contact(
+        "apple", actual, actual, "arm", cloud, scene, shell, raw_score=.8,
+        historical_fallback=True, original_failure=unstable,
+    )
+
+    assert result == (actual, unstable)
+    engine._servo.assert_called_once()
+    assert engine._servo.call_args.args[1].y == pytest.approx(.009)
+    engine._validate_attained_contact.assert_called_once()
+    assert engine._validate_attained_contact.call_args.kwargs["stage"] == "corrected_preclose"
+
+
+def test_apple_correction_cannot_move_a_replaced_observation():
+    engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
+    engine.config = SimpleNamespace(support_plane_z_m=-.02)
+    engine._grasp_quality = SimpleNamespace(
+        apple_contact_corrections=Mock(return_value=[np.eye(4)]),
+    )
+    replaced = WorkflowOutcome.fail("CANCELLED", "Object observation changed")
+    engine._before_pick_effect = Mock(return_value=replaced)
+    engine._observation_failure = Mock(return_value=None)
+    engine._servo = Mock()
+    actual = PoseStamped(frame_id="world")
+
+    assert engine._correct_apple_contact(
+        "apple", actual, actual, "arm", object(), object(),
+        (np.zeros(3), np.ones(3), .004, np.zeros(2)), raw_score=.8,
+        historical_fallback=True, original_failure=replaced,
+    ) == (actual, replaced)
+    engine._servo.assert_not_called()
+
+
+def test_optional_apple_correction_keeps_verified_contact_if_planner_rejects_move():
+    engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
+    engine.config = SimpleNamespace(support_plane_z_m=-.02)
+    engine._grasp_quality = SimpleNamespace(
+        apple_contact_corrections=Mock(return_value=[np.eye(4)]),
+    )
+    engine._before_pick_effect = Mock(return_value=None)
+    engine._observation_failure = Mock(return_value=None)
+    engine._servo = Mock(return_value=WorkflowOutcome.fail("PLANNING_FAILED", "Obstructed"))
+    engine._validate_attained_contact = Mock()
+    actual = PoseStamped(frame_id="world")
+
+    assert engine._correct_apple_contact(
+        "apple", actual, actual, "arm", object(), object(),
+        (np.zeros(3), np.ones(3), .004, np.zeros(2)), raw_score=.8,
+        historical_fallback=True, original_failure=None,
+    ) == (actual, None)
+    engine._servo.assert_called_once()
+    engine._validate_attained_contact.assert_not_called()
+
+
+@pytest.mark.parametrize(("clear", "depth", "balance", "recoverable"), [
+    (True, .043, .013, True),
+    (True, .047, .013, False),
+    (True, .043, .015, False),
+    (True, .043, None, False),
+    (False, .043, .013, False),
+])
+def test_off_center_contact_requires_clear_geometry_and_bilateral_bite(
+    clear, depth, balance, recoverable,
+):
+    pose = PoseStamped(frame_id="world")
+    quality = SimpleNamespace(
+        filter=Mock(side_effect=lambda batch, *_args, **_kwargs: (
+            batch if clear else SimpleNamespace(candidates=[]), {},
+        )),
+        apple_bite=lambda *_: (False, depth, balance),
+    )
+    engine = SimpleNamespace(
+        config=SimpleNamespace(contact_orientation_tolerance_deg=3., support_plane_z_m=-.02),
+        _observation_failure=lambda _: None, _fresh_group_pose=lambda _: pose,
+        _grasp_quality=quality, _last_grasp_quality={},
+    )
+    cloud = SimpleNamespace(ts=100., frame_id="world")
+    _, failure = pick_module.OpenYamPickAndPlaceModule._validate_attained_contact(
+        engine, pose, "manipulator", cloud, cloud, .75,
+        stage="preclose", apple_shell=(np.zeros(3), np.ones(3), .004, np.zeros(2)),
+    )
+
+    assert failure is not None
+    assert ("apple_recoverable_imbalance_m" in failure.metadata) is recoverable
+    assert quality.filter.call_args.kwargs["stationary_close"] is True
 
 
 class Clock:
@@ -52,7 +162,9 @@ class MeasuredArm:
 
 
 def _settle(
-    monkeypatch, positions: list[float], reply_delays: list[float] | None = None
+    monkeypatch, positions: list[float], reply_delays: list[float] | None = None,
+    *, elapsed: float = 0.0, motion_started: float | None = None,
+    position_error_m: float = 0.0, position_tolerance_m: float | None = None,
 ) -> tuple[object, MeasuredArm]:
     clock = Clock()
     monkeypatch.setattr(pick_module, "time", clock)
@@ -66,7 +178,7 @@ def _settle(
                 velocity=[0.0],
                 effort=[0.0],
             ),
-            target,
+            PoseStamped(frame_id="world", position=[position_error_m, 0.0, 0.0]),
         )
         for index, position in enumerate(positions, start=1)
     ]
@@ -83,8 +195,70 @@ def _settle(
         stationary_interval_s=0.1,
     )
     module = SimpleNamespace(config=config, _manipulation=arm)
-    failure = pick_module.OpenYamPickAndPlaceModule._await_pose(module, target, "manipulator")
+    clock.sleep(elapsed)
+    failure = pick_module.OpenYamPickAndPlaceModule._await_pose(
+        module, target, "manipulator", motion_started=motion_started,
+        position_tolerance_m=position_tolerance_m,
+    )
     return failure, arm
+
+
+@pytest.mark.parametrize(("position_error_m", "transit", "settled"), [
+    (0.025, True, True),
+    (0.026, True, False),
+    (0.025, False, False),
+])
+def test_measured_transit_accepts_more_position_error_than_contact(
+    monkeypatch, position_error_m, transit, settled,
+):
+    config = pick_module.GraspExecutionConfig()
+    failure, arm = _settle(
+        monkeypatch, [0.0] * 30, position_error_m=position_error_m,
+        position_tolerance_m=config.transit_position_tolerance_m if transit else None,
+    )
+    assert (failure is None) is settled
+    assert arm.cancelled is not settled
+
+
+def test_completed_motion_reuses_its_fresh_stationary_feedback(monkeypatch):
+    failure, arm = _settle(monkeypatch, [0.0] * 20, elapsed=.20, motion_started=100.)
+    assert failure is None
+    assert arm.clock.now == pytest.approx(100.20)
+
+
+def test_feedback_before_motion_cannot_certify_its_endpoint(monkeypatch):
+    failure, arm = _settle(monkeypatch, [0.0] * 20, elapsed=.20, motion_started=100.18)
+    assert failure is not None
+    assert arm.cancelled
+
+
+@pytest.mark.parametrize(("error", "velocity", "age", "settled"), [
+    (0.0223163195, 0.021978022, 0.0661301613, True),
+    (0.041, 0.0, 0.0, False),
+    (0.0223163195, 0.05, 0.0, False),
+    (0.0223163195, 0.0, 0.6, False),
+])
+def test_home_recovery_accepts_supported_pose_with_fresh_stationary_feedback(
+    monkeypatch, error, velocity, age, settled,
+):
+    clock = Clock()
+    monkeypatch.setattr(pick_module, "time", clock)
+    target = JointState(name=["joint"], position=[0.0])
+
+    def get_state():
+        joints = JointState(
+            ts=clock.time() - age, name=["joint"], position=[error], velocity=[velocity],
+        )
+        return SimpleNamespace(groups={"manipulator": SimpleNamespace(joints=joints)})
+
+    arm = MeasuredArm([], clock)
+    module = SimpleNamespace(
+        config=pick_module.GraspExecutionConfig(settle_timeout_s=0.5),
+        _manipulation=SimpleNamespace(get_state=get_state, cancel=arm.cancel),
+    )
+    failure = pick_module.OpenYamPickAndPlaceModule._await_home(module, target, "manipulator")
+    assert (failure is None) is settled
+    assert arm.cancelled is not settled
 
 
 def test_continuous_stationary_feedback_allows_contact(monkeypatch) -> None:
@@ -104,6 +278,57 @@ def test_delayed_reply_preserves_contiguous_stationary_feedback(monkeypatch) -> 
     failure, arm = _settle(monkeypatch, [0.0] * 30, [0, 0.06])
     assert failure is None
     assert not arm.cancelled
+
+
+@pytest.mark.parametrize("shallow", [False, True])
+def test_preclose_apple_checks_measured_bite_even_with_clear_scene(monkeypatch, shallow):
+    center = np.array([-.0213124, -.347268, .014879])
+    radii = np.array([.042595, .0407759, .034879])
+    orientation = Rotation.from_euler("ZX", [75, 10], degrees=True)
+    target = PoseStamped(
+        frame_id="world",
+        position=(center + orientation.as_matrix()[:, 2] * .038).tolist(),
+        orientation=orientation.as_quat().tolist(),
+    )
+    reached = target
+    if shallow:
+        target = PoseStamped(
+            frame_id="world",
+            position=[-.02956238, -.32846755, .06274595],
+            orientation=[-.10165771, .00509096, .62742377, .77199689],
+        )
+        reached = PoseStamped(
+            frame_id="world",
+            position=[-.03282148, -.33479879, .06817677],
+            orientation=[-.11170136, .01776167, .62587921, .77167515],
+        )
+    workspace = Path(__file__).resolve().parents[1] / "workspace-config"
+    quality = GraspQualityFilter(
+        {"extents_open": [.0939, .03, .07], "offset_open": [0, 0, .1]},
+        np.eye(4).tolist(), GraspQualityConfig(), GripperGeometry(workspace / "yam_collision.urdf"),
+    )
+    monkeypatch.setattr(quality, "filter", lambda batch, *_args, **_kwargs: (batch, {}))
+    module = SimpleNamespace(
+        config=SimpleNamespace(
+            contact_orientation_tolerance_deg=3.0,
+            support_plane_z_m=-.02,
+        ),
+        _observation_failure=lambda _cloud: None,
+        _fresh_group_pose=lambda _group: reached,
+        _grasp_quality=quality,
+        _last_grasp_quality={},
+    )
+    cloud = SimpleNamespace(ts=100.0, frame_id="world")
+    measured, failure = pick_module.OpenYamPickAndPlaceModule._validate_attained_contact(
+        module, target, "manipulator", cloud, cloud, .75,
+        stage="preclose", apple_shell=(center, radii, .004, np.zeros(2)),
+    )
+    assert measured is reached
+    if shallow:
+        assert failure is not None
+        assert failure.error_code == "CONTACT_NOT_SUPPORTED"
+    else:
+        assert failure is None
 
 
 @pytest.mark.parametrize(("mode", "success"), [

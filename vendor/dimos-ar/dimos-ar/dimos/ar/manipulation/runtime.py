@@ -11,6 +11,7 @@ from uuid import uuid4
 from dimos.ar.manipulation.model import describe_model
 from dimos.ar.manipulation.operation import (
     CachedEvaluation,
+    EndpointSamplesUnavailableError,
     FollowingTail,
     FollowingTarget,
     JointZeroOperation,
@@ -36,7 +37,9 @@ from dimos.ar.replication.manipulation_authority import (
     ManipulationAuthorityFence,
 )
 from dimos.core.global_config import global_config
+from dimos.manipulation.manipulation_spec import ManipulationSnapshot, PlanningGroupState
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
@@ -158,7 +161,10 @@ class ManipulationRuntime:
             return result
         raise ValueError("unsupported task observation")
 
-    def task_command(self, context: TaskContext, action: str, body: dict[str, Any]) -> Any:
+    def task_command(
+        self, context: TaskContext, action: str, body: dict[str, Any], *,
+        checked_transit: Any = None,
+    ) -> Any:
         result: Any
         self.tasks.require(context)
         if action == "get_state":
@@ -185,11 +191,7 @@ class ManipulationRuntime:
                         ):
                             raise ValueError("Could not register placed object for retreat")
                         self._retreat_contact = (context, obstacle.name, contacts) if contacts else None
-                    workers = self.adapter.replace_payload(body.get("payload"))
-                # Retiring a planning process can block. Stop must still acquire the task fence.
-                for worker in workers:
-                    if worker is not None:
-                        worker.close()
+                    self.adapter.replace_payload(body.get("payload"))
                 result = {"status": "completed"}
             elif action == "clear_retreat_obstacle":
                 name = body["name"]
@@ -234,8 +236,6 @@ class ManipulationRuntime:
                     self.operation.clear()
                 try:
                     if action == "plan_to_joints":
-                        from dimos.msgs.sensor_msgs.JointState import JointState
-
                         result_plan = self.adapter.plan_to_joints(
                             {
                                 context.group_id: JointState(
@@ -248,12 +248,15 @@ class ManipulationRuntime:
                             ),
                         )
                     elif action == "plan_grasp_transit":
+                        if checked_transit is not None:
+                            options["checked_transit"] = checked_transit
                         result_plan = self.adapter._plan(
                             action,
                             self.pose(body["pregrasp"]),
                             grasp=self.pose(body["grasp"]),
                             planning_group=context.group_id,
                             speed_scale=getattr(self.config, "default_speed_scale", 1.0),
+                            **options,
                         )
                     else:
                         result_plan = self.adapter._plan(
@@ -286,7 +289,7 @@ class ManipulationRuntime:
                 try:
                     result = self.execute(context.actor_session, context.group_id, body, None)
                 except ExecutionNotStartedError as exc:
-                    return {"status": "rejected", "message": str(exc)}
+                    return {"status": "rejected", "code": exc.code, "message": str(exc)}
                 finally:
                     trajectory_task_context.reset(token)
             elif action == "set_gripper_position":
@@ -422,8 +425,11 @@ class ManipulationRuntime:
         if retire_generation is not None:
             self.retire_following(retire_generation)
 
-    def fresh(self, group: str) -> Any:
-        state = self.adapter.get_state()
+    def fresh(
+        self, group: str, *, state: ManipulationSnapshot | None = None,
+    ) -> PlanningGroupState:
+        if state is None:
+            state = self.adapter.get_state()
         observed = state.groups.get(group)
         if observed is None:
             raise ManipulationError("rejected", "unknown planning group")
@@ -469,14 +475,12 @@ class ManipulationRuntime:
                     previous = ts
                     samples = samples + 1 if value is not None and 0 <= value <= .005 else 0
                 if samples == 3:
-                    workers = () if payload is None else self.adapter.replace_payload(None)
+                    if payload is not None:
+                        self.adapter.replace_payload(None)
                     break
             time.sleep(.05)
         else:
             return False
-        for worker in workers:
-            if worker is not None:
-                worker.close()
         return True
 
     def target_retired(self, admission: ManipulationAdmission | None) -> bool:
@@ -984,8 +988,9 @@ class ManipulationRuntime:
         body: dict[str, Any],
         admission: ManipulationAdmission | None,
     ) -> dict[str, Any]:
-        self.fresh(group)
-        execution = self.adapter.get_state().execution_status.name
+        state = self.adapter.get_state()
+        self.fresh(group, state=state)
+        execution = state.execution_status.name
         with self.lock:
             self.require_owner(client_id, group)
             if self._pending_native is not None:
@@ -1245,6 +1250,8 @@ class ManipulationRuntime:
                 gripper_open_at_lower=self.config.gripper_open_at_lower,
                 gripper_joint_names=self.config.gripper_joint_names,
             )
+            if signature := getattr(self.config, "model_asset_signature", None):
+                self.descriptor["visual_signature"] = signature
         with self.lock:
             goal = self.session.target_key
             tracking = (
@@ -1560,10 +1567,43 @@ class ManipulationRuntime:
             generation = self.session.generation
             stopped = self.session.stopped
         finished = operation.advance(
-            self.adapter, stopped=stopped, feedback_max_age_s=self.config.feedback_max_age_s
+            self.adapter, stopped=stopped, feedback_max_age_s=self.config.feedback_max_age_s,
+            task_endpoint_samples=lambda group, after: self._owned_endpoint_samples(
+                generation, operation_id, group, after,
+            ),
         )
         with self.lock:
             if generation == self.session.generation and operation_id == self.operation.id:
                 self.operation = operation
                 if finished:
                     self.session.release_owner()
+
+    def _owned_endpoint_samples(
+        self, generation: int, operation_id: str | None, group: str, after: float,
+    ) -> list[tuple[JointState, PoseStamped]]:
+        def owns() -> bool:
+            with self.lock, self.tasks.lock:
+                task, plan = self.tasks.current, self.operation.plan
+                return (
+                    not self.session.stopped and self.session.generation == generation
+                    and self.operation.id == operation_id and task is not None
+                    and plan is not None and task.group_id == group
+                    and task.control_epoch == self._control_epoch
+                    and time.monotonic() < min(task.deadline, self._control_deadline)
+                    and self.adapter.protection.get("state") not in {"paused", "fault"}
+                    and (plan.get("task_id"), plan.get("task_generation"))
+                    == (task.task_id, task.task_generation)
+                )
+
+        measured = getattr(self.adapter.module, "measured_group_samples", None)
+        if not callable(measured):
+            raise EndpointSamplesUnavailableError("measured history unavailable")
+        if not owns():
+            raise EndpointSamplesUnavailableError("task ownership unavailable")
+        try:
+            samples = measured(group, after)
+        except (ValueError, RuntimeError, OSError):
+            raise EndpointSamplesUnavailableError("measured history read failed") from None
+        if not owns():
+            raise EndpointSamplesUnavailableError("task retired during history read")
+        return list(samples)

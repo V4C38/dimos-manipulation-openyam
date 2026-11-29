@@ -2,13 +2,24 @@
 
 import os
 from pathlib import Path
+from typing import Protocol
 
 from pydantic import Field, model_validator
 
+from dimos.core.core import rpc
+from dimos.manipulation.grasping.grasp_gen_spec import GraspGenSpec
 from dimos.manipulation.grasping.grasp_gen_x.module import GraspGenXConfig, GraspGenXModule
+from dimos.msgs.manipulation_msgs.GraspCandidateArray import GraspCandidateArray
+from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
 from dimos.protocol.service.spec import BaseConfig
 from dimos.utils.data import get_project_root
 import openyam_coordinator_agentic
+
+
+class BudgetedGraspGenSpec(GraspGenSpec, Protocol):
+    def propose_grasps_budgeted(
+        self, object_pointcloud: PointCloud2, sample_limit: int,
+    ) -> GraspCandidateArray: ...
 
 
 class GraspGenXSamplingConfig(BaseConfig):
@@ -32,6 +43,13 @@ class ConfiguredGraspGenXModule(GraspGenXModule):
     implementation = (
         "openyam_coordinator_agentic.grasping.grasp_gen_x.runtime:ConfiguredGraspGenXRuntimeModule"
     )
+
+    @rpc
+    def propose_grasps_budgeted(
+        self, object_pointcloud: PointCloud2, sample_limit: int,
+    ) -> GraspCandidateArray:
+        """Use a smaller first draw without changing the runtime's default budget."""
+        raise NotImplementedError
 
     def _runtime_env(self) -> dict[str, str]:
         env = super()._runtime_env()

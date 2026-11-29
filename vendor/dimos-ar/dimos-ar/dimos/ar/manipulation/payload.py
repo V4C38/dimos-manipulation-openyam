@@ -10,6 +10,8 @@ import xml.etree.ElementTree as ET
 
 from dimos.robot.assets.model import RobotModel
 
+_PAYLOAD_LINK = "observed_payload_box"
+
 
 def split_finger_sweeps(config: Any) -> tuple[Any, tuple[str, ...]]:
     """Move legacy swept meshes into rigid child links without changing geometry.
@@ -115,9 +117,41 @@ class PayloadBox:
         # Only intended finger contacts are excluded. Palm and arm remain checked.
         pairs = [
             *config.collision_exclusion_pairs,
-            *((finger, "observed_payload_box") for finger in contact_links),
+            *((finger, _PAYLOAD_LINK) for finger in contact_links),
         ]
         return config.model_copy(update={"model": model, "collision_exclusion_pairs": pairs})
+
+
+def supports_preview_payload_overlay(config: Any) -> bool:
+    """The advisory world must already have the collision links of the carried model."""
+    split, _ = split_finger_sweeps(config)
+    return split is config and ET.fromstring(config.model.load().xml).find(
+        f"link[@name='{_PAYLOAD_LINK}']"
+    ) is None
+
+
+def install_preview_payload(world: Any, payload: PayloadBox, carried_model: Any) -> None:
+    """Attach the exact box to RoboPlan's live TCP frame in a serialized preview worker."""
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    from dimos.manipulation.planning.world.roboplan_world import roboplan_core
+
+    transform = np.eye(4)
+    transform[:3, :3] = Rotation.from_euler("xyz", payload.rpy).as_matrix()
+    transform[:3, 3] = payload.xyz
+    world._scene.addBoxGeometry(
+        _PAYLOAD_LINK,
+        payload.parent_link,
+        roboplan_core.Box(*payload.size),
+        transform,
+        np.array([1.0, 0.0, 0.0, 1.0]),
+    )
+    configure_payload_collision_pairs(world, carried_model)
+
+
+def remove_preview_payload(world: Any) -> None:
+    world._scene.removeGeometry(_PAYLOAD_LINK)
 
 
 def configure_payload_collision_pairs(world: Any, config: Any) -> None:
@@ -128,7 +162,7 @@ def configure_payload_collision_pairs(world: Any, config: Any) -> None:
     the narrow configured contact exclusions. No distance or support exceptions.
     """
     root = ET.fromstring(config.model.load().xml)
-    payload = "observed_payload_box"
+    payload = _PAYLOAD_LINK
     if root.find(f"link[@name='{payload}']") is None:
         return
     scene = getattr(world, "_scene", None)

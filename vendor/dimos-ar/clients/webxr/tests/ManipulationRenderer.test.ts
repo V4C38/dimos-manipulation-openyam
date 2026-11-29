@@ -40,7 +40,7 @@ it("keeps the real EE placement while a visual copy catches its moving destinati
     expect(trail.visible).toBe(false);
   } finally { renderer.dispose(); }
 });
-const state: ManipulationState = {
+const state: ManipulationState & { model: NonNullable<ManipulationState["model"]> } = {
   type: "manipulation_state",
   available: true,
   root_pose: pose,
@@ -574,6 +574,35 @@ it("disposes shared model geometry once across measured, preview and tool clones
   }
 });
 
+
+it("aligns the OpenYAM visualization and ray targets without moving the measured marker", () => {
+  const load = vi.spyOn(GLTFLoader.prototype, "load").mockImplementation((_url, loaded) => {
+    const scene = new THREE.Group();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    mesh.name = "tool";
+    scene.add(mesh);
+    loaded({ scene } as never);
+  });
+  const renderer = new ManipulationRenderer();
+  const models = (renderer as any).modelRenderer;
+  try {
+    applyRenderer(renderer, { now: 1, state: { ...state, model: {
+      ...state.model, visual_profile: "openyam", asset_url: "/openyam.glb",
+    } } });
+    expect(models.previewMeshes.get("tool").getWorldPosition(new THREE.Vector3()).y).toBeCloseTo(.10);
+    expect(models.ghosts.get("tool").getWorldPosition(new THREE.Vector3()).y).toBeCloseTo(.10);
+    expect(renderer.measuredHandle.object.getWorldPosition(new THREE.Vector3()).y).toBeCloseTo(0);
+
+    applyRenderer(renderer, { now: 1.1, state: { ...state, model: {
+      ...state.model, revision: "generic", asset_url: "/generic.glb",
+    } } });
+    expect(models.previewMeshes.get("tool").getWorldPosition(new THREE.Vector3()).y).toBeCloseTo(0);
+    expect(models.ghosts.get("tool").getWorldPosition(new THREE.Vector3()).y).toBeCloseTo(0);
+  } finally {
+    renderer.dispose();
+    load.mockRestore();
+  }
+});
 
 it("shows only the outline on hover and fades the selected fill while preserving mesh picking", () => {
   const load = vi.spyOn(GLTFLoader.prototype, "load").mockImplementation((_url, loaded) => {

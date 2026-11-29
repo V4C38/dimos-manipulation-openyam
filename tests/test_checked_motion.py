@@ -1,5 +1,7 @@
 """OpenYAM's alternate IK seed uses the calibrated base and respects its limits."""
 
+from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,6 +12,65 @@ from dimos.msgs.geometry_msgs.Quaternion import Quaternion
 from dimos.msgs.sensor_msgs.JointState import JointState
 from openyam_coordinator_agentic.checked_motion import CheckedManipulationModule
 from openyam_coordinator_agentic.model_roles import COMMAND_JOINTS
+
+
+def test_measured_history_preserves_exact_native_fk_and_joint_samples():
+    from dimos.manipulation.planning.factory import create_planning_specs, create_world
+    from openyam_coordinator_agentic.blueprints.ar import (
+        ARCheckedManipulationConfig,
+        make_openyam_ar_grasp_agent,
+    )
+    from openyam_coordinator_agentic.config import load_workspace_config
+
+    workspace = load_workspace_config(Path("workspace-config/openyam_bench.json"))
+    blueprint = make_openyam_ar_grasp_agent(workspace).solidify()
+    atom = next(item for item in blueprint.active_blueprints
+                if item.module.__name__ == "ARCheckedManipulationModule")
+    config = ARCheckedManipulationConfig(**atom.kwargs)
+    world = create_world(backend=config.world_backend, visualization=config.visualization)
+    specs = create_planning_specs(
+        world=world,
+        world_backend=config.world_backend,
+        planner=config.planner,
+        kinematics=config.kinematics,
+        trajectory_parametrization=config.trajectory_parametrization,
+    )
+    monitor = specs.world_monitor
+    monitor.load_model(config.model)
+    monitor.finalize()
+    group = next(item for item in config.model.planning_groups if item.name == "manipulator")
+    names = list(config.model.joint_names)
+    samples = [
+        JointState(
+            ts=100.0 + index / 100,
+            frame_id="measured",
+            name=names,
+            position=[.02 * joint + .0001 * index for joint in range(len(names))],
+            velocity=[.001] * len(names),
+        )
+        for index in range(48)
+    ]
+    module = SimpleNamespace(
+        _world_monitor=monitor,
+        _contact_trace_lock=Lock(),
+        _measured_feedback=samples,
+        config=config,
+        list_planning_groups=lambda: [
+            SimpleNamespace(id=group.name, joint_names=group.joint_names)
+        ],
+    )
+    requested = samples[1:]
+    expected = [monitor.get_group_ee_pose(group.name, sample) for sample in requested]
+    observed = CheckedManipulationModule.measured_group_samples(module, group.name, samples[0].ts)
+
+    assert [pose.lcm_encode() for _, pose in observed] == [pose.lcm_encode() for pose in expected]
+    indices = [names.index(name) for name in group.joint_names]
+    for (joints, _), original in zip(observed, requested, strict=True):
+        assert joints.ts == original.ts
+        assert joints.frame_id == original.frame_id
+        assert joints.name == list(group.joint_names)
+        assert joints.position == [original.position[index] for index in indices]
+        assert joints.velocity == [original.velocity[index] for index in indices]
 
 
 @pytest.mark.parametrize("limit, expected", [(-2.6, -np.pi / 2), (-1.5, None)])

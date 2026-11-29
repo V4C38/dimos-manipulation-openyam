@@ -104,12 +104,12 @@ it("shows the authoritative executing phase even with a retained preview sample"
   c.apply({ type: "spatial_intent_result", request_id: requestId, status: "accepted", task_id: "task" });
   c.apply({ type: "spatial_task", task_id: "task", phase: "preview", revision: 1 });
   c.apply(preview());
-  expect(c.activity).toBe("Previewing");
+  expect(c.activity).toBe("Planning");
   c.apply({ type: "spatial_task", task_id: "task", phase: "executing", revision: 2 });
   expect(c.previewJoints).toEqual({ j: 0 });
   expect(c.activity).toBe("Executing");
   c.apply({ type: "spatial_task", task_id: "task", phase: "preview", revision: 3 });
-  expect(c.activity).toBe("Previewing");
+  expect(c.activity).toBe("Planning");
 });
 
 it("lets Reset supersede advisory Preview and ignores both late replies", () => {

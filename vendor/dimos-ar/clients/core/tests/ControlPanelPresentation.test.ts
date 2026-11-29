@@ -5,7 +5,7 @@ import { helloAt } from "./support/SessionFixture";
 it("uses one set of panel proportions and command labels across hosts", () => {
   expect(CONTROL_PANEL_LAYOUT.width / CONTROL_PANEL_LAYOUT.height).toBeCloseTo(0.9 / 0.76);
   expect(CONTROL_PANEL_COPY.send).toBe("Send to agent");
-  expect(robotBadgeText("Go2", "Connected", true, "Following Path")).toBe("Go2\nSelected · Following path");
+  expect(robotBadgeText("Go2", "Connected", true, "Executing")).toBe("Go2\nSelected · Executing");
   expect(robotBadgeText("Go2", "Disconnected", true, "Idle")).toBe("Go2\nDisconnected");
 });
 it("names fiducial localization and keeps guidance appropriate to the providers", () => {

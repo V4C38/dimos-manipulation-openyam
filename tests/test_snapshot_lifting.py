@@ -8,10 +8,32 @@ import pytest
 
 pytest.importorskip("dimos")
 
+from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
 from openyam_coordinator_agentic.dense_scene_registration import (
+    DenseObjectSceneRegistrationModule,
     SnapshotImageDetections3DPC,
     _record_scan_evidence,
+    _remove_detached_depth_fragments,
 )
+
+
+def test_scene_projection_preserves_transformed_float32_coordinates():
+    depth = SimpleNamespace(data=np.array([[0, 541, 553], [2000, 619, 794]], dtype=np.uint16), ts=1.05)
+    info = SimpleNamespace(frame_id="optical", K=[420., 0., 1., 0., 423., .4, 0., 0., 1.])
+    matrix = np.array([[0., -1., 0., .05], [1., 0., 0., -.28], [0., 0., 1., .11], [0., 0., 0., 1.]])
+    transform = SimpleNamespace(frame_id="world", to_matrix=lambda: matrix)
+    z = depth.data.astype(np.float32) * .001
+    rows, cols = np.indices(z.shape)
+    valid = (z > 0) & (z < 2)
+    source = PointCloud2.from_numpy(np.column_stack((
+        (cols[valid] - info.K[2]) * z[valid] / info.K[0],
+        (rows[valid] - info.K[5]) * z[valid] / info.K[4],
+        z[valid],
+    )), frame_id=info.frame_id, timestamp=depth.ts)
+    expected = source.transform(transform)
+    actual = DenseObjectSceneRegistrationModule._project_scene_cloud((depth, transform, info))
+    np.testing.assert_array_equal(actual.points_f32(), expected.points_f32())
+    assert (actual.frame_id, actual.ts) == ("world", depth.ts)
 
 
 def test_scan_evidence_pairs_original_and_eroded_masks(tmp_path):
@@ -56,3 +78,359 @@ def test_lifting_disables_second_erosion_and_drops_empty_result():
     assert output.detections == [result]
     assert lift.call_count == 2
     assert all(call.kwargs["mask_scale"] == 1.0 for call in lift.call_args_list)
+
+
+def test_isolated_depth_echo_does_not_shift_the_registered_box():
+    surface = np.array([[x * 0.002, y * 0.002, 0.02] for x in range(5) for y in range(5)])
+    echo = np.array([[0.08, 0.02, 0.005]])
+    cloud = PointCloud2.from_numpy(np.concatenate((surface, echo)), "world", 3)
+
+    cleaned = _remove_detached_depth_fragments(cloud, 0.002)
+
+    np.testing.assert_allclose(cleaned.points_f32(), surface)
+    assert (cleaned.frame_id, cleaned.ts) == ("world", 3)
+
+
+def test_detached_depth_cleanup_preserves_multiple_substantial_surfaces():
+    surface = np.array([[x * 0.002, y * 0.002, 0.02] for x in range(5) for y in range(5)])
+    cloud = PointCloud2.from_numpy(
+        np.concatenate((surface, surface + [0.04, 0, 0])), "world", 3,
+    )
+
+    assert _remove_detached_depth_fragments(cloud, 0.002) is cloud
+
+
+def test_apple_boundary_restores_only_nearby_masked_measured_surface(monkeypatch):
+    from openyam_coordinator_agentic import dense_scene_registration as registration
+
+    monkeypatch.setattr(registration, "fit_apple_shell", lambda *_: (
+        np.array([0, 0, 0.005]), np.repeat(0.035, 3), 0.001, np.array([0.01, 0]),
+    ))
+    cloud = PointCloud2.from_numpy(np.array([[0, 0, 0.04]]), "world", 3)
+    depth = SimpleNamespace(data=np.array([[540, 540, 540, 700]], dtype=np.uint16))
+    info = SimpleNamespace(K=np.diag([100, 100, 1]).ravel())
+    transform = np.eye(4)
+    transform[2, 3] = -0.5
+    owned_mask = np.array([[True, False, False, False]])
+    boundary_mask = np.array([[True, True, False, True]])
+
+    updated, restored_mask = registration._restore_apple_mask_boundary(
+        cloud, owned_mask, depth, info, SimpleNamespace(to_matrix=lambda: transform),
+        -0.02, 0.002, boundary_mask=boundary_mask,
+    )
+
+    np.testing.assert_array_equal(restored_mask, [[True, True, False, False]])
+
+    np.testing.assert_allclose(
+        updated.points_f32()[np.argsort(updated.points_f32()[:, 0])],
+        [[0, 0, 0.04], [0.0054, 0, 0.04]], atol=1e-6,
+    )
+    assert (updated.frame_id, updated.ts) == ("world", 3)
+
+
+def test_apple_boundary_continuity_checks_raw_neighbors_before_voxelizing(monkeypatch):
+    from openyam_coordinator_agentic import dense_scene_registration as registration
+
+    monkeypatch.setattr(registration, "fit_apple_shell", lambda *_: (
+        np.array([0, 0, 0.005]), np.repeat(0.020, 3), 0.001, np.array([0.01, 0]),
+    ))
+    frame = np.full((3, 4), 540, dtype=np.uint16)
+    frame[1, 2] = 490
+    mask = np.zeros_like(frame, dtype=bool)
+    mask[0, 1] = mask[1, 0] = mask[2, 2] = mask[1, 3] = mask[2, 0] = True
+    boundary = np.ones_like(mask)
+    boundary[2, 1] = False  # Another detector owns this ray.
+    cloud = PointCloud2.from_numpy(np.array([[.00054, .00054, .04]]), "world", 3)
+    transform = np.eye(4)
+    transform[2, 3] = -.5
+    _, updated = registration._restore_apple_mask_boundary(
+        cloud, mask, SimpleNamespace(data=frame),
+        SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel()),
+        SimpleNamespace(to_matrix=lambda: transform), -.02, .002, boundary_mask=boundary,
+    )
+
+    assert updated[1, 1]  # Two owned cardinal neighbors at the same depth.
+    assert not updated[1, 2]  # Two owned neighbors, but a separate depth.
+    assert not updated[0, 2]  # Only one owned neighbor.
+    assert not updated[2, 1]  # Another detector owns this ray.
+
+
+def test_live_apple_ownership_continues_only_through_measured_depth(monkeypatch):
+    from openyam_coordinator_agentic import dense_scene_registration as registration
+
+    monkeypatch.setattr(registration, "fit_apple_shell", lambda *_: (
+        np.array([0, 0, 0.017]), np.repeat(0.020, 3), 0.001, np.array([0.01, 0]),
+    ))
+    frame = np.array([[530, 533, 530, 530, 530], [530, 530, 602, 530, 530]], dtype=np.uint16)
+    mask = np.zeros_like(frame, dtype=bool)
+    mask[0, 0] = True
+    unclaimed = ~mask
+    unclaimed[:, 3] = False
+    transform = np.eye(4)
+    transform[2, 3] = -.5
+    cloud = PointCloud2.from_numpy(np.array([[0, 0, .03]]), "world", 3)
+    _, updated = registration._restore_apple_mask_boundary(
+        cloud, mask, SimpleNamespace(data=frame),
+        SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel()),
+        SimpleNamespace(to_matrix=lambda: transform),
+        -.02, .002, boundary_mask=mask, unclaimed=unclaimed,
+    )
+
+    np.testing.assert_array_equal(
+        updated, [[True, True, True, False, False], [True, True, False, False, False]],
+    )
+
+
+def test_live_raw_mask_requires_a_supported_apple_shell(monkeypatch):
+    from openyam_coordinator_agentic import dense_scene_registration as registration
+
+    monkeypatch.setattr(registration, "fit_apple_shell", lambda *_: None)
+    cloud = PointCloud2.from_numpy(np.array([[0, 0, .03]]), "world", 3)
+    mask = np.ones((2, 2), dtype=bool)
+    original, owned_rays = registration._restore_apple_mask_boundary(
+        cloud, mask, SimpleNamespace(), SimpleNamespace(), None, -.02, .002, unclaimed=~mask,
+    )
+
+    assert original is cloud
+    assert not owned_rays.any()
+
+
+@pytest.mark.parametrize("mode", ["unchanged", "moved", "stale_frame", "cleared", "cleared_during_depth"])
+def test_restore_failed_lift_requires_fresh_same_source_without_catalog_changes(mode):
+    from threading import RLock
+    from unittest.mock import Mock
+
+    from openyam_coordinator_agentic.observation_registry import ObservationRegistry
+
+    registry = ObservationRegistry()
+    cloud = Mock()
+    observation = registry.replace_labels(
+        ["apple"], [("apple", (0., 0., 0.), 1., SimpleNamespace(pointcloud=cloud))],
+    )[0]
+    registry.set_state(observation.object_id, "held")
+    catalog_revision = registry.revision
+    snapshot = object()
+    owner = SimpleNamespace(
+        _scene_commit_lock=RLock(), registry=registry,
+        _live_depth_snapshot=Mock(return_value=None if mode == "stale_frame" else snapshot),
+    )
+
+    def verify(pointcloud, scene):
+        assert pointcloud is cloud and scene is snapshot
+        if mode == "moved":
+            raise ValueError("Object moved or is obscured. Detect again.")
+        if mode == "cleared_during_depth":
+            registry.clear_observed()
+
+    owner._verify_pickup_depth = Mock(side_effect=verify)
+    if mode == "cleared":
+        registry.clear_observed()
+    restored = DenseObjectSceneRegistrationModule.restore_verified_pickup_source(
+        owner, observation.object_id, observation.revision, catalog_revision, 4.0,
+    )
+    assert restored is (mode == "unchanged")
+    current = registry.resolve(observation.object_id)
+    assert current.revision == observation.revision
+    assert current.state == ("observed" if restored else "held")
+    if mode == "cleared":
+        owner._live_depth_snapshot.assert_not_called()
+    else:
+        owner._live_depth_snapshot.assert_called_once_with(4.0)
+    if mode == "stale_frame":
+        owner._verify_pickup_depth.assert_not_called()
+
+
+def test_fresh_apple_scene_excludes_owned_rays_before_voxelization():
+    from dimos.msgs.sensor_msgs.Image import Image
+
+    frame = np.array([[500, 540, 540]], dtype=np.uint16)
+    depth = Image(data=frame, frame_id="optical", ts=3)
+    transform = np.eye(4)
+    transform[2, 3] = -.5
+    world_from_optical = SimpleNamespace(frame_id="world", to_matrix=lambda: transform)
+    info = SimpleNamespace(K=np.diag([500, 500, 1]).ravel())
+    owner = SimpleNamespace(
+        config=SimpleNamespace(support_plane_z_m=0.),
+        _project_scene_cloud=DenseObjectSceneRegistrationModule._project_scene_cloud,
+    )
+    result = DenseObjectSceneRegistrationModule._project_apple_pickup_scene(
+        owner, (depth, world_from_optical, info), np.array([[True, True, False]]),
+    )
+    np.testing.assert_allclose(result.points_f32(), [[0, 0, 0], [.00216, 0, .04]], atol=1e-6)
+    np.testing.assert_array_equal(depth.data, frame)
+
+
+def test_apple_collision_scene_keeps_neighbors_outside_the_owned_mask():
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        DenseObjectSceneRegistrationModule,
+    )
+
+    owner = SimpleNamespace(config=SimpleNamespace(
+        object_voxel_downsample_m=0.002, support_plane_z_m=0, object_surface_margin_m=0.003,
+    ))
+    observed = PointCloud2.from_numpy(np.array([[0, 0, 0.5]]), "world", 3)
+    scene = PointCloud2.from_numpy(np.array([[0, 0, 0.5], [0.001, 0, 0.5]]), "world", 3)
+    optical = SimpleNamespace(to_matrix=lambda: np.eye(4))
+    info = SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel())
+
+    remaining = DenseObjectSceneRegistrationModule._exclude_scene_object(
+        owner, scene, observed, mask=np.array([[1, 0, 0]]), mask_snapshot=(None, optical, info),
+    )
+
+    np.testing.assert_allclose(remaining.points_f32(), [[0.001, 0, 0.5]], atol=1e-6)
+
+
+def _live_identity_fixture():
+    from dimos.msgs.geometry_msgs.Transform import Transform
+
+    rows, cols = np.indices((5, 5))
+    points = np.column_stack((cols.ravel() * .001, rows.ravel() * .001, np.ones(25)))
+    cloud = PointCloud2.from_numpy(points, "world", 3.0)
+    depth = SimpleNamespace(data=np.full((8, 8), 1000, dtype=np.uint16), ts=3.0,
+                            frame_id="optical")
+    transform = Transform(frame_id="world", child_frame_id="optical")
+    info = SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel(), height=8, width=8,
+                           frame_id="optical")
+    mask = np.zeros((8, 8), dtype=bool)
+    mask[:5, :5] = True
+    return cloud, (depth, transform, info), mask
+
+
+def test_live_apple_match_uses_unique_projected_depth_pixels():
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        DenseObjectSceneRegistrationModule,
+    )
+
+    cloud, snapshot, mask = _live_identity_fixture()
+    apple = SimpleNamespace(name="apple", mask=mask)
+    overlapping_apple = SimpleNamespace(name="apple", mask=np.rot90(mask))
+    competing_label = SimpleNamespace(name="ipad", mask=mask)
+    match = DenseObjectSceneRegistrationModule._match_live_apple
+
+    assert match([apple, competing_label], cloud, snapshot) is apple
+    assert match([overlapping_apple], cloud, snapshot) is None
+    assert match([apple, SimpleNamespace(name="apple", mask=mask.copy())], cloud, snapshot) is None
+
+
+def test_live_apple_annotation_reuses_shared_lift_and_rejects_drift():
+    from threading import Lock
+    from unittest.mock import Mock
+
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        DenseObjectSceneRegistrationModule as Registration,
+    )
+
+    cloud, snapshot, mask = _live_identity_fixture()
+    fresh = PointCloud2.from_numpy(cloud.points_f32(), "world", 2.99)
+    color = SimpleNamespace(ts=2.99, frame_id="optical", shape=(8, 8, 3))
+    apple = SimpleNamespace(name="apple", mask=mask)
+    competing = SimpleNamespace(name="ipad", mask=mask.copy())
+    detections = [apple, competing]
+    detector = SimpleNamespace(predict_image=Mock(return_value=detections))
+    geometry = SimpleNamespace(pointcloud=fresh, mask=mask)
+    lift = Mock(return_value=[("apple", (0., 0., 1.), color.ts, geometry)])
+    owner = SimpleNamespace(
+        config=SimpleNamespace(max_rgb_depth_skew_s=.03),
+        _frames_lock=Lock(), _scan_lock=Lock(), _recent_color=[color],
+        _scan_detector=Mock(return_value=detector),
+        _match_live_apple=Registration._match_live_apple,
+        _lift_scan_candidates=lift,
+    )
+    refresh = Registration._refresh_live_apple
+    updated_cloud, updated_mask = refresh(owner, cloud, snapshot)
+    detector.predict_image.assert_called_once_with(color)
+    # The shared lifter must see the whole batch for competing-pixel ownership.
+    lift.assert_called_once_with(detections, color, snapshot[0], snapshot[2], -snapshot[1],
+                                 prompt_free=True, only=apple)
+    assert updated_cloud is fresh and updated_cloud.ts == snapshot[0].ts
+    assert updated_mask is mask
+    geometry.pointcloud = PointCloud2.from_numpy(cloud.points_f32() + [.1, 0, 0], "world", 3)
+    assert refresh(owner, cloud, snapshot) is None
+
+
+def test_live_pickup_annotates_only_after_existing_depth_and_preserves_registry(monkeypatch):
+    from threading import RLock
+    from unittest.mock import Mock
+
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        DenseObjectSceneRegistrationModule as Registration,
+    )
+
+    cloud, snapshot, mask = _live_identity_fixture()
+    observation = SimpleNamespace(
+        object_id="recorded-apple", revision=7, state="observed", label="apple",
+        geometry=SimpleNamespace(pointcloud=cloud),
+    )
+    refreshed = PointCloud2.from_numpy(cloud.points_f32(), "world", cloud.ts)
+    projected = Mock()
+    result = Mock()
+    result.voxel_downsample.return_value = "fresh scene"
+    fallback = Mock()
+    fallback.voxel_downsample.return_value = "original scene"
+    order = []
+    monkeypatch.setattr("openyam_coordinator_agentic.dense_scene_registration.time.time", lambda: 3.0)
+    owner = SimpleNamespace(
+        registry=SimpleNamespace(resolve=Mock(return_value=observation)),
+        config=SimpleNamespace(max_frame_age_s=2.0),
+        _scene_commit_lock=RLock(),
+        _live_depth_snapshot=lambda: snapshot,
+        _verify_pickup_depth=Mock(side_effect=lambda *_: order.append("verify") or cloud),
+        _refresh_live_apple=Mock(side_effect=lambda *_: order.append("annotate") or (refreshed, mask)),
+        confirm_pickup_source=Mock(return_value=True),
+        _project_scene_cloud=Mock(return_value=projected),
+        _project_apple_pickup_scene=Mock(return_value=result),
+        _exclude_observed_geometry=Mock(return_value=fallback),
+    )
+    pickup = Registration.get_live_pickup_snapshot
+    assert pickup(owner, "recorded-apple", 7) == (refreshed, "fresh scene")
+    assert order == ["verify", "annotate"]
+    owner._project_apple_pickup_scene.assert_called_once_with(snapshot, mask)
+    assert (observation.object_id, observation.revision, observation.geometry.pointcloud) == (
+        "recorded-apple", 7, cloud,
+    )
+
+    owner._refresh_live_apple.side_effect = None
+    owner._refresh_live_apple.return_value = None
+    assert pickup(owner, "recorded-apple", 7) == (cloud, "original scene")
+    owner._exclude_observed_geometry.assert_called_once_with(projected, cloud, observation)
+
+    owner._refresh_live_apple.reset_mock()
+    owner._verify_pickup_depth.side_effect = ValueError("Object moved or is obscured. Detect again.")
+    with pytest.raises(ValueError, match="Object moved"):
+        pickup(owner, "recorded-apple", 7)
+    owner._refresh_live_apple.assert_not_called()
+
+
+def test_cold_apple_annotation_rechecks_new_depth_instead_of_using_aged_scene(monkeypatch):
+    from threading import RLock
+    from unittest.mock import Mock
+
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        DenseObjectSceneRegistrationModule as Registration,
+    )
+
+    cloud, first, mask = _live_identity_fixture()
+    newer = (SimpleNamespace(ts=7.0), *first[1:])
+    observation = SimpleNamespace(
+        object_id="apple", revision=1, state="observed", label="apple",
+        geometry=SimpleNamespace(pointcloud=cloud),
+    )
+    result = Mock()
+    result.voxel_downsample.return_value = "new scene"
+    owner = SimpleNamespace(
+        registry=SimpleNamespace(resolve=Mock(return_value=observation)),
+        config=SimpleNamespace(max_frame_age_s=2.0), _scene_commit_lock=RLock(),
+        _live_depth_snapshot=Mock(side_effect=[first, newer]),
+        _verify_pickup_depth=Mock(return_value=cloud),
+        _refresh_live_apple=Mock(return_value=(cloud, mask)),
+        confirm_pickup_source=Mock(return_value=True),
+        _project_scene_cloud=Mock(),
+        _exclude_scene_object=Mock(),
+        _exclude_observed_geometry=Mock(return_value=result),
+    )
+
+    monkeypatch.setattr("openyam_coordinator_agentic.dense_scene_registration.time.time", lambda: 7.0)
+    assert Registration.get_live_pickup_snapshot(owner, "apple", 1) == (cloud, "new scene")
+    assert [call.args[1] for call in owner._verify_pickup_depth.call_args_list] == [first, newer]
+    owner._project_scene_cloud.assert_called_once_with(newer)
+    owner._exclude_scene_object.assert_not_called()

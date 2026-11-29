@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from dimos.ar.manipulation.operation import NativeAdmission
+from dimos.ar.manipulation.operation import EndpointSamplesUnavailableError, NativeAdmission
 from dimos.ar.manipulation.task import TaskContext
 from test_support.manipulation import command, runtime
 
@@ -44,13 +44,41 @@ def test_task_context_refresh_uses_authoritative_heartbeat_deadline():
         value.task_read(stale, "task_context", {})
 
 
+def test_endpoint_samples_require_same_live_task_before_and_after_native_read():
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    value._control_epoch = context.control_epoch
+    value._control_deadline = context.deadline
+    value.operation.plan = {"task_id": context.task_id, "task_generation": context.task_generation}
+    value.operation.begin("move", "executing")
+    measured = Mock(return_value=[("joint-state", "pose")])
+    value.adapter.module.measured_group_samples = measured
+    generation = value.session.generation
+
+    with pytest.raises(EndpointSamplesUnavailableError, match="task ownership unavailable"):
+        value._owned_endpoint_samples(generation, "other", "arm", 0.0)
+    with pytest.raises(EndpointSamplesUnavailableError, match="task ownership unavailable"):
+        value._owned_endpoint_samples(generation, "move", "other", 0.0)
+    measured.assert_not_called()
+    assert value._owned_endpoint_samples(generation, "move", "arm", 0.0) == measured.return_value
+
+    def retire_during_read(*args):
+        value.tasks.retire(context)
+        return measured.return_value
+
+    measured.side_effect = retire_during_read
+    with pytest.raises(EndpointSamplesUnavailableError, match="task retired during history read"):
+        value._owned_endpoint_samples(generation, "move", "arm", 0.0)
+
+
 @pytest.mark.parametrize(("position", "advancing", "expected"), [
     (0.002, True, True), (.132, True, False), (.002, False, False),
 ])
 def test_resume_detaches_only_a_confirmed_empty_payload(position, advancing, expected):
     value = task_runtime()
     value.adapter.payload = SimpleNamespace(object_id="apple", revision=2)
-    value.adapter.replace_payload = Mock(return_value=(None, None))
+    value.adapter.replace_payload = Mock()
     cached = time.time()
     value.fresh_gripper = Mock(side_effect=lambda _group: (
         time.time() if advancing else cached, position
@@ -188,7 +216,7 @@ def test_release_keeps_strict_scene_and_scopes_finger_contact_to_exact_retreat(m
                         dimensions=(0.06, 0.06, 0.06))
     monitor = value.adapter.module._world_monitor = Mock()
     value.adapter.payload = SimpleNamespace(object_id="apple")
-    value.adapter.replace_payload = Mock(return_value=(None, None))
+    value.adapter.replace_payload = Mock()
     value.task_command(context, "release_payload", {
         "obstacle": obstacle, "scoped_finger_retreat": True,
     })

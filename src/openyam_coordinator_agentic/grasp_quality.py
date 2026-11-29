@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
+from itertools import product
 from typing import Any
 
 import numpy as np
 from pydantic import Field
+from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
+from dimos.msgs.geometry_msgs.Pose import Pose
 from dimos.msgs.manipulation_msgs.GraspCandidate import GraspCandidate
 from dimos.msgs.manipulation_msgs.GraspCandidateArray import GraspCandidateArray
 from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
+from dimos.msgs.std_msgs.Header import Header
 from dimos.protocol.service.spec import BaseConfig
 from openyam_coordinator_agentic.gripper_geometry import GripperGeometry
 
 _HISTORICAL_TOP_MAX_TILT_DEG = 45.0
 _HISTORICAL_SIDE_MIN_TILT_DEG = 60.0
 _HISTORICAL_SIDE_SCORE_SCALE = 0.5
+APPLE_PREFERRED_BITE_DEPTH_M = 0.040
+AppleShell = tuple[np.ndarray, np.ndarray, float, np.ndarray]
 
 
 class GraspQualityConfig(BaseConfig):
@@ -44,10 +51,11 @@ class GraspQualityConfig(BaseConfig):
     max_candidates: int = Field(default=100, gt=0)
 
 
-def pose_matrix(candidate: GraspCandidate) -> np.ndarray:
+def pose_matrix(candidate: GraspCandidate | Pose) -> np.ndarray:
+    pose = candidate.pose if isinstance(candidate, GraspCandidate) else candidate
     matrix = np.eye(4)
-    matrix[:3, :3] = candidate.pose.orientation.to_rotation_matrix()
-    matrix[:3, 3] = candidate.pose.position.to_list()
+    matrix[:3, :3] = pose.orientation.to_rotation_matrix()
+    matrix[:3, 3] = pose.position.to_list()
     return matrix
 
 
@@ -63,6 +71,109 @@ def similar_grasp(a: np.ndarray, b: np.ndarray, distance: float, angle_deg: floa
     return min(angles) < angle_deg
 
 
+def _closing_span_bounds(values: np.ndarray) -> tuple[float, float]:
+    """Compute the two linear quantiles in a private, nonempty slab sample."""
+    last = len(values) - 1
+    lo_rank, hi_rank = 0.02 * last, 0.98 * last
+    lo, hi = int(lo_rank), int(hi_rank)
+    lo_next, hi_next = min(lo + 1, last), min(hi + 1, last)
+    values.partition((lo, lo_next, hi, hi_next))
+
+    def interpolate(rank: float, lower: int, upper: int) -> float:
+        weight = rank - lower
+        first, second = values[lower], values[upper]
+        delta = second - first
+        # Match NumPy's linear interpolation from the closer endpoint.
+        if weight >= 0.5:
+            return float(second - delta * (1 - weight))
+        return float(first + delta * weight)
+
+    return interpolate(lo_rank, lo, lo_next), interpolate(hi_rank, hi, hi_next)
+
+
+def apple_closing_center(cloud: PointCloud2, support_z: float) -> np.ndarray | None:
+    """Estimate the hidden side of an apple resting on the known bench plane."""
+    points = cloud.points_f32().astype(float)
+    if len(points) < 100 or not np.all(np.isfinite(points)):
+        return None
+    low, high = np.quantile(points, [0.02, 0.98], axis=0)
+    center_xy = (low[:2] + high[:2]) / 2
+    radius = float(np.clip((high[2] - support_z) / 2, 0.021, 0.059))
+    lower_xy, upper_xy = center_xy - 0.025, center_xy + 0.025
+
+    def residual(values: np.ndarray) -> np.ndarray:
+        radii = np.broadcast_to(values[2:], (3,))
+        center = np.array([*values[:2], support_z + radii[-1]])
+        return radii.min() * (np.linalg.norm((points - center) / radii, axis=1) - 1)
+
+    def fit(radii: list[float]) -> np.ndarray | None:
+        result = least_squares(
+            residual, [*center_xy, *radii],
+            bounds=([*lower_xy, *([0.02] * len(radii))], [*upper_xy, *([0.06] * len(radii))]),
+            loss="huber", f_scale=0.002, max_nfev=30,
+        )
+        if not result.success or np.median(np.abs(result.fun)) > 0.004:
+            return None
+        return np.array([*result.x[:2], support_z + result.x[-1]])
+
+    sphere = fit([radius])
+    if sphere is None:
+        return None
+    ellipsoid = fit([radius] * 3)
+    if ellipsoid is None or np.linalg.norm(sphere - ellipsoid) > 0.015:
+        return sphere
+    return (sphere + ellipsoid) / 2
+
+
+def fit_apple_shell(
+    cloud: PointCloud2, support_z: float,
+) -> AppleShell | None:
+    """Fit the observed part of an apple constrained to the bench plane."""
+    center = apple_closing_center(cloud, support_z)
+    if center is None:
+        return None
+    points = cloud.points_f32()
+    points = points[points[:, 2] > support_z + 0.008]
+    step = max(1, len(points) // 450)
+    if step > 1:
+        # Voxel output order can change while representing the same surface.
+        # Take the same spatial samples for the fit on each replay.
+        ordered = np.lexsort((points[:, 2], points[:, 1], points[:, 0]))
+        points = points[ordered[::step]]
+    if len(points) < 100:
+        return None
+    height = center[2] - support_z
+    surface = points - center
+
+    def residual(horizontal_radii: np.ndarray) -> np.ndarray:
+        radii = np.r_[horizontal_radii, height]
+        return radii.min() * (np.linalg.norm(surface / radii, axis=1) - 1)
+
+    fit = least_squares(
+        residual, [height, height], bounds=(0.020, 0.060),
+        loss="huber", f_scale=0.002, max_nfev=30,
+    )
+    shell_error = float(np.quantile(np.abs(fit.fun), 0.9))
+    if not fit.success or shell_error > 0.006:
+        return None
+    return center, np.r_[fit.x, height], shell_error, center[:2] - np.median(points[:, :2], axis=0)
+
+
+def level_closing_axis(axes: np.ndarray) -> np.ndarray | None:
+    """Keep both jaws at the same height while preserving the approach plane."""
+    closing = axes[:, 1].copy()
+    if abs(closing[2]) < 0.12:
+        return None
+    closing[2] = 0
+    length = np.linalg.norm(closing)
+    if length < 0.5:
+        return None
+    closing /= length
+    approach = axes[:, 2] - (axes[:, 2] @ closing) * closing
+    approach /= np.linalg.norm(approach)
+    return np.column_stack([np.cross(closing, approach), closing, approach])
+
+
 class GraspQualityFilter:
     def __init__(
         self,
@@ -76,6 +187,285 @@ class GraspQualityFilter:
         self._grasp_from_tcp = np.linalg.inv(np.asarray(grasp_frame_to_tcp, dtype=float))
         self.config = config
         self.geometry = geometry
+        self._object_geometry: tuple[np.ndarray, int, np.ndarray] | None = None
+        self._scene_geometry: tuple[np.ndarray, np.ndarray, cKDTree] | None = None
+        self._sweep_geometry: tuple[
+            np.ndarray, np.ndarray, GripperGeometry,
+            dict[tuple[bytes, float, float, float, bool], str | None],
+        ] | None = None
+
+    def apple_bite(
+        self, transform: np.ndarray, shell: AppleShell,
+    ) -> tuple[bool, float, float | None]:
+        depth, pads = self._apple_bite_geometry(transform, shell)
+        balance = None if pads is None else abs(pads[0] - pads[1])
+        return depth <= 0.046 and balance is not None and balance <= 0.009, depth, balance
+
+    def _apple_bite_geometry(
+        self, transform: np.ndarray, shell: AppleShell,
+    ) -> tuple[float, tuple[float, float] | None]:
+        center, radii, _, _ = shell
+        depth = float((transform[:3, 3] - center) @ transform[:3, 2])
+        contact = self.geometry.ellipsoid_finger_contact(
+            transform, center, radii, approach_distance=0.0, clearance=0.0,
+            jaw_travel=float(self._open_extents[0] / 2),
+        )
+        return depth, None if contact is None else contact[1]
+
+    def apple_contact_corrections(
+        self,
+        attained: np.ndarray,
+        shell: AppleShell,
+        cloud: PointCloud2,
+        scene: PointCloud2,
+        *,
+        support_z: float,
+        raw_score: float,
+        historical_fallback: bool,
+        requested: np.ndarray | None = None,
+    ) -> list[np.ndarray]:
+        """Propose short, open-jaw corrections from a measured contact."""
+        depth, pads = self._apple_bite_geometry(attained, shell)
+        if pads is None or cloud.frame_id != scene.frame_id:
+            return []
+        balanced = abs(pads[0] - pads[1]) <= 0.009
+        improve_depth = balanced and APPLE_PREFERRED_BITE_DEPTH_M < depth <= 0.046
+        if balanced and not improve_depth:
+            return []
+
+        scene_points = scene.points_f32()
+        scene_points = scene_points[np.isfinite(scene_points).all(axis=1)]
+        if len(scene_points) < 100:
+            return []
+        object_points = cloud.points_f32()
+        scene_tree = cKDTree(scene_points)
+
+        def clear(pose: np.ndarray) -> bool:
+            return self.geometry.obstruction(
+                pose, scene_points, scene_tree, object_points, support_z=support_z,
+                clearance=self.config.clearance_m, approach_distance=0,
+            ) is None
+
+        if not clear(attained):
+            return []
+        axes = attained[:3, :3]
+        forecasts: list[tuple[np.ndarray, np.ndarray]] = []
+        if requested is not None:
+            # The correction can change joint directions. Rank both the
+            # measured insertion tendency and the opposite axial residual
+            # seen after recentering. Neither forecast authorizes a close.
+            residual = np.linalg.solve(requested, attained)
+            insertion_bias = residual[:3, 3] / 2
+            insertion_rotation = Rotation.from_rotvec(
+                Rotation.from_matrix(residual[:3, :3]).as_rotvec() / 2
+            ).as_matrix()
+            correction_bias = insertion_bias.copy()
+            correction_bias[2] = -residual[2, 3]
+            forecasts.extend((
+                (insertion_bias, insertion_rotation),
+                (correction_bias, np.eye(3)),
+            ))
+        centering = (pads[0] - pads[1]) / 2
+        rotations = tuple(Rotation.from_euler("y", pitch, degrees=True) for pitch in (0, -4, 4))
+        header = Header(float(cloud.ts), cloud.frame_id)
+        corrections = []
+        depth_limit = APPLE_PREFERRED_BITE_DEPTH_M if improve_depth else 0.046
+        allow_lateral = not improve_depth and depth <= 0.046
+        for lateral in ((True, False) if allow_lateral else (False,)):
+            if improve_depth:
+                # Aim slightly past the preference so a small upward tracking
+                # residual can still leave a deeper bite.
+                plunge = float(np.clip(depth - (depth_limit - 0.0015), 0.002, 0.005))
+                cross_shifts = (0.0, 0.002, -0.002)
+                along_shifts = (0.0, 1.0)
+                depths = (plunge, plunge + 0.001)
+            elif lateral:
+                cross_shifts = (0.0, 0.004, -0.004, 0.006, -0.006)
+                along_shifts = (1.0, 1.25, 1.6)
+                depths = (0.0,)
+            else:
+                cross_shifts = (0.0, 0.004, -0.004)
+                along_shifts = (1.0, 1.25, 1.6)
+                depths = (0.002, 0.004, 0.006)
+            family = []
+            for cross, along, deeper, turn in product(
+                cross_shifts, along_shifts, depths, rotations,
+            ):
+                shift = np.array([cross, along * centering, -deeper])
+                distance = float(np.linalg.norm(shift))
+                if distance > 0.014:
+                    continue
+                world_shift = axes @ shift
+                target = attained.copy()
+                target[:3, :3] = axes @ turn.as_matrix()
+                target[:3, 3] += world_shift
+                usable, corrected_depth, balance = self.apple_bite(target, shell)
+                if usable and balance is not None:
+                    if corrected_depth > depth_limit:
+                        continue
+                    margin = min(depth_limit - corrected_depth, 0.009 - balance)
+                    family.append(((margin, -distance), target, world_shift, turn.as_rotvec()))
+
+            retained = 0
+            # A short list from each family preserves a deeper option when a
+            # lateral move cannot absorb the measured approach error.
+            for rank, target, shift_world, turn_vector in sorted(
+                family, key=lambda option: option[0], reverse=True,
+            )[:8]:
+                if not clear(target):
+                    continue
+                steps = max(2, int(np.ceil(-rank[-1] / 0.002)))
+                for fraction in np.linspace(0, 1, steps + 1)[1:-1]:
+                    sample = attained.copy()
+                    sample[:3, 3] += float(fraction) * shift_world
+                    sample[:3, :3] = axes @ Rotation.from_rotvec(fraction * turn_vector).as_matrix()
+                    if not clear(sample):
+                        break
+                else:
+                    proposal = GraspCandidate(Pose(
+                        position=target[:3, 3].tolist(),
+                        orientation=Rotation.from_matrix(target[:3, :3]).as_quat().tolist(),
+                    ), raw_score)
+                    supported, _ = self.filter(
+                        GraspCandidateArray(header, [proposal]), cloud, scene, support_z=support_z,
+                        approach_distance=0, historical_fallback=historical_fallback,
+                    )
+                    if not supported.candidates:
+                        continue
+                    forecast_clear = 0
+                    forecast_margin = rank[0]
+                    for bias, rotation in forecasts:
+                        expected = target.copy()
+                        expected[:3, 3] += expected[:3, :3] @ bias
+                        expected[:3, :3] = expected[:3, :3] @ rotation
+                        usable, predicted_depth, predicted_balance = self.apple_bite(expected, shell)
+                        margin = (
+                            -np.inf if predicted_balance is None
+                            else min(0.046 - predicted_depth, 0.009 - predicted_balance)
+                        )
+                        forecast_margin = min(forecast_margin, margin)
+                        forecast_clear += int(usable and clear(expected))
+                    corrections.append(((forecast_clear, lateral, forecast_margin, *rank), target))
+                    retained += 1
+                    if retained == 2:
+                        break
+            if lateral and any(rank[0] == len(forecasts) for rank, _ in corrections):
+                break
+        return [pose for _, pose in sorted(
+            corrections, key=lambda option: option[0], reverse=True,
+        )[:3]]
+
+    def apple_candidates(
+        self,
+        cloud: PointCloud2,
+        scene: PointCloud2,
+        *,
+        support_z: float,
+        approach_distance: float,
+        failed_grasps: list[np.ndarray] | None = None,
+        fitted_shell: AppleShell | None = None,
+    ) -> tuple[GraspCandidateArray, dict[str, Any]]:
+        """Find a few fitted apple contacts before requesting sampled proposals."""
+        header = Header(float(cloud.ts), cloud.frame_id)
+        accepted: list[GraspCandidate] = []
+        report: dict[str, Any] = {
+            "proposal_source": "apple_geometry", "retained": [], "rejected": {},
+        }
+        fit = fitted_shell if fitted_shell is not None else fit_apple_shell(cloud, support_z)
+        if fit is None:
+            report["rejected"]["apple_shell"] = 1
+            return GraspCandidateArray(header, accepted), report
+        center, radii, shell_error, visible_side = fit
+        if np.linalg.norm(visible_side) < 0.005:
+            report["rejected"]["apple_view"] = 1
+            return GraspCandidateArray(header, accepted), report
+        fit_limit = 0.006
+        visible_x, visible_y = visible_side
+        yaw = round((np.degrees(np.arctan2(visible_y, visible_x)) + 90) / 15) * 15
+        # Convert shell residual to the proposal score range without claiming a
+        # learned probability. The same final geometry checks still apply.
+        score = 1 - (shell_error / fit_limit) * (1 - self.config.min_raw_score)
+        report["fit"] = {
+            "center_m": center.tolist(), "radii_m": radii.tolist(), "shell_error_m": shell_error,
+        }
+        centered = np.zeros(2)
+        offsets = [centered]
+        base_distance = np.linalg.norm(center[:2])
+        if base_distance > 0.01:
+            toward_base = -center[:2] / base_distance
+            tangent = np.array([-toward_base[1], toward_base[0]])
+            # Try both sides of a small inward shift. The observed surface
+            # and swept jaw checks decide whether either side is usable.
+            offsets.extend(0.006 * toward_base + side * 0.003 * tangent for side in (-1, 1))
+
+        def modeled_contacts():
+            # A pitch around the closing axis keeps the pads level while
+            # letting the approach lean. Try that before banking the jaws.
+            upright = (
+                (0.036, "ZY", (0, 5, -5), (-15, 15)),
+                (0.038, "ZY", (-15, 15), (0,)),
+                (0.038, "ZY", (-5, 5, -10, 10), (0,)),
+                (0.038, "ZY", (-10, 10, -15, 15), (10, -10)),
+                (0.038, "ZX", (5,), (0, 10, -10)),
+            )
+            wider_search = (
+                (bite, "ZX", (10, 20), turns)
+                for bite, turns in product((0.032, 0.038, 0.044), ((0,), (15, -15)))
+            )
+            for bite, axes_order, tilts, turns in (*upright, *wider_search):
+                options = []
+                for turn, tilt in product(turns, tilts):
+                    rotation = Rotation.from_euler(axes_order, [yaw + turn, tilt], degrees=True)
+                    axes = rotation.as_matrix()
+                    tcp = np.eye(4)
+                    tcp[:3, :3] = axes
+                    nominal = center + axes[:, 2] * bite
+                    shifts = offsets if bite == 0.038 else [centered]
+                    if axes_order == "ZY" or tilt == 5:
+                        across = axes[:2, 0] / np.linalg.norm(axes[:2, 0])
+                        shifts = [*shifts, *(shift * across for shift in (-0.004, 0.004, -0.008, 0.008))]
+                    for offset in shifts:
+                        tcp[:3, 3] = nominal
+                        tcp[:2, 3] += offset
+                        contact = self.geometry.ellipsoid_finger_contact(
+                            tcp, center, radii, approach_distance=approach_distance,
+                            clearance=max(0.0035, self.config.clearance_m),
+                            jaw_travel=float(self._open_extents[0] / 2),
+                        )
+                        if contact is None or abs(contact[1][0] - contact[1][1]) > 0.005:
+                            continue
+                        margin, pads = contact
+                        options.append((bite, margin, pads, rotation, tcp[:3, 3].copy()))
+                report["modeled_contacts"] += len(options)
+                yield from sorted(options, key=lambda item: (abs(item[2][0] - item[2][1]), -item[1]))
+
+        report["modeled_contacts"] = 0
+        for bite, margin, pads, rotation, position in modeled_contacts():
+            candidate = GraspCandidate(
+                Pose(position=position.tolist(), orientation=rotation.as_quat().tolist()), score,
+            )
+            # The RGB-D cloud does not observe the back of the apple. A
+            # modeled bilateral bite still needs measured scene and capture checks.
+            selected, checked = self.filter(
+                GraspCandidateArray(header, [candidate]), cloud, scene, support_z=support_z,
+                approach_distance=approach_distance, failed_grasps=failed_grasps,
+                historical_fallback=True,
+            )
+            for reason, count in checked["rejected"].items():
+                report["rejected"][reason] = report["rejected"].get(reason, 0) + count
+            if selected.candidates:
+                accepted.append(selected.candidates[0])
+                report["retained"].append(checked["retained"][0] | {
+                    "proposal_source": "apple_geometry",
+                    "fitted_bite_m": bite,
+                    "checked_standoff": approach_distance,
+                    "historical_fallback": True,
+                    "fitted_sweep_margin_m": margin,
+                    "fitted_pad_contact_travel_m": list(pads),
+                })
+            if len(accepted) == 3:
+                break
+        return GraspCandidateArray(header, accepted), report
 
     def filter(
         self,
@@ -87,7 +477,10 @@ class GraspQualityFilter:
         approach_distance: float,
         failed_grasps: list[np.ndarray] | None = None,
         historical_fallback: bool = False,
+        stationary_close: bool = False,
     ) -> tuple[GraspCandidateArray, dict[str, Any]]:
+        if stationary_close and approach_distance != 0:
+            raise ValueError("Stationary jaw clearance requires zero approach distance")
         cfg = self.config
         points = object_cloud.points_f32().astype(float, copy=False)
         report: dict[str, Any] = {
@@ -101,6 +494,8 @@ class GraspQualityFilter:
         }
         if historical_fallback:
             report["historical_fallback"] = True
+        if stationary_close:
+            report["stationary_close"] = True
 
         def reject(reason: str) -> None:
             report["rejected"][reason] = report["rejected"].get(reason, 0) + 1
@@ -118,46 +513,79 @@ class GraspQualityFilter:
             return empty("nonfinite_object_points")
         if len(points) < cfg.min_object_points:
             return empty("insufficient_object_points")
-        voxels = np.unique(np.floor(points / cfg.voxel_size_m).astype(np.int64), axis=0)
-        report["occupied_voxels"] = len(voxels)
-        if len(voxels) < cfg.min_occupied_voxels:
-            return empty("insufficient_object_coverage")
-        # PCA normals, consistently oriented away from the observed centroid.
-        _, neighbors = cKDTree(points).query(points, k=min(20, len(points)))
-        patches = points[neighbors]
-        patches = patches - patches.mean(axis=1, keepdims=True)
-        _, vectors = np.linalg.eigh(np.einsum("nki,nkj->nij", patches, patches))
-        normals = vectors[:, :, 0]
-        normals *= np.where(np.sum(normals * (points - points.mean(axis=0)), axis=1) < 0, -1, 1)[
-            :, None
-        ]
-        scene = scene_cloud.points_f32().astype(float, copy=False)
-        scene = scene[np.all(np.isfinite(scene), axis=1)]
-        if len(scene) < 100:
-            return empty("insufficient_scene_geometry")
-        tree = cKDTree(scene)
+        object_geometry = self._object_geometry
+        if object_geometry is None or not np.array_equal(object_geometry[0], points):
+            voxels = np.unique(np.floor(points / cfg.voxel_size_m).astype(np.int64), axis=0)
+            report["occupied_voxels"] = len(voxels)
+            if len(voxels) < cfg.min_occupied_voxels:
+                return empty("insufficient_object_coverage")
+            # PCA normals, consistently oriented away from the observed centroid.
+            _, neighbors = cKDTree(points).query(points, k=min(20, len(points)))
+            patches = points[neighbors]
+            patches = patches - patches.mean(axis=1, keepdims=True)
+            _, vectors = np.linalg.eigh(np.einsum("nki,nkj->nij", patches, patches))
+            normals = vectors[:, :, 0]
+            normals *= np.where(
+                np.sum(normals * (points - points.mean(axis=0)), axis=1) < 0, -1, 1
+            )[:, None]
+            object_geometry = points, len(voxels), normals
+            self._object_geometry = object_geometry
+        _, occupied_voxels, normals = object_geometry
+        report["occupied_voxels"] = occupied_voxels
+
+        scene_points = scene_cloud.points_f32()
+        scene_geometry = self._scene_geometry
+        # Cloud messages can be modified in place. Match coordinates against
+        # a private snapshot before reusing an index for another grasp check.
+        if scene_geometry is None or not np.array_equal(scene_geometry[0], scene_points):
+            scene_snapshot = scene_points.copy()
+            scene = scene_snapshot[np.all(np.isfinite(scene_snapshot), axis=1)].astype(float)
+            if len(scene) < 100:
+                return empty("insufficient_scene_geometry")
+            scene_geometry = scene_snapshot, scene, cKDTree(scene)
+            self._scene_geometry = scene_geometry
+        _, scene, tree = scene_geometry
+        cached_points, _, _ = object_geometry
+        key_geometry = (cached_points, scene, self.geometry)
+        sweep_geometry = self._sweep_geometry
+        if sweep_geometry is None or any(
+            active is not previous for active, previous in zip(key_geometry, sweep_geometry[:3])
+        ):
+            sweep_geometry = (*key_geometry, {})
+            self._sweep_geometry = sweep_geometry
+        sweep_checks = sweep_geometry[3]
         half_width = self._open_extents[0] / 2 - cfg.jaw_margin_m
         interior_limits = np.concatenate(([half_width], self._open_extents[1:] / 2))
         interior_limits -= cfg.preferred_capture_margin_m
+        proposals = candidates.candidates
+        poses = np.broadcast_to(np.eye(4), (len(proposals), 4, 4)).copy()
+        quaternions = [candidate.pose.orientation.to_list() for candidate in proposals]
+        poses[:, :3, :3] = Rotation.from_quat(np.asarray(quaternions).reshape(-1, 4)).as_matrix()
+        positions = [candidate.pose.position.to_list() for candidate in proposals]
+        poses[:, :3, 3] = np.asarray(positions).reshape(-1, 3)
+        scores = np.asarray([candidate.score for candidate in proposals])
+        tilts = np.degrees(np.arccos(np.clip(poses[:, 2, 2], -1, 1)))
+        if historical_fallback:
+            follows_approach = (tilts <= _HISTORICAL_TOP_MAX_TILT_DEG) | (
+                (tilts >= _HISTORICAL_SIDE_MIN_TILT_DEG) & (tilts <= 90.0)
+            )
+        else:
+            follows_approach = tilts <= cfg.max_tilt_deg
+        finite = np.isfinite(scores) & np.all(np.isfinite(poses), axis=(1, 2))
+        scored = finite & (scores >= cfg.min_raw_score)
+        for reason, rejected in (
+            ("invalid_proposal", ~finite),
+            ("low_raw_score", finite & ~scored),
+            ("approach_tilt", scored & ~follows_approach),
+        ):
+            if count := int(np.count_nonzero(rejected)):
+                report["rejected"][reason] = count
+
         survivors = []
-        for index, candidate in enumerate(candidates.candidates):
-            tcp = pose_matrix(candidate)
-            if not np.isfinite(candidate.score) or not np.all(np.isfinite(tcp)):
-                reject("invalid_proposal")
-                continue
-            if candidate.score < cfg.min_raw_score:
-                reject("low_raw_score")
-                continue
-            tilt = float(np.degrees(np.arccos(np.clip(tcp[2, 2], -1, 1))))
-            if historical_fallback:
-                eligible = tilt <= _HISTORICAL_TOP_MAX_TILT_DEG or (
-                    _HISTORICAL_SIDE_MIN_TILT_DEG <= tilt <= 90.0
-                )
-            else:
-                eligible = tilt <= cfg.max_tilt_deg
-            if not eligible:
-                reject("approach_tilt")
-                continue
+        for index in np.flatnonzero(scored & follows_approach).tolist():
+            candidate = proposals[index]
+            tcp = poses[index]
+            tilt = float(tilts[index])
             if any(
                 similar_grasp(tcp, failed, 2 * cfg.diversity_distance_m, cfg.diversity_angle_deg)
                 for failed in failed_grasps or []
@@ -173,8 +601,14 @@ class GraspQualityFilter:
                 report["capture_blocked"].append(index)
                 reject("insufficient_capture_support")
                 continue
-            lo, hi = np.quantile(local[slab, 0], [0.02, 0.98])
+            lo, hi = _closing_span_bounds(local[slab, 0])
             if lo < -half_width or hi > half_width or hi - lo < cfg.min_closing_span_m:
+                if stationary_close:
+                    report["closing_fit"] = {
+                        "bounds_m": [lo, hi],
+                        "half_aperture_m": half_width,
+                        "minimum_span_m": cfg.min_closing_span_m,
+                    }
                 reject("object_does_not_fit")
                 continue
             capture = slab & (np.abs(local[:, 0]) <= half_width)
@@ -204,15 +638,24 @@ class GraspQualityFilter:
                 if capture_center > capture_center_limit:
                     reject("off_center_capture")
                     continue
-            reason = self.geometry.obstruction(
-                tcp,
-                scene,
-                tree,
-                points,
-                support_z=support_z,
-                clearance=cfg.clearance_m,
-                approach_distance=approach_distance,
-            )
+            sweep_key = (tcp.tobytes(), support_z, cfg.clearance_m, approach_distance, stationary_close)
+            try:
+                reason = sweep_checks[sweep_key]
+            except KeyError:
+                reason = self.geometry.obstruction(
+                    tcp,
+                    scene,
+                    tree,
+                    points,
+                    support_z=support_z,
+                    clearance=cfg.clearance_m,
+                    approach_distance=approach_distance,
+                    stationary_close=stationary_close,
+                )
+                # Keep repeated fallback/retry checks for the current cloud
+                # bounded even when a scene is held for a long time.
+                if len(sweep_checks) < 8192:
+                    sweep_checks[sweep_key] = reason
             if reason:
                 if reason in ("scene_insertion_collision", "palm_object_collision"):
                     report["sweep_blocked"].append(index)
@@ -244,7 +687,9 @@ class GraspQualityFilter:
             quality *= (
                 cfg.tilt_score_floor + (1 - cfg.tilt_score_floor) * np.cos(np.radians(tilt)) ** 4
             )
-            support_clearance = self.geometry.support_clearance(tcp, support_z)
+            support_clearance = self.geometry.support_clearance(
+                tcp, support_z, stationary_close=stationary_close,
+            )
             # Favor room for tracking error at contact while retaining every
             # pose that already passed the existing clearance checks.
             preferred = max(cfg.clearance_m, cfg.preferred_support_clearance_m)

@@ -46,6 +46,28 @@ function fixture(staged = true) {
 }
 
 describe("WebXR staged boxes", () => {
+  it("places the staged box without changing the placement preview or pickup actions", () => {
+    const { controller, port, frame } = fixture();
+    controller.hover([controller.renderer.draftCollider!]);
+    frame();
+
+    const place = controller.object.getObjectByName("Button: Place")!;
+    const preview = controller.object.getObjectsByProperty("name", "Button: Preview")
+      .find(node => node.userData.spatialPlacementAction === "preview")!;
+    expect(controller.object.getObjectByName("Button: Execute")).toBeUndefined();
+    expect(place.userData.spatialPlacementAction).toBe("execute");
+    expect(controller.canInteract(place)).toBe(true);
+    expect(controller.canInteract(preview)).toBe(true);
+
+    controller.begin(preview, [0, 0, 0], [0, 0, 0, 1]);
+    expect(port.previewPlacement).toHaveBeenCalledOnce();
+    expect(port.execute).not.toHaveBeenCalled();
+    controller.begin(place, [0, 0, 0], [0, 0, 0, 1]);
+    expect(port.execute).toHaveBeenCalledOnce();
+    expect(port.pickup).not.toHaveBeenCalled();
+    controller.dispose();
+  });
+
   it("smooths translation more than rotation and releases the rendered pose", () => {
     const { controller, frame, port } = fixture();
     const staged = controller.renderer.draftCollider!;

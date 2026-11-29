@@ -168,10 +168,10 @@ it.each([false, true].flatMap(localizationAvailable =>
 
 it("keeps robot activity only in the robot badge while preserving menu errors", () => {
   const f = harness();
-  for (const activity of ["Idle", "Following Path", "Thinking"] as const) {
+  for (const activity of ["Idle", "Executing", "Planning", "Stopped"] as const) {
     f.apply({ activity });
     const robot = f.view.panel.getObjectByName("Robot selection button") as xb.TextButton;
-    expect(robot.text).toContain(activity === "Following Path" ? "Following path" : activity);
+    expect(robot.text).toContain(activity);
     expect(f.textViews().filter(node => node.name !== "Robot selection button").some(node => node.text === activity)).toBe(false);
   }
   f.apply({ hudText: "Connection interrupted", hudTone: "warn" });

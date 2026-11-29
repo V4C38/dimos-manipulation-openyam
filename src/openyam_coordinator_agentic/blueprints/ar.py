@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 from reactivex.disposable import Disposable
 
 from dimos.agents.agent import AgentConfig
 from dimos.agents.mcp.mcp_server import McpServer
-from dimos.ar.manipulation.model import ReferencePose
+from dimos.ar.manipulation.model import ReferencePose, describe_model
 from dimos.ar.manipulation.model_config import make_ar_openyam_model
 from dimos.ar.manipulation.module import ARManipulationModule, ARManipulationModuleConfig
-from dimos.ar.manipulation.planner_worker import PlanningWorkerSpec
+from dimos.ar.manipulation.planner_worker import PlanningWorker, PlanningWorkerSpec
 from dimos.ar.manipulation.task_coordinator import FencedExecutionPort, TaskOpenYamCoordinator
 from dimos.ar.module import ARModule, LocalizationConfig, LocalizationProviderConfig
 from dimos.ar.robot.profiles.profile import FiducialMarkerMount, RobotName
@@ -53,6 +55,12 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
         super().__init__(**kwargs)
         self._jaw_feedback_lock = threading.Lock()
         self._jaw_feedback: tuple[float, float | None] = (0.0, None)
+        self._preparation_lock = threading.Lock()
+        self._preparation_worker: PlanningWorker | None = None
+        self._preparation_closed = False
+        self._preparation_model_signature = hashlib.sha256(
+            self.config.model.model.load().xml.encode()
+        ).hexdigest()
 
     @rpc
     def start(self) -> None:
@@ -60,6 +68,46 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
         self.register_disposable(Disposable(
             self.gripper_feedback_joint_state.subscribe(self._record_jaw_acquisition)
         ))
+        self.register_disposable(Disposable(self._close_preparation_worker))
+        threading.Thread(target=self._start_preparation_worker, daemon=True).start()
+
+    def _start_preparation_worker(self) -> None:
+        try:
+            worker = PlanningWorker(self.config.model_copy(deep=True), advisory=True)
+        except (RuntimeError, OSError, TimeoutError):
+            # Background preparation is optional and must not impair normal requests.
+            return
+        with self._preparation_lock:
+            if not self._preparation_closed:
+                self._preparation_worker = worker
+                return
+        worker.close()
+
+    def _close_preparation_worker(self) -> None:
+        with self._preparation_lock:
+            self._preparation_closed = True
+            worker, self._preparation_worker = self._preparation_worker, None
+        if worker is not None:
+            worker.close()
+
+    @rpc
+    def ar_placement_preview_state(self) -> dict[str, Any] | None:
+        adapter = self._adapter
+        if not adapter.ready:
+            return None
+        return self._placement_preview_state(adapter.feedback, adapter.scene_snapshot())
+
+    def _placement_preview_state(
+        self, feedback: JointState | None, scene: bytes,
+    ) -> dict[str, Any] | None:
+        if feedback is None or not -0.1 <= time.time() - feedback.ts <= self.config.feedback_max_age_s:
+            return None
+        return {
+            "joints": dict(zip(feedback.name, feedback.position, strict=True)),
+            "scene": hashlib.sha256(scene).hexdigest(),
+            "generation": self._adapter._planning_generation,
+            "model": self._preparation_model_signature,
+        }
 
     def _record_jaw_acquisition(self, sample: JointState) -> None:
         # The connection publishes before the control coordinator merges and
@@ -89,8 +137,58 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
         self._execution_manager._coordinator = FencedExecutionPort(self._control_coordinator)
 
     @rpc
-    def ar_preview_placement(self, group: str, paths: list[PlacementPath]) -> dict[str, Any]:
-        return preview_placement_path(self._adapter, group, paths)
+    def ar_preview_placement(
+        self, group: str, paths: list[PlacementPath], *, fast_pregrasp: bool = False,
+        speculative: bool = False,
+    ) -> dict[str, Any]:
+        if not speculative:
+            return preview_placement_path(self._adapter, group, paths, fast_pregrasp=fast_pregrasp)
+        with self._preparation_lock:
+            worker = self._preparation_worker
+        native = self._adapter
+        if worker is None or worker.closed or not native.ready:
+            raise ValueError("Preparation unavailable")
+        feedback, scene = native.feedback, native.scene_snapshot()
+        before = self._placement_preview_state(feedback, scene)
+        if before is None:
+            raise ValueError("Preparation unavailable")
+        adapter = SimpleNamespace(
+            feedback=feedback, config=native.config, scene_snapshot=lambda: scene,
+            _get_worker=lambda **_: worker, list_planning_groups=native.list_planning_groups,
+        )
+        result = preview_placement_path(adapter, group, paths, fast_pregrasp=fast_pregrasp)
+        if before != self.ar_placement_preview_state():
+            raise ValueError("Planning start or scene changed during preparation")
+        result["_prepared_state"] = before
+        return result
+
+    @rpc
+    def ar_prepare_pick_transit(self, context: Any, path: PlacementPath) -> dict[str, Any]:
+        if path.pregrasp is None or path.grasp is None or path.attachment_revision is not None:
+            raise ValueError("Pickup transit requires an unladen grasp candidate")
+
+        def checked_transit():
+            checked = None
+
+            def retain(plan, feedback, scene):
+                nonlocal checked
+                checked = plan, feedback, scene
+
+            # An advisory plan uses the native module's default speed. Always
+            # compare the resulting start and scene in the execution owner.
+            preview_placement_path(
+                self._adapter, context.group_id, [path], retain_pregrasp=retain,
+            )
+            return checked
+
+        def wire(pose):
+            return {"position": pose.position.to_list(), "orientation": pose.orientation.to_list()}
+
+        return dict(self._runtime.task_command(
+            context, "plan_grasp_transit",
+            {"pregrasp": wire(path.pregrasp), "grasp": wire(path.grasp)},
+            checked_transit=checked_transit,
+        ))
 
 
 def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
@@ -100,6 +198,10 @@ def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
         module_class="openyam_coordinator_agentic.checked_motion:CheckedPlanningModule",
         configuration=worker_configuration,
     )
+    asset_model = make_ar_openyam_model().model
+    # The GLB stores link-local mesh geometry. Its existing signature identifies
+    # that asset, while the descriptor revision identifies calibrated kinematics.
+    asset_signature = describe_model(asset_model.load().xml, None)["visual_signature"]
     stack = make_openyam_grasp_graspgenx(
         config,
         include_skills=False,
@@ -109,9 +211,10 @@ def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
         following=True,
         manipulation_options={
             "planning_worker_spec": worker,
-            "display_model": make_ar_openyam_model().model,
+            "display_model": config.calibrated_joint_origins(asset_model),
             "model_visual_profile": "openyam",
             "model_asset_url": "/models/openyam.glb",
+            "model_asset_signature": asset_signature,
             "gripper_joint_names": [OPENYAM_GRIPPER_JOINT],
             "joint_arrival_tolerance_rad": 0.05,
         },
@@ -143,6 +246,9 @@ def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
         ARTaskGuardedAgent.blueprint(
             model=os.environ.get("OPENYAM_LLM_MODEL", AgentConfig().model),
             system_prompt=(
+                "For an explicit request to reset or stop the arm, or to open or close the "
+                "gripper, call ar_arm_command and report its result. These operations do "
+                "not require a spatial task. "
                 "Execute accepted spatial_task references with execute_manipulation_task(task_id). "
                 "The immutable reference owns the object and full destination pose. Never invent "
                 "a destination, substitute an object, or retry a terminal failed task. Report the "

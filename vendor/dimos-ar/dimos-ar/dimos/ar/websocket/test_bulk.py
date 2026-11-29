@@ -618,3 +618,107 @@ async def test_impossible_bulk_record_fails_instead_of_waiting_forever():
                     lambda: 1, lambda: False)
     with pytest.raises(ValueError, match="burst capacity"):
         await peer.consume(65_537)
+
+
+def _retained_preview(hello: dict) -> dict:
+    return {
+        "type": "motion_preview", "plan_id": "checked-1", "preview_id": "preview-1",
+        "actor_session": hello["client_id"], "connection_id": hello["bulk_token"],
+        "bulk_epoch": hello["bulk_epoch"], "trajectory": _plan(4),
+    }
+
+
+@pytest.mark.asyncio
+async def test_retained_preview_routes_asset_and_recovery_to_actor_only() -> None:
+    harness = ServerHarness()
+    harness.start()
+    try:
+        async with AsyncExitStack() as stack:
+            uri = f"ws://127.0.0.1:{harness.port}/ws"
+            actor = await stack.enter_async_context(websockets.connect(uri))
+            viewer = await stack.enter_async_context(websockets.connect(uri))
+            actor_hello = await _send_hello_request(actor)
+            viewer_hello = await _send_hello_request(viewer)
+            actor_bulk = await _attach(stack, harness, actor_hello)
+            viewer_bulk = await _attach(stack, harness, viewer_hello)
+            server = harness._server
+            queued = asyncio.run_coroutine_threadsafe(
+                server.send_retained_motion_preview(_retained_preview(actor_hello), lambda: True),
+                harness.loop,
+            )
+            await asyncio.wrap_future(queued)
+            envelope = json.loads(await asyncio.wait_for(actor.recv(), 2))
+            offered = json.loads(await asyncio.wait_for(actor_bulk.recv(), 2))
+            ref = envelope["trajectory_ref"]
+            assert envelope["type"] == "motion_preview"
+            assert offered["id"] == ref["id"]
+            assert offered["data"]["points"] == _plan(4)["trajectory"]
+
+            # A viewer with a copied ref must still get no trajectory, while
+            # the originating connection can recover an evicted client copy.
+            request = json.dumps({"type": "bulk_get", "kind": "trajectory", **ref})
+            await viewer_bulk.send(request)
+            rejected = json.loads(await asyncio.wait_for(viewer_bulk.recv(), 2))
+            assert rejected["code"] == "asset_unavailable"
+            await actor_bulk.send(request)
+            assert json.loads(await asyncio.wait_for(actor_bulk.recv(), 2)) == offered
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(viewer.recv(), .05)
+    finally:
+        harness.stop()
+
+
+@pytest.mark.asyncio
+async def test_retained_preview_rechecks_connection_after_encoder_yields() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from dimos.ar.websocket.server import WebSocketServer
+
+    hello = {"client_id": "actor", "bulk_token": "old-token", "bulk_epoch": "epoch"}
+    store = BulkAssetStore()
+    store.epoch = hello["bulk_epoch"]
+    original = SimpleNamespace(retired=False, bulk_peer=Mock(), bulk_token="old-token")
+    successor = SimpleNamespace(retired=False, bulk_peer=Mock(), bulk_token="new-token")
+    connections = {"actor": original}
+
+    async def encode(operation):
+        result = operation()
+        connections["actor"] = successor
+        return result
+
+    server = SimpleNamespace(
+        bulk=store, _encoder=SimpleNamespace(run=encode),
+        _connection=connections.get, schedule_send_to=Mock(),
+    )
+    await WebSocketServer.send_retained_motion_preview(
+        server, _retained_preview(hello), lambda: True,
+    )
+    original.bulk_peer.enqueue.assert_not_called()
+    successor.bulk_peer.enqueue.assert_not_called()
+    server.schedule_send_to.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_retained_preview_asset_precedes_queued_advisory_assets() -> None:
+    store = BulkAssetStore()
+    peer = BulkPeer(None, store.epoch, TokenBucket(1_048_576, 65_536), lambda: 1, lambda: False)
+    records: asyncio.Queue[dict] = asyncio.Queue()
+
+    async def send(record):
+        records.put_nowait(json.loads(record))
+
+    peer._send = send
+    plan = _plan(4)
+    advisory = store.put("trajectory", "advisory", "one", plan)
+    exact = store.put("trajectory", "exact", "one", plan, recipient=("actor", "token"))
+    peer.enqueue(store.get("trajectory", advisory))
+    peer.enqueue(store.get("trajectory", exact, recipient=("actor", "token")))
+    run = asyncio.create_task(peer.run())
+    try:
+        assert (await asyncio.wait_for(records.get(), 2))["id"] == "exact"
+        assert (await asyncio.wait_for(records.get(), 2))["id"] == "advisory"
+    finally:
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run

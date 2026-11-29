@@ -22,6 +22,10 @@ if TYPE_CHECKING:
     from dimos.ar.websocket.protocol import NavigationMapRequest
 from uuid import uuid4
 
+from dimos.utils.logging_config import setup_logger
+
+logger = setup_logger()
+
 CHUNK_BYTES = 16_384
 BINARY_HEADER = struct.Struct("<4sII")
 BINARY_MAGIC = b"ARB2"
@@ -65,6 +69,7 @@ class BulkAsset:
     ref: dict[str, str]
     records: tuple[str, ...]
     size: int
+    recipient: tuple[str, str] | None = None
 
 
 class BulkAssetStore:
@@ -77,7 +82,8 @@ class BulkAssetStore:
         self._pins: dict[str, tuple[str, str, str]] = {}
 
     def put(self, kind: str, identity: str, revision: str, value: dict[str, Any],
-            *, pin_slot: str | None = None) -> dict[str, str]:
+            *, pin_slot: str | None = None,
+            recipient: tuple[str, str] | None = None) -> dict[str, str]:
         key = kind, identity, revision
         with self._lock:
             existing = self._assets.get(key)
@@ -115,7 +121,7 @@ class BulkAssetStore:
         size = sum(len(record.encode()) for record in records)
         if size > ASSET_MAX_BYTES or any(len(record.encode()) > CHUNK_BYTES for record in records):
             raise ValueError("bulk asset exceeds byte budget")
-        asset = BulkAsset(kind, ref, records, size)
+        asset = BulkAsset(kind, ref, records, size, recipient)
         with self._lock:
             if key not in self._assets:
                 self._assets[key] = asset
@@ -130,16 +136,23 @@ class BulkAssetStore:
                 self._bytes -= retired.size
         return dict(ref)
 
-    def get(self, kind: str, ref: dict[str, Any]) -> BulkAsset | None:
+    def get(
+        self, kind: str, ref: dict[str, Any], *, recipient: tuple[str, str] | None = None,
+    ) -> BulkAsset | None:
         if ref.get("epoch") != self.epoch:
             return None
         with self._lock:
             result = self._assets.get((kind, str(ref.get("id")), str(ref.get("revision"))))
             if result is not None:
+                if result.recipient is not None and result.recipient != recipient:
+                    return None
                 self._assets.move_to_end((kind, result.ref["id"], result.ref["revision"]))
             return result
 
-    def compact(self, payload: dict[str, Any], *, _slot: str | None = None) -> dict[str, Any]:
+    def compact(
+        self, payload: dict[str, Any], *, _slot: str | None = None,
+        retained_recipient: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
         body = dict(payload)
         if body.get("type") == "spatial_scene":
             for field, kind, ref_field in (("objects", "spatial_objects", "objects_ref"),
@@ -164,8 +177,11 @@ class BulkAssetStore:
             revision = hashlib.sha256(dumps(trajectory).encode()).hexdigest()
             # Polling the full plan must not supersede the preview bytes mid-transfer.
             asset_id = f"motion-preview:{body['plan_id']}"
+            if retained_recipient is not None:
+                asset_id = f"{asset_id}:{body['preview_id']}"
             body["trajectory_ref"] = self.put(
-                "trajectory", asset_id, revision, trajectory, pin_slot="motion_preview"
+                "trajectory", asset_id, revision, trajectory, pin_slot="motion_preview",
+                recipient=retained_recipient,
             )
         model = body.get("model")
         if isinstance(model, dict):
@@ -265,7 +281,7 @@ class BulkPeer:
         self.websocket, self.epoch, self.budget = websocket, epoch, budget
         self._active, self._controls_pending = active, controls_pending
         self._local = TokenBucket(BULK_BYTES_PER_SECOND, MAX_BULK_RECORD_BYTES)
-        self._assets: OrderedDict[tuple[str, str], BulkAsset] = OrderedDict()
+        self._assets: OrderedDict[tuple[str, str], tuple[BulkAsset, float]] = OrderedDict()
         self._latest: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._lidar: tuple[dict[str, Any], bytes] | None = None
         self.navigation_map_request: NavigationMapRequest | None = None
@@ -290,16 +306,20 @@ class BulkPeer:
         key = asset.kind, asset.ref["id"]
         queued = self._assets.get(key)
         if (self._current_asset == (*key, asset.ref["revision"])
-                or (queued is not None and queued.ref["revision"] == asset.ref["revision"])):
+                or (queued is not None and queued[0].ref["revision"] == asset.ref["revision"])):
             return
         self._latest[key] = asset.ref["revision"]
         self._latest.move_to_end(key)
         while len(self._latest) > 32:
             self._latest.popitem(last=False)
-        self._assets[key] = asset
+        self._assets[key] = asset, time.monotonic()
         self._assets.move_to_end(key)
-        while len(self._assets) > 8:
-            self._assets.popitem(last=False)
+        if len(self._assets) > 8:
+            oldest = next(
+                (item for item, (queued, _) in self._assets.items() if queued.recipient is None),
+                next(iter(self._assets)),
+            )
+            self._assets.pop(oldest)
         self._wake.set()
 
     def lidar(
@@ -395,12 +415,25 @@ class BulkPeer:
             self._current = True
             try:
                 if self._assets:
-                    key, asset = self._assets.popitem(last=False)
+                    key = next(
+                        (item for item, (asset, _) in self._assets.items()
+                         if asset.recipient is not None),
+                        next(iter(self._assets)),
+                    )
+                    asset, queued_at = self._assets.pop(key)
+                    started = time.monotonic()
                     self._current_asset = (*key, asset.ref["revision"])
                     for record in asset.records:
                         if self._latest.get(key) != asset.ref["revision"]:
                             break
                         await self._send(record)
+                    else:
+                        if asset.recipient is not None:
+                            logger.info(
+                                "Retained preview bulk sent", asset_id=asset.ref["id"],
+                                queue_ms=round(1000 * (started - queued_at), 2),
+                                send_ms=round(1000 * (time.monotonic() - started), 2),
+                            )
                 elif self._navigation_map is not None and (
                     self._lidar is None or self._last_sensor == "lidar"
                 ):

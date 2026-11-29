@@ -25,3 +25,53 @@ Start comparisons in `dimos-ar/dimos/ar/manipulation/` and `dimos-ar/dimos/ar/re
 
 - Launcher CAN setup is locally mirrored in the main ARModule checkout. The CAN action stays available with an installed interpreter when unrelated readiness checks fail. A missing adapter keeps the action visible and clicking it rechecks SocketCAN before requesting setup. Both launcher static suites passed.
 - ARModule routes admitted arm cancellation through spatial retirement and dispatches emergency stop ahead of spatial retirement RPC. Core discards preview data for terminal tasks so cancelled trajectories cannot keep box editing locked. These spatial changes are in the integration checkout.
+
+
+### Calibrated arm display and advisory planning
+
+- WebXR arm meshes follow the same root as the base and TCP controls. The bench
+  integration applies encoder offsets to its display descriptor. Its nominal
+  GLB signature remains stable because calibration changes only joint origins.
+  The visual and picking group uses a 100 mm display offset in both checkouts.
+  Arm selection resets the local EE marker to measured feedback, and both
+  Relocalize buttons open the camera step of the existing Setup Wizard.
+  Core and WebXR verification ran locally. Lens Studio package sync is pending.
+- The advisory planning worker reuses its subprocess for an exact alternate
+  payload model. The worker still checks each segment in the applicable scene.
+  Integration replay verified the same candidate and sample count.
+- Advisory pregrasp planning tries a bounded seed pass before the full IK
+  search. Candidates deferred by the first pass retain the full budget if
+  planning needs them. The worker and WebXR Preview path are verified in
+  this integration. The main ARModule checkout still needs verification.
+- The RoboPlan advisory worker can install an exact payload box in its
+  existing scene instead of rebuilding the model. Keep the scoped collision
+  pairs and retire the worker if a native scene edit fails partway.
+  Native parity checks passed in this integration. Main ARModule verification
+  is pending.
+- Execution can also retain its worker on attachment and release. Each
+  authoritative scene selects the exact baked carried model, and the
+  planning generation and dispatch fence still retire stale plans.
+  The archived OpenYAM lift reproduced all 273 samples while reducing
+  first-attachment planning from 5.49 s to 0.73 s. Main ARModule
+  verification is pending.
+- The AR agent can use the native arm reset, cancel, and open or close
+  gripper commands for the connected wearer who started the active turn.
+  The manipulation service returns the native result and preserves manual
+  cancellation while the agent is busy. Both checkouts carry this change.
+
+### Follow-up from the five-run bench series
+
+- Ready Preview work can start after the spatial box release, using a separate
+  advisory planning lane. Require the same actor, staged revision, exact joint
+  start, native scene, and generation before serving it. A foreground request
+  skips a pending entry. Place still checks fresh geometry. Backend integration
+  regressions cover invalidation. Main ARModule verification is pending.
+- During a native task's confirmed endpoint hold, manipulation can reuse fresh
+  continuous measured joint and FK feedback to settle sooner. Require the live
+  operation owner and authoritative native completion receipt. Keep existing
+  protection, watchdog and fallback behavior. The first bench series predates
+  this change. Main ARModule verification is pending.
+- An intervening scan can invalidate a client's advisory Preview and clear its
+  status before the later stale-target rejection arrives. Examine Core's
+  source invalidation and the server's target check around async asset
+  preparation when hardening simultaneous scan and preview.

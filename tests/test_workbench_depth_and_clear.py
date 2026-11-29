@@ -151,6 +151,8 @@ def test_clear_invalidates_a_scan_during_detector_inference(monkeypatch):
         ),
         objects=Mock(), detections_3d=Mock(), pointcloud=Mock(),
     )
+    owner._scan_detector = DenseObjectSceneRegistrationModule._scan_detector.__get__(owner)
+    owner._lift_scan_candidates = DenseObjectSceneRegistrationModule._lift_scan_candidates.__get__(owner)
     monkeypatch.setattr(scene.SnapshotImageDetections3DPC, "from_depth", lambda *a, **kw: [])
     failures = []
 
@@ -174,7 +176,7 @@ def test_clear_invalidates_a_scan_during_detector_inference(monkeypatch):
     assert owner._latest_scene_snapshot is point_cloud_snapshot
 
 
-def test_scan_excludes_objects_above_the_robot_base_only(monkeypatch):
+def test_scan_excludes_robot_base_flat_surfaces_and_scene_labels(monkeypatch):
     import_module("cv2")
     import_module("dimos.perception.detection.detectors.yoloe")
 
@@ -199,20 +201,29 @@ def test_scan_excludes_objects_above_the_robot_base_only(monkeypatch):
             ("above", (-0.14, 0.14, 0.4)),
             ("adjacent", (0.17, 0.12, 0.04)),
             ("below", (0.1, 0.0, -0.04)),
+            ("flat bench", (0.25, 0.0, -0.09)),
         ]
     ]
-    monkeypatch.setattr(scene.SnapshotImageDetections3DPC, "from_depth", lambda *a, **kw: detections)
+    def lift(batch, *_args, **_kwargs):
+        assert batch.detections == []
+        return detections
+
+    monkeypatch.setattr(scene.SnapshotImageDetections3DPC, "from_depth", lift)
     monkeypatch.setattr(scene, "to_detection3d_array", Mock())
     owner = SimpleNamespace(
         _scan_lock=threading.Lock(), _frames_lock=threading.Lock(),
         _scene_commit_lock=threading.RLock(), _cleared_at=0.0,
         registry=ObservationRegistry(), _scan_frames=lambda: (image, image, image),
-        _detectors={True: SimpleNamespace(predict_image=lambda image: Detections(image, []))},
+        _detectors={True: SimpleNamespace(predict_image=lambda image: Detections(
+            image, [SimpleNamespace(name="close-up", mask=np.ones((10, 10)))],
+        ))},
         tfbuffer=Mock(get=lambda *args: Transform(frame_id="optical", child_frame_id="world")),
         config=scene.DenseObjectSceneRegistrationConfig(support_plane_z_m=-0.1),
         objects=Mock(), detections_3d=Mock(), pointcloud=Mock(),
     )
 
+    owner._scan_detector = DenseObjectSceneRegistrationModule._scan_detector.__get__(owner)
+    owner._lift_scan_candidates = DenseObjectSceneRegistrationModule._lift_scan_candidates.__get__(owner)
     updates = DenseObjectSceneRegistrationModule._scan(owner, None)
 
     assert [update["label"] for update in updates] == ["adjacent", "below"]
@@ -297,16 +308,33 @@ def test_preview_uses_the_same_capture_after_scanning_an_unrelated_label():
     owner = SimpleNamespace(
         registry=registry, _scene_commit_lock=threading.RLock(),
         _latest_scene_snapshot=latest_snapshot, _project_scene_cloud=Mock(return_value=apple_scene),
-        _exclude_scene_object=lambda scene, _: scene,
+        _exclude_observed_geometry=lambda scene, *_: scene,
+        _preview_pickup_scene=None,
+        confirm_pickup_source=lambda object_id, revision:
+            registry.resolve(object_id).revision == revision,
     )
 
     observed, captured_scene = DenseObjectSceneRegistrationModule.get_pickup_snapshot(
+        owner, apple.object_id, apple.revision,
+    )
+    _, repeated_scene = DenseObjectSceneRegistrationModule.get_pickup_snapshot(
         owner, apple.object_id, apple.revision,
     )
 
     owner._project_scene_cloud.assert_called_once_with(apple_snapshot)
     assert observed is apple_cloud
     assert captured_scene.ts == apple_cloud.ts
+    assert repeated_scene is captured_scene
+
+    rescanned, = registry.replace_labels(
+        ["apple"], [("apple", (.03, 0, .03), 20., SimpleNamespace(pointcloud=apple_cloud))],
+        scene_snapshot=latest_snapshot,
+    )
+    assert rescanned.object_id == apple.object_id
+    with pytest.raises(ValueError, match="observation changed"):
+        DenseObjectSceneRegistrationModule.get_pickup_snapshot(owner, apple.object_id, apple.revision)
+    DenseObjectSceneRegistrationModule.get_pickup_snapshot(owner, rescanned.object_id, rescanned.revision)
+    owner._project_scene_cloud.assert_called_with(latest_snapshot)
 
 
 @pytest.mark.parametrize("pixel_count", [9, 12])

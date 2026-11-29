@@ -314,13 +314,10 @@ export class SpatialController {
   get placementPending(): boolean {
     return !!(this.pendingPreview || this.pendingExecute || this.pendingReset || this.preview?.advisory);
   }
-  get activity(): string | undefined {
+  get activity(): "Executing" | "Planning" | undefined {
     if (this.task?.phase === "executing" && !this.task.outcome) return "Executing";
-    if (this.preview || this.waitingForTrajectory) return "Previewing";
-    if (this.pendingPreview) return "Planning";
-    if (!this.task || this.task.outcome) return undefined;
-    const phase = this.task.phase.replace(/_/g, " ");
-    return phase.charAt(0).toUpperCase() + phase.slice(1);
+    if (this.preview || this.waitingForTrajectory || this.pendingPreview ||
+        (this.task && !this.task.outcome)) return "Planning";
   }
   get boxMenuAvailable(): boolean { return !!this.draft; }
   private get canReplaceTask(): boolean {

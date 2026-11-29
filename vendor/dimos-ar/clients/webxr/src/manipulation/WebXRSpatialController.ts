@@ -13,7 +13,7 @@ import type { SurfaceButton } from "../presentation/SurfaceButton";
 import { webxrToClientTrackingPose } from "../utilities/WebXRCoordinates";
 
 const placementActions = [
-  { key: "execute", text: "Execute", variant: "primary" },
+  { key: "execute", text: "Place", variant: "primary" },
   { key: "preview", text: "Preview", variant: "default" },
 ] as const;
 const OBJECT_MENU_SCALE = .8;

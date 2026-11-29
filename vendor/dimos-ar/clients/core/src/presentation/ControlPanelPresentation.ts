@@ -66,7 +66,7 @@ export function availableFeatures(capabilities: ARModuleSessionState["capabiliti
 }
 export function robotBadgeText(name: string, connection: string, selected: boolean, activity: string): string {
   const title = name.length > 36 ? `${name.slice(0, 35)}…` : name;
-  return `${title}\n${connection === "Connected" ? `${selected ? "Selected · " : ""}${activity === "Following Path" ? "Following path" : activity}` : connection}`;
+  return `${title}\n${connection === "Connected" ? `${selected ? "Selected · " : ""}${activity}` : connection}`;
 }
 export function sensorStatusText(available: boolean, received: number, camera = "Not capturing", tracking = "Not tracking", surfaces: number | string = 0): string {
   return `${available ? `Received: ${received} points · Range shared with clients` : "LiDAR unavailable"}\nCamera: ${camera}\n${tracking} · Surfaces: ${surfaces}`;

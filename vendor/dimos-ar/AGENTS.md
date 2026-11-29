@@ -55,3 +55,7 @@ Author Core only in `clients/core/src/`; WebXR imports it directly. After Core c
 ## Review evidence
 
 Follow the [evidence policy](tools/integration-tests/README.md#review-evidence) for output locations, retention and golden-video publication.
+
+## Robot status displays
+
+Show only Idle, Executing, Planning, or Stopped as robot states. Navigation following a path is Executing. Show task steps, agent voice activity, telemetry availability, and error messages separately from the robot state.

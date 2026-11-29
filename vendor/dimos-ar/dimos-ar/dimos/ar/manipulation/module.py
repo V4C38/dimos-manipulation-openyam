@@ -26,6 +26,7 @@ class ARManipulationModuleConfig(ManipulationModuleConfig):  # type: ignore[misc
     following_tasks: dict[str, str] = Field(default_factory=dict)
     display_model: RobotModel | None = None
     model_asset_url: str | None = None
+    model_asset_signature: str | None = None
     model_visual_profile: str | None = None
     gripper_joint_names: list[str] = Field(default_factory=list)
     reversed_feedback_joint_limits: dict[str, tuple[float, float]] = Field(default_factory=dict)

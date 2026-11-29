@@ -70,6 +70,18 @@ def test_parallel_place_consumes_one_target():
     assert len(published) == 1
 
 
+def test_repeated_executing_phase_keeps_revision_and_checks_terminal():
+    ledger = IntentLedger()
+    task = admit(ledger)
+    executing = ledger.progress(task.task_id, "executing")
+    assert executing is not None
+    assert ledger.progress(task.task_id, "executing") is None
+    assert ledger.snapshot() == (executing,)
+    ledger.finish(task.task_id, "completed")
+    with pytest.raises(RuntimeError, match="terminal"):
+        ledger.progress(task.task_id, "executing")
+
+
 def test_publication_compensates_reservation_without_reusing_revision():
     ledger = IntentLedger()
     retired = []

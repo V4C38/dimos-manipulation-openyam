@@ -1,5 +1,6 @@
 """Build a non-executable pick/place preview in isolated planning workers."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import pickle
 import time
@@ -9,10 +10,9 @@ from uuid import uuid4
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dimos.ar.manipulation.module import ARManipulationModuleConfig
 from dimos.ar.manipulation.payload import PayloadBox, retreat_contact_scene, split_finger_sweeps
-from dimos.ar.manipulation.planner_worker import PlanningWorker
 from dimos.ar.manipulation.protocol import RECOVERABLE_CODES, spatial_error_code
+from dimos.manipulation.manipulation_spec import PlanResult
 from dimos.manipulation.planning.spec.enums import ObstacleType
 from dimos.manipulation.planning.spec.models import Obstacle
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
@@ -22,6 +22,10 @@ from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
+
+
+class PreviewPregraspDeferred(ValueError):
+    """A short seed search missed; this pregrasp needs the configured budget."""
 
 
 class PreviewCandidatesExhausted(ValueError):
@@ -74,20 +78,12 @@ def released_box(object_id: str, size: tuple[float, float, float], frame: str,
     )
 
 
-def _start_preview_worker(
-    config: ARManipulationModuleConfig, payload: PayloadBox | None = None
-) -> PlanningWorker:
-    # The checked policy travels through planning_worker_spec. Sending the
-    # coordinator subclass would import the entire agent blueprint in the child.
-    worker_config = ARManipulationModuleConfig.model_validate(
-        {name: getattr(config, name) for name in ARManipulationModuleConfig.model_fields}
-    )
-    if payload is not None:
-        worker_config.model = payload.model_config(worker_config.model)
-    return PlanningWorker(worker_config)
-
-
-def preview_placement_path(adapter: Any, group: str, paths: list[PlacementPath]) -> dict[str, Any]:
+def preview_placement_path(
+    adapter: Any, group: str, paths: list[PlacementPath], *, fast_pregrasp: bool = False,
+    retain_pregrasp: Callable[[PlanResult, JointState, bytes], None] | None = None,
+) -> dict[str, Any]:
+    if fast_pregrasp and (len(paths) != 1 or paths[0].attachment_revision is not None):
+        raise ValueError("Fast pregrasp requires one unladen pickup candidate")
     feedback = adapter.feedback
     if feedback is None or not -0.1 <= time.time() - feedback.ts <= 0.5:
         raise ValueError("Current joint feedback is unavailable")
@@ -95,7 +91,9 @@ def preview_placement_path(adapter: Any, group: str, paths: list[PlacementPath])
     obstacles, payload = pickle.loads(scene)
     initial = dict(zip(feedback.name, feedback.position, strict=True))
     worker = adapter._get_worker(advisory=True)
-    split_model, contacts = split_finger_sweeps(adapter.config.model)
+    base_model = adapter.config.model
+    current_model = base_model if payload is None else payload.model_config(base_model)
+    split_model, contacts = split_finger_sweeps(base_model)
     tip = next((item.tip_frame for item in adapter.list_planning_groups() if item.id == group), None)
     if not tip:
         raise ValueError("Planning group has no tool frame")
@@ -108,19 +106,24 @@ def preview_placement_path(adapter: Any, group: str, paths: list[PlacementPath])
         duration = 0.0
         stage = "setup"
         completed_legs = 0
+        pregrasp_plan = None
 
-        def plan_leg(name, planner, target, *, cartesian=False, snapshot=scene):
-            nonlocal duration, names, stage, completed_legs
+        def plan_leg(name, target, *, cartesian=False, snapshot=scene, model=current_model):
+            nonlocal duration, names, stage, completed_legs, pregrasp_plan
             stage = name
             state = JointState(ts=time.time(), name=list(joints), position=list(joints.values()))
+            options = {"scene": snapshot, "planning_model": model}
             if cartesian:
-                result = planner.call(
-                    "plan_absolute_cartesian", state, target, group, scene=snapshot
-                )
+                if name == "grasp" and retain_pregrasp is not None:
+                    options["verify_grasp_limits"] = True
+                result = worker.call("plan_absolute_cartesian", state, target, group, **options)
             else:
-                result = planner.call("plan_to_poses", state, {group: target}, scene=snapshot)
+                action = "plan_to_poses_fast" if fast_pregrasp and name == "pregrasp" else "plan_to_poses"
+                result = worker.call(action, state, {group: target}, **options)
             if not result.succeeded or result.plan is None:
                 raise ValueError(result.message or "Unable to plan a preview segment")
+            if name == "pregrasp":
+                pregrasp_plan = result
             trajectory = result.plan.trajectory
             if not names:
                 names = list(trajectory.joint_names)
@@ -142,14 +145,14 @@ def preview_placement_path(adapter: Any, group: str, paths: list[PlacementPath])
                 if (payload is None or payload.object_id != candidate.object_id
                         or payload.revision != candidate.attachment_revision):
                     raise ValueError("Held attachment changed")
-                plan_leg("preplace", worker, candidate.preplace, snapshot=scene)
-                plan_leg("place", worker, candidate.place, cartesian=True, snapshot=scene)
+                plan_leg("preplace", candidate.preplace, snapshot=scene)
+                plan_leg("place", candidate.place, cartesian=True, snapshot=scene)
             else:
                 if payload is not None:
                     raise ValueError("Finish the held-object task before previewing a pickup")
                 assert candidate.pregrasp and candidate.grasp and candidate.lift
-                plan_leg("pregrasp", worker, candidate.pregrasp)
-                plan_leg("grasp", worker, candidate.grasp, cartesian=True)
+                plan_leg("pregrasp", candidate.pregrasp)
+                plan_leg("grasp", candidate.grasp, cartesian=True)
                 carried = PayloadBox(
                     candidate.object_id, 1, tip, candidate.box_size,
                     tuple(transform[:3, 3]),
@@ -157,14 +160,11 @@ def preview_placement_path(adapter: Any, group: str, paths: list[PlacementPath])
                     ("arm/tip_left", "arm/tip_right"),
                 )
                 carried_scene = pickle.dumps((obstacles, carried), protocol=5)
-                carrier = _start_preview_worker(adapter.config, carried)
-                try:
-                    plan_leg("lift", carrier, candidate.lift, cartesian=True, snapshot=carried_scene)
-                    if candidate.preplace is not None and candidate.place is not None:
-                        plan_leg("preplace", carrier, candidate.preplace, snapshot=carried_scene)
-                        plan_leg("place", carrier, candidate.place, cartesian=True, snapshot=carried_scene)
-                finally:
-                    carrier.close()
+                carried_model = carried.model_config(base_model)
+                plan_leg("lift", candidate.lift, cartesian=True, snapshot=carried_scene, model=carried_model)
+                if candidate.preplace is not None and candidate.place is not None:
+                    plan_leg("preplace", candidate.preplace, snapshot=carried_scene, model=carried_model)
+                    plan_leg("place", candidate.place, cartesian=True, snapshot=carried_scene, model=carried_model)
             if candidate.preplace is not None and candidate.place is not None:
                 world_from_tcp = np.eye(4)
                 world_from_tcp[:3, 3] = candidate.place.position.to_list()
@@ -174,19 +174,23 @@ def preview_placement_path(adapter: Any, group: str, paths: list[PlacementPath])
                     world_from_tcp @ transform,
                 )
                 unloaded_scene = pickle.dumps(([*obstacles, placed], None), protocol=5)
-                if split_model is adapter.config.model and contacts:
+                if split_model is base_model and contacts:
                     unloaded_scene = retreat_contact_scene(unloaded_scene, placed.name, contacts)
-                unloaded = _start_preview_worker(adapter.config) if payload is not None else worker
-                try:
-                    plan_leg("retreat", unloaded, candidate.preplace, cartesian=True, snapshot=unloaded_scene)
-                finally:
-                    if unloaded is not worker:
-                        unloaded.close()
+                plan_leg(
+                    "retreat", candidate.preplace, cartesian=True, snapshot=unloaded_scene,
+                    model=base_model,
+                )
         except (RuntimeError, ValueError) as exc:
             reason = str(exc)
             first_leg = "pregrasp" if candidate.attachment_revision is None else "preplace"
             if stage == first_leg and start_pose_in_collision(reason):
                 raise ValueError("Arm starts in collision") from exc
+            if fast_pregrasp and stage == "pregrasp" and reason.startswith((
+                "IK failed: NO_SOLUTION", "IK failed: JOINT_LIMITS", "IK failed: COLLISION",
+            )):
+                if scene != adapter.scene_snapshot():
+                    raise ValueError("The planning scene changed during preview") from exc
+                raise PreviewPregraspDeferred(reason) from exc
             if not grasp_path_unreachable(reason):
                 raise
             if completed_legs > deepest_failure:
@@ -201,6 +205,8 @@ def preview_placement_path(adapter: Any, group: str, paths: list[PlacementPath])
             raise ValueError("Placement preview exceeds the trajectory budget")
         if scene != adapter.scene_snapshot():
             raise ValueError("The planning scene changed during preview")
+        if retain_pregrasp is not None and pregrasp_plan is not None:
+            retain_pregrasp(pregrasp_plan, feedback, scene)
         plan_id = uuid4().hex
         logger.info(
             "OpenYAM preview trajectory planned",

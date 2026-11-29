@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import importlib
+import os
 import pickle
 import socket
 import struct
@@ -36,6 +37,7 @@ WORKER_ACTIONS = frozenset(
         "evaluate",
         "plan_to_joints",
         "plan_to_poses",
+        "plan_to_poses_fast",
         "plan_grasp_transit",
         "plan_absolute_cartesian",
         "evaluate_grasp_contact",
@@ -76,15 +78,24 @@ def synchronize_scene(monitor: Any, snapshot: bytes) -> None:
 
 
 class PlanningWorker:
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, advisory: bool = False) -> None:
         self.channel, child = socket.socketpair()
         self.channel.settimeout(60)
         self.lock = threading.Lock()
         self._closed = False
+        # Each local worker solves small IK systems. Avoid creating a BLAS
+        # pool per CPU for every worker while the control loop is running.
+        environment = os.environ.copy()
+        environment.setdefault("OPENBLAS_NUM_THREADS", "1")
+        environment.setdefault("OMP_NUM_THREADS", "1")
+        command = [sys.executable, "-m", __name__, str(child.fileno())]
+        if advisory:
+            command.append("--advisory")
         self.process = subprocess.Popen(
-            [sys.executable, "-m", __name__, str(child.fileno())],
+            command,
             pass_fds=(child.fileno(),),
             stdin=subprocess.DEVNULL,
+            env=environment,
         )
         child.close()
         try:
@@ -114,6 +125,9 @@ class PlanningWorker:
                 # An unresolved reply cannot be attributed to a later target.
                 self.close()
                 raise
+            if ok is None:
+                self.close()
+                raise RuntimeError(result)
         if not ok:
             raise ValueError(result)
         return result
@@ -131,17 +145,22 @@ class PlanningWorker:
             self.process.wait()
 
 
-def main(fd: int) -> None:
+def main(fd: int, *, advisory: bool = False) -> None:
     from dimos.ar.manipulation.model_config import validate_soft_endpoint, validate_soft_trajectory
+    from dimos.ar.manipulation.payload import (
+        PayloadBox,
+        configure_payload_collision_pairs,
+        install_preview_payload,
+        remove_preview_payload,
+        supports_preview_payload_overlay,
+    )
     from dimos.manipulation.manipulation_module import (
         ManipulationModuleConfig,
     )
     from dimos.manipulation.planning.factory import create_planning_specs, create_world
     from dimos.manipulation.visualization.operator import ManipulationOperator, PoseTargetRequest
 
-    channel = socket.socket(fileno=fd)
-    try:
-        config = receive(channel)
+    def create_context(config: Any) -> tuple[Any, Any]:
         specification = getattr(config, "planning_worker_spec", None) or PlanningWorkerSpec()
         selected = specification.resolve()
         module = selected(
@@ -171,11 +190,25 @@ def main(fd: int) -> None:
         module._trajectory_parametrizer = specs.trajectory_parametrizer
         module._world_monitor.load_model(config.model)
         module._world_monitor.finalize()
-        from dimos.ar.manipulation.payload import configure_payload_collision_pairs
-
         configure_payload_collision_pairs(world, config.model)
         # This process provides planning only. The live module owns execution.
         module._started = True
+        return module, world
+
+    channel = socket.socket(fileno=fd)
+    try:
+        config = receive(channel)
+        module, world = create_context(config)
+        base_context = config, module, world
+        base_model = config.model
+        allow_overlay = (
+            advisory and config.world_backend == "roboplan"
+            and supports_preview_payload_overlay(base_model)
+        )
+        active_overlay = None
+        alternate_context = None
+        modeled_payload = None
+        payload_model = None
         send(channel, True)
         previous_solutions: dict[str, Any] = {}
         previous_context: Any = None
@@ -187,13 +220,57 @@ def main(fd: int) -> None:
                     raise ValueError("unsupported planning worker action")
                 if feedback is None:
                     raise ValueError("No joint feedback")
+                model = kwargs.pop("planning_model", None)
                 scene = kwargs.pop("scene", None)
                 if scene is None:
                     raise ValueError("Planning requires an authoritative scene snapshot")
-                if scene != previous_scene:
-                    synchronize_scene(module._world_monitor, scene)
-                    previous_scene = scene
+                if model is not None and not advisory:
+                    raise ValueError("Execution planning selects the model from its scene")
+                payload = None
+                if model is None or allow_overlay:
+                    decoded = pickle.loads(scene)
+                    payload = decoded[1] if isinstance(decoded, tuple) else None
+                    if payload is not None and not isinstance(payload, PayloadBox):
+                        raise ValueError("Planning scene contains an invalid payload")
+                    if payload is not None and payload != modeled_payload:
+                        payload_model = payload.model_config(base_model)
+                        modeled_payload = payload
+                if model is None and payload is not None:
+                    model = payload_model
+                # Only isolated advisory contexts can use the runtime overlay.
+                # Execution selects the baked model for its authoritative payload.
+                overlay = payload if allow_overlay and model == payload_model else None
+                selected_context = base_context
+                if overlay is None and model is not None and model != base_model:
+                    if alternate_context is None or model != alternate_context[0].model:
+                        replacement = base_context[0].model_copy(update={"model": model})
+                        next_module, next_world = create_context(replacement)
+                        if alternate_context is not None:
+                            alternate_context[1]._world_monitor.stop_all_monitors()
+                        alternate_context = replacement, next_module, next_world
+                    selected_context = alternate_context
+                if selected_context[1] is not module:
+                    config, module, world = selected_context
+                    previous_scene = previous_context = None
                     previous_solutions.clear()
+                if scene != previous_scene or overlay != active_overlay:
+                    previous_scene = None
+                    previous_solutions.clear()
+                    try:
+                        if active_overlay is not None:
+                            remove_preview_payload(base_context[2])
+                        synchronize_scene(module._world_monitor, scene)
+                        if overlay is not None:
+                            install_preview_payload(world, overlay, model)
+                    except Exception as exc:
+                        if overlay is None and active_overlay is None:
+                            raise
+                        # A partial native edit cannot be rolled back with
+                        # certainty. Retire this worker before the next request.
+                        send(channel, (None, f"Advisory planning world retired: {exc}"))
+                        return
+                    active_overlay = overlay
+                    previous_scene = scene
                 world.sync_from_joint_state(feedback)
                 if action == "evaluate":
                     group, pose = args
@@ -258,4 +335,4 @@ def main(fd: int) -> None:
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]))
+    main(int(sys.argv[1]), advisory="--advisory" in sys.argv[2:])

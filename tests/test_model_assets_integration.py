@@ -37,7 +37,8 @@ def test_glb_and_native_runtime_descriptors_have_identical_visual_identity():
     from openyam_coordinator_agentic.model_assets import prepare_ar_model_asset
 
     profile = load_workspace_config(ROOT / "workspace-config/openyam_bench.json")
-    selected = profile.planning_model(model_config(profile.collision_model, robot="arm").model)
+    reference = profile.model_copy(update={"planning_joint_zero_offsets_rad": {}})
+    selected = reference.planning_model(model_config(profile.collision_model, robot="arm").model)
     xml = selected.load().xml
     record = prepare_ar_model_asset(profile.collision_model, xml)
     expected = describe_model(xml, record["asset_url"], visual_profile="openyam_legacy")
@@ -80,7 +81,8 @@ def test_calibrated_joint_origin_preserves_encoder_limits():
 
     profile = load_workspace_config(ROOT / "workspace-config/openyam_bench.json")
     source = model_config(profile.collision_model, robot="arm").model
-    raw = ET.fromstring(profile.planning_model(source).load().xml)
+    nominal = profile.model_copy(update={"planning_joint_zero_offsets_rad": {}})
+    raw = ET.fromstring(nominal.planning_model(source).load().xml)
     profile.planning_joint_zero_offsets_rad = {"yam_joint4": -0.32}
     calibrated = ET.fromstring(profile.planning_model(source).load().xml)
     old = raw.find("./joint[@name='arm/yam_joint4']")

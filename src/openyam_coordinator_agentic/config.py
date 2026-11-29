@@ -13,7 +13,7 @@ from typing import Annotated
 import xml.etree.ElementTree as ET
 
 import numpy as np
-from pydantic import Field, FiniteFloat, field_validator
+from pydantic import Field, FiniteFloat, field_validator, model_validator
 from scipy.spatial.transform import Rotation
 
 from dimos.manipulation.grasping.grasp_gen_x.module import RigidTransform, SweepVolumeGripperConfig
@@ -99,6 +99,13 @@ class OpenYamWorkspaceConfig(BaseConfig, BenchProfile):
     planning_joint_zero_offsets_rad: dict[str, FiniteFloat] = Field(default_factory=dict)
     runtime_environment: Path | None = Field(default=None, exclude=True)
 
+    @model_validator(mode="after")
+    def validate_grasp_sample_budgets(self) -> OpenYamWorkspaceConfig:
+        initial = self.grasp_execution.initial_grasp_samples
+        if initial is not None and initial > self.graspgenx.num_samples:
+            raise ValueError("Initial grasp sample budget exceeds the configured full budget")
+        return self
+
     def planning_model(self, model: RobotModel) -> RobotModel:
         """Apply bench travel limits and measured joint origins in encoder coordinates."""
         joints = {
@@ -120,6 +127,9 @@ class OpenYamWorkspaceConfig(BaseConfig, BenchProfile):
             model = model.with_joint_position_limits(
                 source_names.get(resolved_name, resolved_name), lower=lower, upper=upper
             )
+        return self.calibrated_joint_origins(model)
+
+    def calibrated_joint_origins(self, model: RobotModel) -> RobotModel:
         if not self.planning_joint_zero_offsets_rad:
             return model
         loaded = model.load()

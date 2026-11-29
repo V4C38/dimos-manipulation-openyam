@@ -15,6 +15,7 @@ import numpy as np
 
 from dimos.ar.async_execution import BoundedWorker
 from dimos.ar.numeric import finite_number
+from dimos.ar.replication.interaction import SharedTarget
 from dimos.ar.replication.spatial_objects import (
     SpatialIntentRequest,
     SpatialScanRequest,
@@ -49,8 +50,9 @@ class ARSpatialIntentSpec(Spec, Protocol):  # type: ignore[misc]
         self, epoch: str, object_id: str, target_revision: int, attempt_id: str | None = None
     ) -> dict[str, Any] | None: ...
     def ar_spatial_preview_placement(
-        self, staged: dict[str, Any], admission: dict[str, Any]
+        self, staged: dict[str, Any], admission: dict[str, Any], *, speculative: bool = False,
     ) -> dict[str, Any]: ...
+    def ar_spatial_placement_preview_state(self) -> dict[str, Any] | None: ...
     def ar_motion_preview_receipt(
         self,
         identity: dict[str, Any],
@@ -99,6 +101,10 @@ class SpatialIntentBridge:
         self._workbench_depth_task: asyncio.Task[None] | None = None
         self._workbench_depth_worker = BoundedWorker("ar-workbench-depth")
         self._workbench_clear_worker = BoundedWorker("ar-workbench-clear")
+        self._placement_prepare_worker = BoundedWorker("ar-placement-prepare")
+        self._placement_preparation: asyncio.Task[None] | None = None
+        self._placement_prepare_actor: str | None = None
+        self._placement_ready: tuple[tuple[Any, ...], dict[str, Any], dict[str, Any]] | None = None
         self._native_spatial_objects: list[dict[str, Any]] = []
         self._native_spatial_cloud: list[dict[str, Any]] | None = None
         self._spatial_scene_payload: dict[str, Any] | None = None
@@ -272,6 +278,150 @@ class SpatialIntentBridge:
             "complete_bulk": bool(connection is not None and connection.bulk_peer is not None),
         }
 
+    def _placement_admission(
+        self, request: SpatialIntentRequest, client_id: str, target: SharedTarget | None,
+        observed: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        frames = self._localization.frames
+        state = self._interaction_controller.state
+        staged = {
+            "object_id": request.object_id,
+            "observation_revision": request.observation_revision,
+            "target_revision": request.target_revision,
+            "actor_session": client_id,
+            "shared_frame_id": frames.shared_frame_id,
+            "odom_reference_id": frames.odom_reference_id,
+            "object_pose": pose_to_matrix(
+                Pose(
+                    list(target.position) if target else observed["position"],
+                    list(target.orientation) if target else observed["orientation"],
+                )
+            ).tolist(),
+            "attempt_id": request.request_id if request.action == "preview_pickup" else request.attempt_id,
+            "attachment_revision": request.attachment_revision,
+            "label": observed["label"],
+            "observed_box_pose": pose_to_matrix(
+                Pose(observed["position"], observed["orientation"])
+            ).tolist(),
+            "box_size": observed["size"],
+        }
+        admission = {
+            "actor_session": client_id,
+            "group_id": "manipulator",
+            "control_epoch": state.epoch,
+            "mode": state.mode,
+            "shared_frame_id": frames.shared_frame_id,
+            "odom_reference_id": frames.odom_reference_id,
+            "native_from_shared": np.linalg.inv(frames.T_map_native).tolist(),
+            "observation_revision": observed["observation_revision"],
+        }
+        return staged, admission
+
+    def _invalidate_placement_preparation(self, client_id: str | None = None) -> None:
+        if client_id is not None and client_id != self._placement_prepare_actor:
+            return
+        task, self._placement_preparation = self._placement_preparation, None
+        self._placement_prepare_actor = None
+        self._placement_ready = None
+        if task is not None:
+            task.cancel()
+
+    def _placement_prepare_key(
+        self, client_id: str, staged: dict[str, Any], admission: dict[str, Any],
+    ) -> tuple[Any, ...]:
+        return self.ar_spatial_actor_context(client_id), self._spatial_scene_revision, staged, admission
+
+    def _prepare_released_placement(self, client_id: str, target: SharedTarget) -> None:
+        intent = self._spatial_intent
+        object_id = target.object_id
+        if intent is None or object_id is None or self._safety.stopped:
+            return
+        self._invalidate_placement_preparation()
+        state = self._interaction_controller.state
+        if state.agent_busy or not self._interaction_controller.arm_quiescent:
+            return
+        actor = self.ar_spatial_actor_context(client_id)
+        if not actor["active_localized_xr"] or not actor["complete_bulk"]:
+            return
+        observed: dict[str, Any] | None
+        with self._spatial_scene_lock:
+            held = self._spatial_held_object
+            if held is not None and held["object_id"] == object_id and held["state"] == "held":
+                observed = {**held, "position": [0., 0., 0.],
+                            "orientation": [0., 0., 0., 1.], "size": held["box_size"]}
+                attachment = held["attachment_revision"]
+            elif held is None:
+                observed, attachment = self._spatial_objects.get(object_id), None
+            else:
+                return
+        if observed is None or (attachment is None and observed["label"].casefold() != "apple"):
+            return
+        frames = self._localization.frames
+        request = SpatialIntentRequest(
+            "preparation", object_id, observed["observation_revision"], target.revision,
+            frames.shared_frame_id, frames.odom_reference_id, state.epoch, "preview",
+            attachment_revision=attachment,
+        )
+        staged, admission = self._placement_admission(request, client_id, target, observed)
+        key = self._placement_prepare_key(client_id, staged, admission)
+        self._placement_prepare_actor = client_id
+
+        async def prepare() -> None:
+            started = time.monotonic()
+            try:
+                plan = await self._placement_prepare_worker.run_if_idle(
+                    partial(intent.ar_spatial_preview_placement, staged, admission, speculative=True)
+                )
+                if plan is None or self._safety.stopped:
+                    return
+                if not self._interaction_controller.arm_quiescent or state.authority is not None:
+                    return
+                if state.staged_object(object_id, target.revision, client_id, request.epoch) != target:
+                    return
+                if key != self._placement_prepare_key(
+                    client_id, *self._placement_admission(request, client_id, target, observed),
+                ):
+                    return
+                native = plan.pop("_prepared_state", None)
+                if native is not None:
+                    self._placement_ready = key, native, plan
+                    logger.info(
+                        "Staged placement prepared for %s/%s in %.3f s",
+                        object_id, target.revision, time.monotonic() - started,
+                    )
+            except (RemoteError, RuntimeError, ValueError, OSError):
+                # A failed optional preparation is invisible to explicit requests.
+                return
+            finally:
+                if self._placement_preparation is asyncio.current_task():
+                    self._placement_preparation = None
+
+        self._placement_preparation = self._loop.create_task(prepare())
+
+    async def _ready_placement(
+        self, client_id: str, staged: dict[str, Any], admission: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        ready, intent = self._placement_ready, self._spatial_intent
+        if ready is None or intent is None or self._safety.stopped:
+            return None
+        key = self._placement_prepare_key(client_id, staged, admission)
+        if key != ready[0]:
+            return None
+        try:
+            native = await asyncio.wait_for(
+                self._placement_prepare_worker.run_if_idle(intent.ar_spatial_placement_preview_state),
+                timeout=0.1,
+            )
+        except (RemoteError, RuntimeError, ValueError, OSError):
+            return None
+        if native != ready[1] or self._placement_ready is not ready or (
+            key != self._placement_prepare_key(client_id, staged, admission)
+        ):
+            return None
+        self._placement_ready = None
+        logger.info("Using prepared placement for %s/%s", staged["object_id"], staged["target_revision"])
+        return ready[2]
+
     def _on_spatial_intent_request(self, request: SpatialIntentRequest, client_id: str) -> None:
         result: dict[str, Any] = {"status": "rejected", "reason": "spatial intent unavailable"}
         intent_service = self._spatial_intent
@@ -311,6 +461,7 @@ class SpatialIntentBridge:
                     request.object_id, request.target_revision, client_id, request.epoch
                 )
                 if reset:
+                    self._invalidate_placement_preparation(client_id)
                     self._broadcast_interaction()
                 self._send_spatial_intent_result(
                     request, client_id, {"status": "accepted" if reset else "stale"}
@@ -390,38 +541,7 @@ class SpatialIntentBridge:
             else:
 
                 def build_admission(target: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-                    staged = {
-                        "object_id": request.object_id,
-                        "observation_revision": request.observation_revision,
-                        "target_revision": request.target_revision,
-                        "actor_session": client_id,
-                        "shared_frame_id": frames.shared_frame_id,
-                        "odom_reference_id": frames.odom_reference_id,
-                        "object_pose": pose_to_matrix(
-                            Pose(
-                                list(target.position) if target else observed["position"],
-                                list(target.orientation) if target else observed["orientation"],
-                            )
-                        ).tolist(),
-                        "attempt_id": request.request_id if request.action == "preview_pickup" else request.attempt_id,
-                        "attachment_revision": request.attachment_revision,
-                        "label": observed["label"],
-                        "observed_box_pose": pose_to_matrix(
-                            Pose(observed["position"], observed["orientation"])
-                        ).tolist(),
-                        "box_size": observed["size"],
-                    }
-                    admission = {
-                        "actor_session": client_id,
-                        "group_id": "manipulator",
-                        "control_epoch": state.epoch,
-                        "mode": state.mode,
-                        "shared_frame_id": frames.shared_frame_id,
-                        "odom_reference_id": frames.odom_reference_id,
-                        "native_from_shared": np.linalg.inv(frames.T_map_native).tolist(),
-                        "observation_revision": observed["observation_revision"],
-                    }
-                    return staged, admission
+                    return self._placement_admission(request, client_id, target, observed)
 
                 if request.action == "pickup":
                     if state.agent_busy or state.authority is not None:
@@ -610,9 +730,11 @@ class SpatialIntentBridge:
             intent = self._spatial_intent
             if intent is None:
                 raise ValueError("Placement preview is unavailable")
-            plan = await self._spatial_scan_worker.run(
-                partial(intent.ar_spatial_preview_placement, staged, admission)
-            )
+            plan = await self._ready_placement(client_id, staged, admission)
+            if plan is None:
+                plan = await self._spatial_scan_worker.run(
+                    partial(intent.ar_spatial_preview_placement, staged, admission)
+                )
             current = self.ar_spatial_actor_context(client_id)
             frames = self._localization.frames
             with self._spatial_scene_lock:
@@ -702,6 +824,7 @@ class SpatialIntentBridge:
             if key not in {"actor_session", "connection_id"}
         ):
             return
+        received_at = time.monotonic()
         accepted = self._spatial_intent.ar_motion_preview_receipt(
             identity,
             receipt.status == "completed",
@@ -711,6 +834,10 @@ class SpatialIntentBridge:
         )
         if accepted:
             self._spatial_previews.pop(receipt.preview_id, None)
+            logger.info(
+                "Retained preview receipt accepted preview=%s plan=%s rpc_ms=%.2f",
+                receipt.preview_id, receipt.plan_id, 1000 * (time.monotonic() - received_at),
+            )
 
     @rpc  # type: ignore[untyped-decorator]
     def ar_present_motion_preview(
@@ -738,6 +865,15 @@ class SpatialIntentBridge:
     async def _send_spatial_payload(
         self, payload: dict[str, Any], client_id: str | None = None
     ) -> None:
+        if payload["type"] == "motion_preview" and not payload.get("advisory"):
+            def still_retained() -> bool:
+                return (
+                    payload["preview_id"] in self._spatial_previews
+                    and self.ar_spatial_actor_context(payload["actor_session"])["active_localized_xr"]
+                )
+
+            await self._ws_server.send_retained_motion_preview(payload, still_retained)
+            return
         if payload["type"] == "spatial_scene":
             def still_current() -> bool:
                 return bool(payload["scene_revision"] == self._spatial_scene_revision)
@@ -885,6 +1021,7 @@ class SpatialIntentBridge:
     def _retire_spatial_task(
         self, reason: str, actor_session: str | None = None, *, defer_rpc: bool = False
     ) -> None:
+        self._invalidate_placement_preparation(actor_session)
         for client_id in tuple(self._spatial_replacements):
             if actor_session is None or actor_session == client_id:
                 self._spatial_replacements.pop(client_id, None)

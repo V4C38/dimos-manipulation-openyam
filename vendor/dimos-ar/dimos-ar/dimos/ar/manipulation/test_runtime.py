@@ -1400,6 +1400,26 @@ def test_held_following_continues_while_an_independent_gripper_rpc_is_pending():
     assert results[0]["status"] == "completed"
 
 
+def test_retained_dispatch_uses_one_fresh_admission_snapshot():
+    module = runtime()
+    snapshot = module.adapter.get_state()
+    module.adapter.get_state = Mock(return_value=snapshot)
+    module.adapter.execute = Mock(return_value=SimpleNamespace(
+        status=SimpleNamespace(name="ACCEPTED"), message="",
+    ))
+    module.operation.plan = {
+        "plan_id": "checked",
+        "joint_names": ["joint"],
+        "trajectory": [{"positions": [0.2]}],
+    }
+
+    result = module.execute("a", "arm", {"plan_id": "checked"}, None)
+
+    assert result["status"] == "accepted"
+    module.adapter.get_state.assert_called_once_with()
+    module.adapter.execute.assert_called_once_with(blocking=False, plan_id="checked")
+
+
 def test_scene_retirement_rejects_execution_without_latching_an_emergency_stop():
     from dimos.ar.manipulation.adapter import DimOSManipulationAdapter
 

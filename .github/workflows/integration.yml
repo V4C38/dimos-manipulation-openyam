@@ -31,8 +31,10 @@ jobs:
           git fetch ar-upstream "$AR_REVISION"
           python3 tools/ar_upstream.py hydrate
       - name: Install native build prerequisites
+        if: matrix.job == 'backend' || matrix.job == 'webxr'
         run: bash vendor/dimos-ar/launcher/scripts/install-ci-system-deps.sh planning
       - name: Install isolated integration environment
+        if: matrix.job == 'backend' || matrix.job == 'webxr'
         run: bash tools/setup-integration.sh
       - name: Run shared fork gate
         run: bash tools/run-integration-ci.sh '${{ matrix.job }}'

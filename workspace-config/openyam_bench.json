@@ -63,6 +63,14 @@
     ]
   },
   "collision_model": "yam_collision.urdf",
+  "planning_joint_zero_offsets_rad": {
+    "yam_joint1": -0.0970605869152101,
+    "yam_joint2": 0.017826177718280573,
+    "yam_joint3": 0.02241342597610363,
+    "yam_joint4": -0.31615660584730687,
+    "yam_joint5": -0.017805589746591338,
+    "yam_joint6": 0.09745577681458265
+  },
   "planning_joint_limits_rad": {
     "yam_joint4": [-1.45, 1.5708]
   },
@@ -399,6 +407,7 @@
     }
   },
   "grasp_execution": {
+    "initial_grasp_samples": 200,
     "pregrasp_offset": 0.06,
     "pregrasp_fallback_offset_m": 0.04,
     "contact_position_tolerance_m": 0.010,
@@ -408,6 +417,6 @@
     "lift_distance_m": 0.1,
     "hold_verification_s": 1.0,
     "max_hold_aperture_change": 0.05,
-    "home_joint_tolerance_rad": 0.02
+    "home_joint_tolerance_rad": 0.04
   }
 }

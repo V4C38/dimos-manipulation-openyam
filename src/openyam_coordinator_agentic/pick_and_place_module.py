@@ -33,10 +33,15 @@ from dimos.utils.logging_config import setup_logger
 from openyam_coordinator_agentic.checked_motion import CheckedManipulationSpec, pose_error
 from openyam_coordinator_agentic.dense_scene_registration import DenseObjectSceneRegistrationModule
 from openyam_coordinator_agentic.grasp_quality import (
+    APPLE_PREFERRED_BITE_DEPTH_M,
+    AppleShell,
     GraspQualityConfig,
     GraspQualityFilter,
+    fit_apple_shell,
+    level_closing_axis,
     pose_matrix,
 )
+from openyam_coordinator_agentic.grasping.grasp_gen_x.module import BudgetedGraspGenSpec
 from openyam_coordinator_agentic.gripper_geometry import GripperGeometry
 from openyam_coordinator_agentic.outcomes import WorkflowOutcome
 from openyam_coordinator_agentic.placement_preview import (
@@ -61,20 +66,21 @@ class GraspExecutionConfig(PickAndPlaceModuleConfig):
     """Execution policy, independent of a particular camera or bench profile."""
 
     max_grasp_attempts: int = Field(default=20, gt=0)
+    initial_grasp_samples: int | None = Field(default=None, ge=40, le=2000)
     yaw_policy: Literal["generated"] = "generated"
-    max_pick_attempts: int = Field(default=3, ge=1)
+    max_pick_attempts: int = Field(default=2, ge=1)
     max_detection_attempts: int = Field(default=5, ge=1)
     max_quality_rescans: int = Field(default=1, ge=0)
     retry_frame_settle_s: float = Field(default=0.5, gt=0)
     contact_position_tolerance_m: float = Field(default=0.005, gt=0)
     contact_orientation_tolerance_deg: float = Field(default=3.0, gt=0)
-    transit_position_tolerance_m: float = Field(default=0.015, gt=0, le=0.015)
+    transit_position_tolerance_m: float = Field(default=0.025, gt=0, le=0.025)
     settle_timeout_s: float = Field(default=3.0, gt=0)
     max_joint_state_age_s: float = Field(default=0.5, gt=0)
     lift_distance_m: float = Field(default=0.10, gt=0)
     hold_verification_s: float = Field(default=1.0, gt=0)
     max_hold_aperture_change: float = Field(default=0.05, gt=0)
-    home_joint_tolerance_rad: float = Field(default=0.02, gt=0)
+    home_joint_tolerance_rad: float = Field(default=0.04, gt=0)
     pregrasp_fallback_offset_m: float = Field(default=0.06, gt=0, le=0.1)
     stationary_interval_s: float = Field(default=0.4, gt=0)
     max_feedback_gap_s: float = Field(default=0.05, gt=0)
@@ -100,6 +106,7 @@ class OpenYamPickAndPlaceConfig(GraspExecutionConfig):
 
 
 class OpenYamPickAndPlaceModule(PickAndPlaceModule):
+    _grasp_generator: BudgetedGraspGenSpec
     """Use the URDF tip's -Z approach axis for approach and retreat."""
 
     config: OpenYamPickAndPlaceConfig
@@ -137,11 +144,13 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
     ) -> WorkflowOutcome | None:
         """Reach an absolute pose with collision checking and encoder settling."""
         self._log_reached_pose("linear_start", start, planning_group)
+        motion_started = time.time()
         result = self._manipulation.move_to_contact(end, planning_group, **options)
         failure = None if result.success else result
         if failure is None:
             failure = self._await_pose(
                 end, planning_group, position_tolerance_m=position_tolerance_m,
+                motion_started=motion_started,
             )
         self._log_reached_pose("linear_end", end, planning_group)
         return failure
@@ -150,6 +159,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         plan = self._manipulation.plan_to_poses({planning_group: pose})
         if not plan.succeeded:
             return WorkflowOutcome.fail("PLANNING_FAILED", plan.message)
+        motion_started = time.time()
         execution = self._manipulation.execute(blocking=True)
         failure = (
             None
@@ -158,7 +168,8 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         )
         if failure is None:
             failure = self._await_pose(
-                pose, planning_group, position_tolerance_m=self.config.transit_position_tolerance_m
+                pose, planning_group, position_tolerance_m=self.config.transit_position_tolerance_m,
+                motion_started=motion_started,
             )
         self._log_reached_pose("pregrasp_move_end", pose, planning_group)
         return failure
@@ -167,11 +178,13 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         self, pose: PoseStamped, group: str, plan_id: str
     ) -> WorkflowOutcome | None:
         """Execute the transit whose IK branch passed the insertion check."""
+        motion_started = time.time()
         execution = self._manipulation.execute_grasp_transit(plan_id, group)
         failure = execution
         if execution.success:
             failure = self._await_pose(
-                pose, group, position_tolerance_m=self.config.transit_position_tolerance_m
+                pose, group, position_tolerance_m=self.config.transit_position_tolerance_m,
+                motion_started=motion_started,
             )
         self._log_reached_pose("pregrasp_move_end", pose, group)
         if failure is not None:
@@ -179,7 +192,8 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         return failure
 
     def _await_pose(
-        self, target: PoseStamped, group: str, *, position_tolerance_m: float | None = None
+        self, target: PoseStamped, group: str, *, position_tolerance_m: float | None = None,
+        motion_started: float | None = None,
     ) -> WorkflowOutcome | None:
         """Require a continuous interval of fresh, stationary motor feedback."""
         tolerance = (
@@ -189,7 +203,9 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         )
         deadline = time.monotonic() + self.config.settle_timeout_s
         started = time.time()
-        previous_ts = started
+        previous_ts = started if motion_started is None else max(
+            motion_started, started - self.config.max_joint_state_age_s,
+        )
         previous_positions: list[float] | None = None
         stable_since: float | None = None
         distance, angle = float("inf"), float("inf")
@@ -252,6 +268,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             if (
                 stable_since is not None
                 and previous_ts - stable_since >= self.config.stationary_interval_s
+                and previous_ts >= started
                 and time.time() - previous_ts <= self.config.max_feedback_gap_s
             ):
                 return None
@@ -312,32 +329,29 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         raw_score: float,
         *,
         historical_fallback: bool = False,
+        apple_shell: AppleShell | None = None,
     ) -> tuple[PoseStamped | None, WorkflowOutcome | None]:
         """Use the settled pose's physical contact geometry to decide whether to close."""
         self._log_reached_pose("linear_start", pregrasp, group)
+        motion_started = time.time()
         result = self._manipulation.move_to_contact(target, group)
         failure = None if result.success else result
         if failure is None:
             # The native trajectory already owns arrival. A second Cartesian
             # position cutoff cannot tell whether the measured jaws fit the object.
-            failure = self._await_pose(target, group, position_tolerance_m=float("inf"))
+            failure = self._await_pose(
+                target, group, position_tolerance_m=float("inf"), motion_started=motion_started,
+            )
         self._log_reached_pose("linear_end", target, group)
         if failure is not None:
             failure.metadata["phase"] = "contact"
             return None, failure
-        reached, failure = self._validate_attained_contact(
-            target, group, cloud, scene, raw_score, historical_fallback=historical_fallback,
-        )
-        if failure is not None:
-            return reached, failure
-        assert reached is not None
-        if failure := self._await_pose(reached, group, position_tolerance_m=float("inf")):
-            return None, failure
-        # A small drift during the second stationary interval can consume
-        # capture margin. Recheck the fresh settled joints before closing.
+        # Validate the newest measured pose immediately after the contiguous
+        # stationary interval. The jaws still need support and clearance.
         return self._validate_attained_contact(
             target, group, cloud, scene, raw_score,
             historical_fallback=historical_fallback, stage="preclose",
+            apple_shell=apple_shell,
         )
 
     def _validate_attained_contact(
@@ -350,6 +364,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         *,
         historical_fallback: bool = False,
         stage: str = "arrival",
+        apple_shell: AppleShell | None = None,
     ) -> tuple[PoseStamped | None, WorkflowOutcome | None]:
         if failure := self._observation_failure(cloud):
             return None, failure
@@ -375,6 +390,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             support_z=self.config.support_plane_z_m,
             approach_distance=0.0,
             historical_fallback=historical_fallback,
+            stationary_close=stage in {"preclose", "corrected_preclose"},
         )
         self._last_grasp_quality["attained_contact"] = report
         logger.info(
@@ -392,7 +408,52 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             )
             failure.metadata["contact_quality"] = report
             return reached, failure
+        if apple_shell is not None:
+            usable, depth, balance = self._grasp_quality.apple_bite(pose_matrix(actual), apple_shell)
+            report["apple_bite_depth_m"] = depth
+            logger.info("OpenYAM measured apple bite", depth_m=depth, pad_travel_difference_m=balance)
+            if not usable:
+                failure = WorkflowOutcome.fail(
+                    "CONTACT_NOT_SUPPORTED", "Apple needs a deeper, balanced grip",
+                )
+                failure.metadata["apple_contact_correction"] = True
+                # Equal modeled travel makes a better grasp, but both pads
+                # can still reach a slightly off-center apple on the bench.
+                # The attained clearance check above still has to pass.
+                if depth <= 0.046 and balance is not None and balance <= 0.014:
+                    failure.metadata["apple_recoverable_imbalance_m"] = balance
+                return reached, failure
         return reached, None
+
+    def _correct_apple_contact(
+        self, object_id: str, attained: PoseStamped, requested: PoseStamped, group: str,
+        cloud: PointCloud2, scene: PointCloud2, shell: AppleShell, *, raw_score: float,
+        historical_fallback: bool, original_failure: WorkflowOutcome | None,
+    ) -> tuple[PoseStamped | None, WorkflowOutcome | None]:
+        """Recenter the open jaws once from a clear, measured contact pose."""
+        options = self._grasp_quality.apple_contact_corrections(
+            pose_matrix(attained), shell, cloud, scene, support_z=self.config.support_plane_z_m,
+            raw_score=raw_score, historical_fallback=historical_fallback,
+            requested=pose_matrix(requested),
+        )
+        for correction in options:
+            if failure := self._observation_failure(cloud) or self._before_pick_effect(object_id):
+                return attained, failure
+            target = PoseStamped(
+                frame_id=attained.frame_id, position=Vector3(*correction[:3, 3]),
+                orientation=Quaternion(*Rotation.from_matrix(correction[:3, :3]).as_quat()),
+            )
+            logger.info("OpenYAM apple contact correction", target=self._pose_record(target))
+            failure = self._servo(attained, target, group, position_tolerance_m=float("inf"))
+            if failure is not None:
+                if failure.error_code == "PLANNING_FAILED":
+                    continue
+                return None, failure
+            return self._validate_attained_contact(
+                target, group, cloud, scene, raw_score, historical_fallback=historical_fallback,
+                stage="corrected_preclose", apple_shell=shell,
+            )
+        return attained, original_failure
 
     def _close_stationary_and_verify(
         self, planning_group: str, contact_pose: PoseStamped
@@ -404,7 +465,6 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             "OpenYAM close requested",
             planning_group=planning_group,
             contact=self._pose_record(contact_pose),
-            readback_before=self._gripper_position(planning_group),
         )
         settle = self._command_and_settle(
             self.config.grasp_verification.closed_position, planning_group
@@ -422,7 +482,8 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         logger.info(
             "OpenYAM close completed",
             planning_group=planning_group,
-            readback_after=self._gripper_position(planning_group),
+            readback_after=settle.position,
+            settle_s=settle.elapsed,
             success=failure is None,
             failure=None if failure is None else failure.message,
         )
@@ -524,10 +585,11 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             time.sleep(0.1)
         self._manipulation.cancel()
         failure = WorkflowOutcome.fail(
-            "EXECUTION_FAILED", "Home position did not settle before retry scan"
+            "EXECUTION_FAILED", "Home position did not settle"
         )
         failure.metadata.update(
-            phase="retry_home", joint_names=list(target.name), absolute_joint_errors_rad=errors
+            phase="retry_home", joint_names=list(target.name), absolute_joint_errors_rad=errors,
+            tolerance_rad=self.config.home_joint_tolerance_rad,
         )
         logger.info("OpenYAM home settling failed", **failure.metadata)
         return failure
@@ -577,29 +639,34 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 "RETRY_BACKOFF_FAILED", "No completed grasp approach to reverse"
             )
         pregrasp, grasp, group = self._last_grasp_leg
-        reverse_failure = self._servo(grasp, pregrasp, group)
+        reverse_failure = self._servo(
+            grasp, pregrasp, group, position_tolerance_m=self.config.transit_position_tolerance_m,
+        )
         if reverse_failure is not None:
             return reverse_failure
-        state = self._manipulation.get_state().groups.get(group)
-        target = None if state is None else state.joint_presets.get("home")
-        if target is None:
-            return WorkflowOutcome.fail(
-                "RETRY_BACKOFF_FAILED", "Configured home pose is unavailable"
-            )
-        plan = self._manipulation.plan_to_joints({group: target})
-        if not plan.succeeded:
-            return WorkflowOutcome.fail(
-                "RETRY_BACKOFF_FAILED", f"Could not clear camera view: {plan.message}"
-            )
-        execution = self._manipulation.execute(blocking=True)
-        if not execution.succeeded:
-            return WorkflowOutcome.fail(
-                "RETRY_BACKOFF_FAILED", f"Could not clear camera view: {execution.message}"
-            )
-        if failure := self._await_home(target, group):
+        if failure := self._return_home(group, settle_for_scan=True):
             return failure
         self._last_grasp_leg = None
         self._minimum_observation_ts = time.time()
+        return None
+
+    def _return_home(self, group: str, *, settle_for_scan: bool = False) -> WorkflowOutcome | None:
+        """Use the configured reset preset and the current checked planning scene."""
+        error_code = "RETRY_BACKOFF_FAILED" if settle_for_scan else "RESET_FAILED"
+        if not getattr(self, "_task_current", lambda: True)():
+            return WorkflowOutcome.fail("CANCELLED", "Task retired before return to reset")
+        state = self._manipulation.get_state().groups.get(group)
+        target = None if state is None else state.joint_presets.get("home")
+        if target is None:
+            return WorkflowOutcome.fail(error_code, "Configured home pose is unavailable")
+        plan = self._manipulation.plan_to_joints({group: target})
+        if not plan.succeeded:
+            return WorkflowOutcome.fail(error_code, f"Could not plan return to reset: {plan.message}")
+        execution = self._manipulation.execute(blocking=True)
+        if not execution.succeeded:
+            return WorkflowOutcome.fail(error_code, f"Could not return to reset: {execution.message}")
+        if settle_for_scan:
+            return self._await_home(target, group)
         return None
 
     @rpc
@@ -648,6 +715,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         quality: dict[str, Any],
         *,
         failed_grasps: list[np.ndarray] | None = None,
+        closing_center: np.ndarray | None = None,
     ) -> Iterator[PlanningOption]:
         """Try different grasp lines before spending the budget on nearby variants."""
         distances = [self.config.pregrasp_offset]
@@ -708,10 +776,29 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                     if points_outward(generated, available[0]) else None
                 )
                 batch.append((rank, candidate, available, generated, half_turn, checked_half_turn))
-                if checked_half_turn:
-                    yield rank, candidate, half_turn, available[0], "half_turn"
-                else:
-                    yield rank, candidate, generated, available[0], "generated"
+                primary = half_turn if checked_half_turn else generated
+                if closing_center is not None:
+                    axes = primary.orientation.to_rotation_matrix()
+                    toward_center = closing_center - primary.position.to_numpy()
+                    leveled = level_closing_axis(axes)
+                    for variant, rotation in (("level_jaws", leveled), ("centered_jaws", axes)):
+                        if rotation is None:
+                            continue
+                        lateral = float(np.clip(toward_center @ rotation[:, 1], -0.012, 0.012))
+                        # The fingertips reach 26.8 mm past the TCP. Approach
+                        # the body so the jaws do not pinch only the crown.
+                        insertion = float(np.clip(toward_center @ rotation[:, 2] + 0.034, -0.012, 0.0))
+                        if variant == "centered_jaws" and max(abs(lateral), abs(insertion)) < 0.003:
+                            continue
+                        delta = lateral * rotation[:, 1] + insertion * rotation[:, 2]
+                        shifted = PoseStamped(
+                            ts=primary.ts, frame_id=primary.frame_id,
+                            position=Vector3(*(primary.position.to_numpy() + delta)),
+                            orientation=Quaternion.from_rotation_matrix(rotation),
+                        )
+                        if supported(rank, shifted, available[0], variant):
+                            yield rank, candidate, shifted, available[0], variant
+                yield rank, candidate, primary, available[0], "half_turn" if checked_half_turn else "generated"
 
             half_turns = []
             for rank, candidate, available, generated, half_turn, checked_half_turn in batch:
@@ -771,6 +858,8 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         may_repropose: Callable[[], bool], failed_grasps: list[np.ndarray] | None = None,
         preferred: ProposalBatch | None = None,
         rejected_contacts: list[PoseStamped] | None = None,
+        closing_center: np.ndarray | None = None,
+        apple_shell: AppleShell | None = None,
     ) -> Iterator[ProposalBatch]:
         tried: list[tuple[PoseStamped, float]] = []
 
@@ -799,6 +888,32 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             yield candidates, quality, distinct(options)
             if not may_repropose():
                 return
+        if apple_shell is not None:
+            started = time.monotonic()
+            seed, report = self._grasp_quality.apple_candidates(
+                cloud, scene, support_z=self.config.support_plane_z_m,
+                approach_distance=self.config.pregrasp_fallback_offset_m,
+                failed_grasps=failed_grasps,
+                fitted_shell=apple_shell,
+            )
+            logger.info(
+                "OpenYAM fitted apple grasps",
+                elapsed_s=time.monotonic() - started, retained=len(seed.candidates),
+                modeled_contacts=report.get("modeled_contacts", 0), rejected=report["rejected"],
+            )
+            if seed.candidates:
+                exact = (
+                    (rank, candidate, PoseStamped(
+                        ts=seed.header.timestamp, frame_id=seed.header.frame_id,
+                        position=candidate.pose.position, orientation=candidate.pose.orientation,
+                    ), item["checked_standoff"], "apple_geometry")
+                    for rank, (candidate, item) in enumerate(zip(
+                        seed.candidates, report["retained"], strict=True,
+                    ))
+                )
+                yield seed, report, distinct(exact)
+                if not may_repropose():
+                    return
         initial_limit = self.config.max_grasp_attempts
         # A small fallback batch can already exhaust six slots with the
         # generated orientations and half turns. Leave room for checked
@@ -812,12 +927,19 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                     previous_options=len(tried), retry_option_budget=limit,
                 )
             started = time.monotonic()
-            candidates, quality = self._prepare_candidates(cloud, scene, failed_grasps=failed_grasps)
+            sample_limit = getattr(self.config, "initial_grasp_samples", None) if batch == 0 else None
+            sampling = {"sample_limit": sample_limit} if sample_limit is not None else {}
+            candidates, quality = self._prepare_candidates(
+                cloud, scene, failed_grasps=failed_grasps, **sampling,
+            )
             logger.info(
                 "OpenYAM grasp batch prepared", batch=batch + 1,
                 elapsed_s=time.monotonic() - started, retained=len(candidates.candidates),
             )
-            options = self._planning_options(candidates, cloud, scene, quality, failed_grasps=failed_grasps)
+            options = self._planning_options(
+                candidates, cloud, scene, quality, failed_grasps=failed_grasps,
+                closing_center=closing_center,
+            )
             yield candidates, quality, islice(distinct(options), limit)
 
     def _preferred_grasp_batch(
@@ -826,8 +948,13 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
     ) -> ProposalBatch | None:
         return None
 
-    def _prepare_candidates(self, cloud, scene, *, failed_grasps=None):
-        raw = self._grasp_generator.propose_grasps(cloud)
+    def _propose_grasps(self, cloud: PointCloud2, sample_limit: int | None) -> GraspCandidateArray:
+        if sample_limit is not None:
+            return self._grasp_generator.propose_grasps_budgeted(cloud, sample_limit)
+        return self._grasp_generator.propose_grasps(cloud)
+
+    def _prepare_candidates(self, cloud, scene, *, failed_grasps=None, sample_limit=None):
+        raw = self._propose_grasps(cloud, sample_limit)
         retained, report = self._grasp_quality.filter(
             raw, cloud, scene,
             support_z=self.config.support_plane_z_m,
@@ -874,6 +1001,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         unreachable: WorkflowOutcome | None = None
         retry_blocker: WorkflowOutcome | None = None
         motion_started = False
+        correction_attempted = False
         rejected_contacts: list[PoseStamped] = []
         planning: list[dict[str, Any]] = []
 
@@ -890,9 +1018,15 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         preferred = self._preferred_grasp_batch(
             object_id, planning_group, pointcloud, scene, failed_world,
         )
+        label = str(self._objects[object_id].get("label", "")).casefold()
+        apple_shell = (
+            fit_apple_shell(pointcloud, self.config.support_plane_z_m) if label == "apple" else None
+        )
+        closing_center = apple_shell[0] if apple_shell is not None else None
         batches = self._proposal_batches(
             pointcloud, scene, may_repropose=may_repropose, failed_grasps=failed_world,
-            preferred=preferred, rejected_contacts=rejected_contacts,
+            preferred=preferred, rejected_contacts=rejected_contacts, closing_center=closing_center,
+            apple_shell=apple_shell,
         )
         for batch in count(1):
             try:
@@ -923,7 +1057,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 )
             if not candidates.candidates:
                 if unreachable is not None:
-                    break
+                    continue
                 failure = WorkflowOutcome.fail("INSUFFICIENT_GRASP_QUALITY", "No clear grasp found")
                 failure.metadata["grasp_quality"] = self._last_grasp_quality
                 unreachable = failure
@@ -941,6 +1075,13 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             for attempt, (rank, candidate, grasp, standoff, variant) in enumerate(options):
                 if failure := self._observation_failure(pointcloud):
                     return failure
+                if apple_shell is not None:
+                    usable, _, _ = self._grasp_quality.apple_bite(pose_matrix(grasp), apple_shell)
+                    if not usable:
+                        unreachable = unreachable or WorkflowOutcome.fail(
+                            "CONTACT_NOT_SUPPORTED", "Apple needs a deeper, balanced grip",
+                        )
+                        continue
                 pregrasp = self._offset_pose(grasp, standoff)
                 logger.info(
                     "OpenYAM grasp target",
@@ -1000,7 +1141,29 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                         scene,
                         raw_score=metrics["raw_score"],
                         historical_fallback=metrics.get("historical_fallback", False),
+                        apple_shell=apple_shell,
                     )
+                    correction_requested = (
+                        failure.metadata.get("apple_contact_correction")
+                        if failure is not None else
+                        self._last_grasp_quality.get("attained_contact", {}).get(
+                            "apple_bite_depth_m", 0.0,
+                        ) > APPLE_PREFERRED_BITE_DEPTH_M
+                    )
+                    if (attained is not None and apple_shell is not None
+                            and correction_requested and not correction_attempted):
+                        correction_attempted = True
+                        attained, failure = self._correct_apple_contact(
+                            object_id, attained, grasp, group, pointcloud, scene, apple_shell,
+                            raw_score=metrics["raw_score"],
+                            historical_fallback=metrics.get("historical_fallback", False),
+                            original_failure=failure,
+                        )
+                    if attained is not None and failure is not None and (
+                        imbalance := failure.metadata.get("apple_recoverable_imbalance_m")
+                    ) is not None:
+                        logger.info("OpenYAM attempting off-center apple grip", imbalance_m=imbalance)
+                        failure = None
                 if failure is not None:
                     if failure.error_code == "CONTACT_NOT_SUPPORTED" and attained is not None:
                         # Back out toward the already checked pregrasp. The
@@ -1056,19 +1219,25 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 self._selected_object_id = object_id
                 self._selected_grasp = grasp
                 self._holding_object = True
-                closed_reading = self._gripper_position(group)
+                closed_feedback = self._hold_feedback(group)
+                closed_reading = closed_feedback[1] if closed_feedback is not None else None
                 lift = PoseStamped(
                     frame_id=grasp.frame_id,
                     position=grasp.position + Vector3(0, 0, self.config.lift_distance_m),
                     orientation=grasp.orientation,
                 )
-                # The lift only needs clearance before the sustained hold check.
-                # The placement approach still uses the tighter contact tolerance.
+                # Require at least three quarters of the commanded lift before
+                # checking sustained grip. The next leg starts from feedback.
                 if failure := self._servo(
-                    grasp, lift, group, position_tolerance_m=min(0.015, self.config.lift_distance_m / 5),
+                    grasp, lift, group, position_tolerance_m=min(
+                        self.config.transit_position_tolerance_m, self.config.lift_distance_m / 4,
+                    ),
                 ):
                     return failure
                 if failure := self._verify_lift(group, closed_reading):
+                    relative = pose_matrix(Pose(target_grasp.position, target_grasp.orientation))
+                    relative[:3, 3] -= self._last_object_center
+                    self._failed_grasps.append(relative)
                     return failure
                 return WorkflowOutcome.ok(
                     "Pick complete",

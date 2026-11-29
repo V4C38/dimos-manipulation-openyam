@@ -924,7 +924,10 @@ class WebSocketServer:
                         for field in ("epoch", "id", "revision")
                     ):
                         raise ValueError("invalid bulk asset reference")
-                    asset = self.bulk.get(str(request.get("kind")), request)
+                    asset = self.bulk.get(
+                        str(request.get("kind")), request,
+                        recipient=(connection.client_id, connection.bulk_token),
+                    )
                     if asset is None:
                         await websocket.send(
                             json.dumps(
@@ -1212,6 +1215,49 @@ class WebSocketServer:
         self, payload: dict[str, Any], still_current: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         return await self._encode_bulk(self.prepare_outbound, payload, still_current)
+
+    async def send_retained_motion_preview(
+        self, payload: dict[str, Any], still_current: Callable[[], bool],
+    ) -> None:
+        """Send an exact preview to the connection bound to its native receipt."""
+        actor = payload["actor_session"]
+        connection = self._connection(actor)
+        if (
+            connection is None or connection.retired or connection.bulk_peer is None
+            or connection.bulk_token != payload["connection_id"]
+            or self.bulk.epoch != payload["bulk_epoch"] or not still_current()
+        ):
+            return
+        peer = connection.bulk_peer
+        recipient = (actor, connection.bulk_token)
+        store = self.bulk
+        submitted_at = encode_started_at = time.monotonic()
+
+        def encode() -> dict[str, Any]:
+            nonlocal encode_started_at
+            encode_started_at = time.monotonic()
+            return store.compact(payload, retained_recipient=recipient)
+
+        body = await self._encoder.run(encode)
+        encoded_at = time.monotonic()
+        if (
+            self._connection(actor) is not connection or connection.retired
+            or connection.bulk_peer is not peer or connection.bulk_token != recipient[1]
+            or self.bulk is not store or store.epoch != payload["bulk_epoch"] or not still_current()
+        ):
+            return
+        asset = store.get("trajectory", body["trajectory_ref"], recipient=recipient)
+        if asset is None:
+            return
+        peer.enqueue(asset)
+        self.schedule_send_to(connection.websocket, encode_text(body))
+        logger.info(
+            "Retained preview queued", preview_id=payload["preview_id"], plan_id=payload["plan_id"],
+            asset_id=asset.ref["id"],
+            encode_queue_ms=round(1000 * (encode_started_at - submitted_at), 2),
+            encode_ms=round(1000 * (encoded_at - encode_started_at), 2),
+            asset_bytes=asset.size, asset_records=len(asset.records),
+        )
 
     def _publish_refs(self, payload: dict[str, Any]) -> None:
         for field, kind in (

@@ -70,3 +70,53 @@ The restarted launcher reported HTTP 200. SocketCAN status reported no `can0`, s
 The bench log recorded coordinator E-stop latching and clearing. The UI could still retain the planning status or wait on trajectory data after a stop. Spatial cancellation now retires advisory preview work and reports cancellation. Core clears retained trajectory data on a terminal task and ignores late packets. WebXR compares displayed status content so repeated equivalent updates no longer restart toast timers. Recheck box drag and both stop controls from the headset on the next bench run.
 
 After reboot, USB port 1-2 enumerated as STM32 DFU (0483:df11). Reconnecting the same adapter brought up CANable 2 over gs_usb (1d50:606f). Both launchers now report the DFU state when CAN is missing. The launcher restart also needed the measured bench profile in OPENYAM_WORKSPACE_CONFIG for the live blueprint to load.
+
+
+### Headset discrepancy and planning latency
+
+The headset run loaded the factory joint origins after the PC restart, while
+the earlier physical attempt used the measured offsets. The WebXR mesh had a
+separate 100 mm tracking-space lift that left its base and TCP controls in a
+different frame. Removing the lift made the mesh appear 100 mm low in the
+headset. Restored the visual and picking offset only, while keeping measured
+planning, base, TCP, and localization coordinates. The active AprilTag mount differed from the measured
+profile by about half a degree of yaw, equivalent to about 3.5 mm at 400 mm.
+
+The headset runtime recorded grasp batch preparation up to 28.17 s and
+a successful payload path check in about 5.1 s. An earlier contact ended with
+empty jaws despite a 5.3 mm encoder-derived error. Another reached contact
+with 7.9 mm error and was rejected by the attained-pose geometry check.
+Independent RGB-D frames from that attempt are in
+`.cache/bench-user-followup-131916/`. Motion remains unverified on the new build.
+
+### Calibrated headset-path replay and physical trial
+
+- The checked path for one warm candidate took about 0.25 s, compared with
+  2.4 s with a subprocess created for each carried model. On three archived
+  apple scenes, the end-to-end replay before lazy preview improved 2.5–4.6×.
+  The constrained scene needed the full 1,600-draw fallback. All three
+  also produced a collision-checked home path with the placed-object obstacle
+  retained. The 10× end-to-end target remains open.
+- In run `20261129-133837-9e0e`, motor protection was normal and the
+  5 cm WebXR Preview completed. Execute reused that candidate and checked the
+  loaded path in 0.68 s. The arm reached the contact pose with a 7.6 mm encoder
+  FK discrepancy. Geometry accepted the attained pose, but the jaws closed
+  empty. The retry depth check correctly refused outdated source geometry.
+- Independent RGB-D red-surface medians shifted from roughly (31.5, −368.4)
+  mm to (3.5, −351.7) mm, about 33 mm horizontally. This measures the visible
+  surface and supports displacement or rolling during the attempt. The initial
+  scan and later synchronized frames do not cover the exact close, so the
+  initiating contact is unconfirmed. See the [run evidence](Calibrated-headset-run-2026-11-29.md).
+- The arm retreated, returned to its configured home pose, then confirmed Reset
+  within 0.020 rad and shut down through the native motor-disable path.
+
+## Five consecutive Place attempts on 2026-11-29
+
+- [Bench series and evidence](Five-physical-attempts-2026-11-29.md). All five
+  returned home. One close reached the apple and lost its grip on lift.
+  Four requests failed measured contact checks before closing.
+- The slipped apple moved approximately 13 mm. Fresh confirmed-empty
+  recovery must revalidate the same source before one automatic retry.
+- Compare fingertip and true physical pad overlap to find a checked grip that
+  holds through lift. The red DUPLO provides a simpler geometry comparison
+  once a targeted catalog observation is available.

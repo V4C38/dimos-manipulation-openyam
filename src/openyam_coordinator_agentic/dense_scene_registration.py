@@ -13,6 +13,8 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import Field
 from reactivex.disposable import Disposable
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
@@ -31,12 +33,167 @@ from dimos.perception.detection.type.detection3d.pointcloud import Detection3DPC
 from dimos.perception.detection.type.detection3d.pointcloud_filters import statistical
 from dimos.perception.experimental.object import Object, aggregate_pointclouds, to_detection3d_array
 from dimos.protocol.service.spec import BaseConfig
+from dimos.utils.logging_config import setup_logger
+from openyam_coordinator_agentic.grasp_quality import fit_apple_shell
 from openyam_coordinator_agentic.observation_registry import Observation, ObservationRegistry
+
+logger = setup_logger()
 
 MAX_PRESENTATION_POINTS = 4000
 ROBOT_BASE_HALF_WIDTH_M = 0.15
+WORKBENCH_MIN_OBJECT_HEIGHT_M = 0.015
 PICKUP_DEPTH_TOLERANCE_M = 0.012
 PICKUP_MIN_MATCH_FRACTION = 0.70
+
+
+def _remove_detached_depth_fragments(cloud: PointCloud2, voxel_m: float) -> PointCloud2:
+    """Remove sparse, disconnected echoes from a clearly dominant object surface."""
+    points = cloud.points_f32()
+    if len(points) < 10:
+        return cloud
+    # On the voxelized surface, bridge ordinary sampling gaps without joining
+    # depth echoes several centimetres behind the object.
+    pairs = cKDTree(points).query_pairs(3 * voxel_m, output_type="ndarray")
+    graph = coo_matrix(
+        (np.ones(len(pairs), dtype=bool), (pairs[:, 0], pairs[:, 1])),
+        shape=(len(points), len(points)),
+    )
+    count, labels = connected_components(graph, directed=False)
+    if count <= 1:
+        return cloud
+    sizes = np.bincount(labels)
+    dominant = int(np.argmax(sizes))
+    if sizes[dominant] < 0.95 * len(points):
+        return cloud
+    keep = np.flatnonzero(labels == dominant)
+    return PointCloud2(
+        cloud.pointcloud.select_by_index(keep.tolist()), cloud.frame_id, cloud.ts,
+    )
+
+
+def _restore_apple_mask_boundary(
+    cloud: PointCloud2, mask: np.ndarray, depth: Image, info: CameraInfo,
+    world_from_optical: Any, support_z: float, voxel_m: float,
+    *, boundary_mask: np.ndarray | None = None, unclaimed: np.ndarray | None = None,
+) -> tuple[PointCloud2, np.ndarray]:
+    """Add measured source pixels omitted by erosion or depth denoising."""
+    fit = fit_apple_shell(cloud, support_z)
+    if fit is None:
+        return cloud, mask if unclaimed is None else np.zeros_like(mask, dtype=bool)
+    center, radii, _, _ = fit
+    nearby_pixels = mask if boundary_mask is None else boundary_mask
+    rows, cols = np.nonzero(nearby_pixels & (depth.data > 0))
+    transform = np.asarray(world_from_optical.to_matrix())
+    measured = _measured_world_rays(depth, info, transform, rows, cols)
+    above_bench = np.isfinite(measured).all(axis=1) & (measured[:, 2] > support_z + 0.008)
+    measured = measured[above_bench]
+    rows, cols = rows[above_bench], cols[above_bench]
+    points = cloud.points_f32()
+    distances, _ = cKDTree(points).query(measured, distance_upper_bound=0.010)
+    shell = (np.linalg.norm((measured - center) / radii, axis=1) - 1) * radii.min()
+    valid = np.isfinite(distances) & (shell >= -0.006) & (shell <= 0.004)
+    if boundary_mask is not None:
+        # An irregular part of the measured edge can sit off the fitted shell.
+        # Claim only raw rays next to two same-depth, sole-owner apple pixels.
+        # This runs before voxelization, where a centroid can project onto
+        # a neighboring pixel from an entirely different surface.
+        edge = np.flatnonzero(~mask[rows, cols] & (distances <= 0.002))
+        y, x = rows[edge], cols[edge]
+        own_neighbors = np.zeros(len(edge), dtype=np.uint8)
+        frame = depth.data
+        edge_depth = frame[y, x].astype(float)
+        tolerance = 1.0 if frame.dtype == np.uint16 else 0.001
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ny, nx = y + dy, x + dx
+            inside = (ny >= 0) & (ny < mask.shape[0]) & (nx >= 0) & (nx < mask.shape[1])
+            ny, nx = ny[inside], nx[inside]
+            same_depth = np.abs(frame[ny, nx].astype(float) - edge_depth[inside]) <= tolerance
+            own_neighbors[inside] += mask[ny, nx] & same_depth
+        valid[edge[own_neighbors >= 2]] = True
+    restored_mask = mask.copy()
+    restored_mask[rows[valid], cols[valid]] = True
+    if unclaimed is not None:
+        # Automatic ownership at a fresh pixel still needs measured geometry:
+        # original near-cloud corroboration, or a ray inside the apple shell.
+        # This prevents a detector-mask overhang from clearing nearby clutter.
+        in_lifted_surface = distances <= voxel_m * np.sqrt(3)
+        inside_shell = (shell <= 0) & (shell >= -0.009)
+        owned = restored_mask[rows, cols] & (in_lifted_surface | inside_shell)
+        restored_mask = np.zeros_like(mask, dtype=bool)
+        restored_mask[rows[owned], cols[owned]] = True
+        _extend_apple_depth_boundary(
+            restored_mask, unclaimed, depth, info, transform, center, radii, support_z,
+        )
+    boundary = measured[valid & (distances > 0.0015)]
+    if not len(boundary):
+        return cloud, restored_mask
+    restored = PointCloud2.from_numpy(
+        np.concatenate((points, boundary)), frame_id=cloud.frame_id, timestamp=cloud.ts,
+    ).voxel_downsample(voxel_m)
+    return restored, restored_mask
+
+
+def _measured_world_rays(
+    depth: Image, info: CameraInfo, transform: np.ndarray,
+    rows: np.ndarray, cols: np.ndarray,
+) -> np.ndarray:
+    z = depth.data[rows, cols].astype(float)
+    if depth.data.dtype == np.uint16:
+        z *= 0.001
+    optical = np.column_stack((
+        (cols - info.K[2]) * z / info.K[0], (rows - info.K[5]) * z / info.K[4], z,
+    ))
+    return optical @ transform[:3, :3].T + transform[:3, 3]
+
+
+def _extend_apple_depth_boundary(
+    mask: np.ndarray, unclaimed: np.ndarray, depth: Image, info: CameraInfo,
+    transform: np.ndarray, center: np.ndarray, radii: np.ndarray, support_z: float,
+) -> None:
+    """Continue a freshly matched apple silhouette along nearby measured depth rays."""
+    rows, cols = np.nonzero(mask)
+    if not len(rows):
+        return
+    steps = 6
+    height, width = mask.shape
+    roi = (
+        slice(max(0, rows.min() - steps), min(height, rows.max() + steps + 1)),
+        slice(max(0, cols.min() - steps), min(width, cols.max() + steps + 1)),
+    )
+    samples = depth.data[roi].astype(float)
+    limit, step = (2000, 3) if depth.data.dtype == np.uint16 else (2, 0.003)
+    owned = mask[roi].astype(bool)
+    valid = (samples > 0) & (samples < limit)
+    candidate_rows, candidate_cols = np.nonzero(unclaimed[roi] & valid & ~owned)
+    world = _measured_world_rays(
+        depth, info, transform, candidate_rows + roi[0].start, candidate_cols + roi[1].start,
+    )
+    inset = (1 - np.linalg.norm((world - center) / radii, axis=1)) * radii.min()
+    inside = (world[:, 2] > support_z + 0.014) & (inset > 0.002) & (inset < 0.009)
+    allowed = np.zeros_like(owned)
+    allowed[candidate_rows[inside], candidate_cols[inside]] = True
+    seed_rows, seed_cols = np.nonzero(owned & valid)
+    seed_world = _measured_world_rays(
+        depth, info, transform, seed_rows + roi[0].start, seed_cols + roi[1].start,
+    )
+    connected = np.zeros_like(owned)
+    above_support = seed_world[:, 2] > support_z + 0.008
+    connected[seed_rows[above_support], seed_cols[above_support]] = True
+    vertical = (np.abs(samples[1:] - samples[:-1]) <= step) & valid[1:] & valid[:-1]
+    horizontal = (
+        (np.abs(samples[:, 1:] - samples[:, :-1]) <= step) & valid[:, 1:] & valid[:, :-1]
+    )
+    for _ in range(steps):
+        near = np.zeros_like(connected)
+        near[1:] |= connected[:-1] & vertical
+        near[:-1] |= connected[1:] & vertical
+        near[:, 1:] |= connected[:, :-1] & horizontal
+        near[:, :-1] |= connected[:, 1:] & horizontal
+        added = near & allowed & ~connected
+        if not np.any(added):
+            break
+        connected |= added
+    mask[roi] = owned | connected
 
 
 def _record_scan_evidence(directory: Path, color, depth, info, world_from_optical, detections, eroded):
@@ -123,6 +280,7 @@ class DenseObjectSceneRegistrationModule(Module):
         self._recent_depth: deque[Image] = deque(maxlen=4)
         self._detectors: dict[bool, Any] = {}
         self._latest_scene_snapshot = None
+        self._preview_pickup_scene: tuple[Observation, PointCloud2] | None = None
 
     @rpc
     def start(self) -> None:
@@ -183,22 +341,9 @@ class DenseObjectSceneRegistrationModule(Module):
 
     def _scan(self, names: list[str] | None, issued_at: float | None = None) -> list[dict[str, Any]]:
         issued_at = time.monotonic() if issued_at is None else issued_at
-        import cv2
-
-        from dimos.perception.detection.detectors.yoloe import Yoloe2DDetector, YoloePromptMode
-
         with self._scan_lock:
             prompt_free = names is None
-            detector = self._detectors.get(prompt_free)
-            if detector is None:
-                detector = Yoloe2DDetector(
-                    prompt_mode=YoloePromptMode.LRPC if prompt_free else YoloePromptMode.PROMPT,
-                    max_area_ratio=None,
-                )
-                detector.model.overrides.update(
-                    imgsz=self.config.detector_image_size, retina_masks=True
-                )
-                self._detectors[prompt_free] = detector
+            detector = self._scan_detector(prompt_free)
             if names is not None:
                 detector.set_prompts(text=names)
             color, depth, info = self._scan_frames()
@@ -210,81 +355,9 @@ class DenseObjectSceneRegistrationModule(Module):
             if transform is None:
                 raise RuntimeError("No optical/world transform for snapshot")
             detections = detector.predict_image(color)
-            eroded = []
-            for detection in detections:
-                mask = getattr(detection, "mask", None)
-                if mask is None:
-                    raise RuntimeError("YOLOE masks are required for grasp geometry")
-                n = self.config.object_mask_erode_pixels
-                mask = (
-                    cv2.erode(mask.astype(np.uint8), np.ones((2 * n + 1, 2 * n + 1), np.uint8))
-                    if n
-                    else mask
-                )
-                eroded.append(replace(detection, mask=mask))
-            evidence_dir = os.environ.get("OPENYAM_SCAN_EVIDENCE_DIR")
-            if evidence_dir:
-                _record_scan_evidence(
-                    Path(evidence_dir), color, depth, info, -transform, detections, eroded
-                )
-            detections = type(detections)(image=color, detections=eroded)
-            lifted = SnapshotImageDetections3DPC.from_depth(
-                detections,
-                depth,
-                info,
-                transform,
-                filters=[
-                    statistical(
-                        self.config.object_outlier_neighbors, self.config.object_outlier_std_ratio
-                    )
-                ],
+            candidates = self._lift_scan_candidates(
+                detections, color, depth, info, transform, prompt_free=prompt_free,
             )
-            candidates = []
-            for det in lifted:
-                points = det.pointcloud.points_f32()
-                valid = np.isfinite(points).all(axis=1) & (
-                    points[:, 2]
-                    > self.config.support_plane_z_m + self.config.object_surface_margin_m
-                )
-                if prompt_free and self.config.bench_center_m and self.config.bench_size_m:
-                    bench_from_world = Rotation.from_quat(self.config.bench_quaternion_xyzw).inv()
-                    relative_xy = bench_from_world.apply(points - self.config.bench_center_m)[:, :2]
-                    valid &= (np.abs(relative_xy) <= np.asarray(self.config.bench_size_m[:2]) / 2).all(
-                        axis=1
-                    )
-                keep = np.flatnonzero(valid)
-                if len(keep) < 10:
-                    continue
-                cloud = PointCloud2(
-                    det.pointcloud.pointcloud.select_by_index(keep.tolist()),
-                    self.config.target_frame,
-                    color.ts,
-                ).voxel_downsample(self.config.object_voxel_downsample_m)
-                points = cloud.points_f32()
-                lower, upper = points.min(axis=0), points.max(axis=0)
-                center = (lower + upper) / 2
-                # The fixed OpenYAM base is at the world origin. Reject the detection
-                # as a pickup target while retaining the same depth for collision checks.
-                if upper[2] >= 0 and (np.abs(center[:2]) <= ROBOT_BASE_HALF_WIDTH_M).all():
-                    continue
-                obj = Object(
-                    center=Vector3(*center),
-                    size=Vector3(*np.maximum(upper - lower, self.config.object_voxel_downsample_m)),
-                    pose=PoseStamped(
-                        frame_id=self.config.target_frame, ts=color.ts, position=Vector3(*center)
-                    ),
-                    pointcloud=cloud,
-                    name=det.name,
-                    confidence=det.confidence,
-                    class_id=det.class_id,
-                    track_id=det.track_id,
-                    bbox=det.bbox,
-                    image=color,
-                    ts=color.ts,
-                    frame_id=self.config.target_frame,
-                    camera_transform=-transform,
-                )
-                candidates.append((det.name, tuple(float(v) for v in center), color.ts, obj))
             with self._scene_commit_lock:
                 if issued_at <= self._cleared_at:
                     raise ValueError("Scan was cleared")
@@ -327,8 +400,10 @@ class DenseObjectSceneRegistrationModule(Module):
         return Vector3(*self.registry.resolve(target).center)
 
     @rpc
-    def forget(self, object_id: str) -> None:
-        self.registry.set_state(object_id, "held")
+    def forget(self, object_id: str) -> int:
+        with self._scene_commit_lock:
+            self.registry.set_state(object_id, "held")
+            return self.registry.revision
 
     @rpc
     def scene_cloud(self) -> PointCloud2 | None:
@@ -336,23 +411,167 @@ class DenseObjectSceneRegistrationModule(Module):
         snapshot = self._latest_scene_snapshot
         return None if snapshot is None else self._project_scene_cloud(snapshot)
 
+    def _scan_detector(self, prompt_free: bool) -> Any:
+        from dimos.perception.detection.detectors.yoloe import Yoloe2DDetector, YoloePromptMode
+
+        detector = self._detectors.get(prompt_free)
+        if detector is None:
+            detector = Yoloe2DDetector(
+                prompt_mode=YoloePromptMode.LRPC if prompt_free else YoloePromptMode.PROMPT,
+                max_area_ratio=None,
+            )
+            detector.model.overrides.update(
+                imgsz=self.config.detector_image_size, retina_masks=True
+            )
+            self._detectors[prompt_free] = detector
+        return detector
+
+    def _lift_scan_candidates(
+        self, detections: Any, color: Image, depth: Image, info: CameraInfo,
+        transform: Any, *, prompt_free: bool, only: Any = None,
+    ) -> list[tuple[str, tuple[float, ...], float, Object]]:
+        import cv2
+
+        eroded = []
+        if prompt_free:
+            detections = type(detections)(
+                image=color, detections=[
+                    detection for detection in detections
+                    if detection.name.casefold().replace("-", " ") != "close up"
+                ],
+            )
+        raw_apple_masks = {}
+        pixel_owners = None
+        if any(det.name.casefold() == "apple" for det in detections):
+            pixel_owners = np.zeros(depth.data.shape, dtype=np.uint16)
+        for detection in detections:
+            mask = getattr(detection, "mask", None)
+            if mask is None:
+                raise RuntimeError("YOLOE masks are required for grasp geometry")
+            if pixel_owners is not None:
+                present = mask > 0
+                pixel_owners += present
+                if detection.name.casefold() == "apple" and detection.bbox is not None:
+                    key = detection.name, detection.track_id, tuple(detection.bbox)
+                    raw_apple_masks[key] = present
+            if only is not None and detection is not only:
+                continue
+            n = self.config.object_mask_erode_pixels
+            mask = (
+                cv2.erode(mask.astype(np.uint8), np.ones((2 * n + 1, 2 * n + 1), np.uint8))
+                if n
+                else mask
+            )
+            eroded.append(replace(detection, mask=mask))
+        evidence_dir = os.environ.get("OPENYAM_SCAN_EVIDENCE_DIR")
+        if evidence_dir and only is None:
+            _record_scan_evidence(
+                Path(evidence_dir), color, depth, info, -transform, detections, eroded
+            )
+        detections = type(detections)(image=color, detections=eroded)
+        lifted = SnapshotImageDetections3DPC.from_depth(
+            detections,
+            depth,
+            info,
+            transform,
+            filters=[
+                statistical(
+                    self.config.object_outlier_neighbors, self.config.object_outlier_std_ratio
+                )
+            ],
+        )
+        candidates = []
+        for det in lifted:
+            points = det.pointcloud.points_f32()
+            valid = np.isfinite(points).all(axis=1) & (
+                points[:, 2]
+                > self.config.support_plane_z_m + self.config.object_surface_margin_m
+            )
+            if prompt_free and self.config.bench_center_m and self.config.bench_size_m:
+                bench_from_world = Rotation.from_quat(self.config.bench_quaternion_xyzw).inv()
+                relative_xy = bench_from_world.apply(points - self.config.bench_center_m)[:, :2]
+                valid &= (np.abs(relative_xy) <= np.asarray(self.config.bench_size_m[:2]) / 2).all(
+                    axis=1
+                )
+            keep = np.flatnonzero(valid)
+            if len(keep) < 10:
+                continue
+            cloud = PointCloud2(
+                det.pointcloud.pointcloud.select_by_index(keep.tolist()),
+                self.config.target_frame,
+                color.ts,
+            ).voxel_downsample(self.config.object_voxel_downsample_m)
+            cloud = _remove_detached_depth_fragments(cloud, self.config.object_voxel_downsample_m)
+            if prompt_free and np.quantile(cloud.points_f32()[:, 2], 0.9) < (
+                self.config.support_plane_z_m + WORKBENCH_MIN_OBJECT_HEIGHT_M
+            ):
+                continue
+            mask = (
+                raw_apple_masks.get((det.name, det.track_id, tuple(det.bbox)))
+                if det.name.casefold() == "apple" and det.bbox is not None else None
+            )
+            owned_mask = None
+            if mask is not None and pixel_owners is not None:
+                owned_mask = mask & (pixel_owners == 1)
+                # Check only a narrow continuation of the detected edge.
+                # Points in another mask are never owned by the apple.
+                boundary = cv2.dilate(
+                    owned_mask.astype(np.uint8),
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                ).astype(bool)
+                boundary &= (pixel_owners == 0) | owned_mask
+                cloud, owned_mask = _restore_apple_mask_boundary(
+                    cloud, owned_mask, depth, info, -transform,
+                    self.config.support_plane_z_m, self.config.object_voxel_downsample_m,
+                    boundary_mask=boundary,
+                    unclaimed=(pixel_owners == 0) if only is not None else None,
+                )
+            points = cloud.points_f32()
+            lower, upper = points.min(axis=0), points.max(axis=0)
+            center = (lower + upper) / 2
+            # The fixed OpenYAM base is at the world origin. Reject the detection
+            # as a pickup target while retaining the same depth for collision checks.
+            if upper[2] >= 0 and (np.abs(center[:2]) <= ROBOT_BASE_HALF_WIDTH_M).all():
+                continue
+            obj = Object(
+                center=Vector3(*center),
+                size=Vector3(*np.maximum(upper - lower, self.config.object_voxel_downsample_m)),
+                pose=PoseStamped(
+                    frame_id=self.config.target_frame, ts=color.ts, position=Vector3(*center)
+                ),
+                pointcloud=cloud,
+                name=det.name,
+                confidence=det.confidence,
+                class_id=det.class_id,
+                track_id=det.track_id,
+                bbox=det.bbox,
+                image=color,
+                ts=color.ts,
+                frame_id=self.config.target_frame,
+                camera_transform=-transform,
+                mask=owned_mask.astype(np.uint8) if owned_mask is not None else None,
+            )
+            candidates.append((det.name, tuple(float(v) for v in center), color.ts, obj))
+        return candidates
+
     @staticmethod
     def _project_scene_cloud(snapshot: Any) -> PointCloud2:
         depth, world_from_optical, info = snapshot
         z = np.asarray(depth.data, dtype=np.float32)
         if depth.data.dtype == np.uint16:
             z = z * 0.001
-        rows, cols = np.indices(z.shape)
-        valid = np.isfinite(z) & (z > 0) & (z < 2.0)
-        points = np.column_stack(
-            (
-                (cols[valid] - info.K[2]) * z[valid] / info.K[0],
-                (rows[valid] - info.K[5]) * z[valid] / info.K[4],
-                z[valid],
-            )
-        )
-        return PointCloud2.from_numpy(points, frame_id=info.frame_id, timestamp=depth.ts).transform(
-            world_from_optical
+        rows, cols = np.nonzero(np.isfinite(z) & (z > 0) & (z < 2.0))
+        depth_m = z[rows, cols]
+        optical = np.empty((len(depth_m), 4), dtype=np.float64)
+        # Match PointCloud2's original optical float32 conversion before
+        # transforming without constructing a second Open3D cloud.
+        optical[:, 0] = ((cols - info.K[2]) * depth_m / info.K[0]).astype(np.float32)
+        optical[:, 1] = ((rows - info.K[5]) * depth_m / info.K[4]).astype(np.float32)
+        optical[:, 2] = depth_m
+        optical[:, 3] = 1
+        points = (world_from_optical.to_matrix()[:3] @ optical.T).T
+        return PointCloud2.from_numpy(
+            points, frame_id=world_from_optical.frame_id, timestamp=depth.ts,
         )
 
     @rpc
@@ -410,6 +629,7 @@ class DenseObjectSceneRegistrationModule(Module):
         with self._scene_commit_lock:
             self._cleared_at = time.monotonic()
             self.registry.clear_observed()
+            self._preview_pickup_scene = None
             self._clear_revision = self.registry.revision
             now = time.time()
             self.objects.publish([])
@@ -495,8 +715,8 @@ class DenseObjectSceneRegistrationModule(Module):
         if cloud is None:
             return None
         if exclude_object_id is not None:
-            observed = self.registry.resolve(exclude_object_id).geometry.pointcloud
-            cloud = self._exclude_scene_object(cloud, observed)
+            observation = self.registry.resolve(exclude_object_id)
+            cloud = self._exclude_observed_geometry(cloud, observation.geometry.pointcloud, observation)
         return cloud.voxel_downsample(voxel_size) if voxel_size is not None else cloud
 
     @rpc
@@ -517,8 +737,16 @@ class DenseObjectSceneRegistrationModule(Module):
             if snapshot is None:
                 raise ValueError("Matching scene geometry is unavailable")
             observed = observation.geometry.pointcloud
+            cached = self._preview_pickup_scene
+            if cached is not None and cached[0] is observation:
+                return observed, cached[1]
         scene = self._project_scene_cloud(snapshot)
-        return observed, self._exclude_scene_object(scene, observed).voxel_downsample(0.003)
+        scene = self._exclude_observed_geometry(scene, observed, observation).voxel_downsample(0.003)
+        with self._scene_commit_lock:
+            if not self.confirm_pickup_source(object_id, observation_revision):
+                raise ValueError("Object observation changed; scan again")
+            self._preview_pickup_scene = observation, scene
+        return observed, scene
 
     @rpc
     def get_live_pickup_snapshot(
@@ -537,10 +765,118 @@ class DenseObjectSceneRegistrationModule(Module):
         if snapshot is None:
             raise ValueError("Live depth unavailable")
         verified = self._verify_pickup_depth(observed, snapshot)
+        annotation = None
+        if observation.label.casefold() == "apple":
+            annotation = self._refresh_live_apple(verified, snapshot)
+            if not -0.1 <= time.time() - snapshot[0].ts <= self.config.max_frame_age_s:
+                # Cold inference can outlive the original acquisition budget.
+                # Recheck the newly available depth through the original path.
+                snapshot = self._live_depth_snapshot()
+                if snapshot is None:
+                    raise ValueError("Live depth unavailable")
+                verified = self._verify_pickup_depth(observed, snapshot)
+                annotation = None
         if not self.confirm_pickup_source(object_id, observation.revision):
             raise ValueError("Object detection changed. Detect again.")
+        if annotation is not None:
+            cloud, mask = annotation
+            logger.info(
+                "OpenYAM live apple annotation verified",
+                object_id=object_id, depth_ts=snapshot[0].ts,
+                verified_points=len(verified.points_f32()), fresh_points=len(cloud.points_f32()),
+            )
+            return cloud, self._project_apple_pickup_scene(snapshot, mask).voxel_downsample(0.003)
         scene = self._project_scene_cloud(snapshot)
-        return verified, self._exclude_scene_object(scene, verified).voxel_downsample(0.003)
+        return verified, self._exclude_observed_geometry(scene, verified, observation).voxel_downsample(0.003)
+
+    def _project_apple_pickup_scene(
+        self, snapshot: tuple[Image, Any, CameraInfo], mask: np.ndarray,
+    ) -> PointCloud2:
+        # The fresh mask and depth share this acquisition. Exclude the owned
+        # rays before voxelization so a centroid never claims a neighboring ray.
+        depth, world_from_optical, info = snapshot
+        rows, cols = np.nonzero(mask & (depth.data > 0))
+        world = _measured_world_rays(
+            depth, info, np.asarray(world_from_optical.to_matrix()), rows, cols,
+        )
+        above_support = world[:, 2] > self.config.support_plane_z_m + 0.008
+        scene_depth = depth.data.copy()
+        scene_depth[rows[above_support], cols[above_support]] = 0
+        return self._project_scene_cloud((replace(depth, data=scene_depth), world_from_optical, info))
+
+    def _refresh_live_apple(
+        self, verified: PointCloud2, snapshot: tuple[Any, Any, Any],
+    ) -> tuple[PointCloud2, np.ndarray] | None:
+        """Independently annotate the verified source on the same fresh frame."""
+        depth, world_from_optical, info = snapshot
+        with self._frames_lock:
+            colors = tuple(self._recent_color)
+        color = min(
+            (
+                frame for frame in colors
+                if frame.frame_id == depth.frame_id
+                and frame.shape[:2] == depth.data.shape
+                and abs(frame.ts - depth.ts) <= self.config.max_rgb_depth_skew_s
+            ),
+            key=lambda frame: abs(frame.ts - depth.ts), default=None,
+        )
+        if color is None or not self._scan_lock.acquire(blocking=False):
+            return None
+        try:
+            detections = self._scan_detector(prompt_free=True).predict_image(color)
+            selected = self._match_live_apple(detections, verified, snapshot)
+            if selected is None:
+                return None
+            candidates = self._lift_scan_candidates(
+                detections, color, depth, info, -world_from_optical,
+                prompt_free=True, only=selected,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError):
+            # The live depth check stays authoritative if optional annotation fails.
+            return None
+        finally:
+            self._scan_lock.release()
+        if len(candidates) != 1:
+            return None
+        geometry = candidates[0][3]
+        if geometry.mask is None or not np.any(geometry.mask):
+            return None
+        points = geometry.pointcloud.points_f32()
+        original = verified.points_f32()
+        for left, right in ((points, original), (original, points)):
+            distances, _ = cKDTree(right).query(
+                left, distance_upper_bound=PICKUP_DEPTH_TOLERANCE_M,
+            )
+            if np.count_nonzero(np.isfinite(distances)) < PICKUP_MIN_MATCH_FRACTION * len(left):
+                return None
+        geometry.pointcloud.ts = depth.ts
+        return geometry.pointcloud, geometry.mask
+
+    @staticmethod
+    def _match_live_apple(
+        detections: Any, verified: PointCloud2, snapshot: tuple[Any, Any, Any],
+    ) -> Any:
+        depth, world_from_optical, info = snapshot
+        optical = verified.transform(-world_from_optical).points_f32()
+        valid = np.isfinite(optical).all(axis=1) & (optical[:, 2] > 0)
+        x, y, z = optical[valid].T
+        rows = np.rint(info.K[4] * y / z + info.K[5]).astype(int)
+        cols = np.rint(info.K[0] * x / z + info.K[2]).astype(int)
+        height, width = depth.data.shape
+        inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
+        pixels = np.unique(rows[inside] * width + cols[inside])
+        rows, cols = np.divmod(pixels, width)
+        minimum = max(10, PICKUP_MIN_MATCH_FRACTION * len(pixels))
+        matches = []
+        for detection in detections:
+            mask = getattr(detection, "mask", None)
+            if (
+                detection.name.casefold() == "apple" and mask is not None
+                and mask.shape == depth.data.shape
+                and np.count_nonzero(mask[rows, cols]) >= minimum
+            ):
+                matches.append(detection)
+        return matches[0] if len(matches) == 1 else None
 
     @staticmethod
     def _verify_pickup_depth(observed: PointCloud2, snapshot: tuple[Any, Any, Any]) -> PointCloud2:
@@ -583,7 +919,50 @@ class DenseObjectSceneRegistrationModule(Module):
                 and observation.state == "observed"
             )
 
-    def _exclude_scene_object(self, cloud: PointCloud2, observed: PointCloud2) -> PointCloud2:
+    @rpc
+    def restore_verified_pickup_source(
+        self, object_id: str, observation_revision: int, catalog_revision: int, after_ts: float,
+    ) -> bool:
+        """Restore the unchanged source after fresh evidence of a failed lift."""
+        if not np.isfinite(after_ts) or after_ts <= 0:
+            return False
+        with self._scene_commit_lock:
+            if self.registry.revision != catalog_revision:
+                return False
+            try:
+                observation = self.registry.resolve(object_id)
+            except LookupError:
+                return False
+            if (
+                observation.object_id != object_id or observation.revision != observation_revision
+                or observation.state != "held"
+            ):
+                return False
+        snapshot = self._live_depth_snapshot(after_ts)
+        if snapshot is None:
+            return False
+        try:
+            self._verify_pickup_depth(observation.geometry.pointcloud, snapshot)
+        except ValueError:
+            return False
+        with self._scene_commit_lock:
+            if self.registry.revision != catalog_revision:
+                return False
+            self.registry.set_state(object_id, "observed")
+            return True
+
+    def _exclude_observed_geometry(
+        self, cloud: PointCloud2, observed: PointCloud2, observation: Observation,
+    ) -> PointCloud2:
+        return self._exclude_scene_object(
+            cloud, observed,
+            mask=getattr(observation.geometry, "mask", None), mask_snapshot=observation.scene_snapshot,
+        )
+
+    def _exclude_scene_object(
+        self, cloud: PointCloud2, observed: PointCloud2, *, mask: np.ndarray | None = None,
+        mask_snapshot: tuple[Any, Any, Any] | None = None,
+    ) -> PointCloud2:
         points = cloud.points_f32()
         object_points = observed.points_f32()
         radius = self.config.object_voxel_downsample_m * np.sqrt(3)
@@ -594,8 +973,21 @@ class DenseObjectSceneRegistrationModule(Module):
             & (points[:, 2] > self.config.support_plane_z_m + self.config.object_surface_margin_m)
         )
         distances, _ = cKDTree(object_points).query(points[near], distance_upper_bound=radius)
+        remove = near[np.isfinite(distances)]
+        if mask is not None and mask_snapshot is not None and len(remove):
+            _, world_from_optical, info = mask_snapshot
+            pose = np.asarray(world_from_optical.to_matrix())
+            optical = (points[remove] - pose[:3, 3]) @ pose[:3, :3]
+            in_front = np.flatnonzero(optical[:, 2] > 0)
+            x, y, z = optical[in_front].T
+            cols = np.rint(info.K[0] * x / z + info.K[2]).astype(int)
+            rows = np.rint(info.K[4] * y / z + info.K[5]).astype(int)
+            inside = (rows >= 0) & (rows < mask.shape[0]) & (cols >= 0) & (cols < mask.shape[1])
+            # The source may only claim pixels owned by its original detector
+            # mask. Nearby scene obstacles and another detection stay present.
+            remove = remove[in_front[inside][mask[rows[inside], cols[inside]] > 0]]
         keep = np.ones(len(points), dtype=bool)
-        keep[near[np.isfinite(distances)]] = False
+        keep[remove] = False
         cloud = PointCloud2.from_numpy(
             points[keep], frame_id=cloud.frame_id, timestamp=cloud.ts
         )
@@ -607,8 +999,10 @@ class DenseObjectSceneRegistrationModule(Module):
     ) -> None:
         if state not in ("observed", "held", "uncertain"):
             raise ValueError("Invalid object state")
-        self.registry.set_state(object_id, state)
+        with self._scene_commit_lock:
+            self.registry.set_state(object_id, state)
 
     @rpc
     def retire_released_object(self, object_id: str) -> None:
-        self.registry.discard(object_id)
+        with self._scene_commit_lock:
+            self.registry.discard(object_id)

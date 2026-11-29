@@ -65,10 +65,13 @@ API key. Stop it before starting a blueprint that also opens the camera.
 
 Grab an observed box to move and rotate a duplicate. The original box and its
 point cloud stay on the workbench. Release the duplicate and hover it for
-**Preview** and **Execute**. Select the original box to reset the duplicate. Hover
+**Preview** and **Place**. Select the original box to reset the duplicate. Hover
 an unmoved box for **Pick Up** and its own **Preview**. Preview plans and animates
-the motion. Execute submits the staged pose once. Robot motion requires checked
-native plans, presentation of each final trajectory, and native execution feedback.
+the motion. Pick Up lifts the item 10 cm and holds it there. Place submits the
+staged pose once, releases the item there, and returns the arm to its home pose.
+A failed task attempts a checked return to home when the arm is able to move and
+the payload state is known. Robot motion requires checked native plans,
+presentation of each final trajectory, and native execution feedback.
 The arm's end-effector marker supports manual target planning in either operating mode.
 
 See the [bench notes](ToDo/ToDo.md) for observed lift and release results, measured

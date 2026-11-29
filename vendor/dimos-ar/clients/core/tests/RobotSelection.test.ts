@@ -18,5 +18,5 @@ it("prioritizes shared E-stop above navigation, agent, and voice activity and cl
   const voice = { ttsPlaying: true, asrRunning: true };
   expect(getRobotActivityState(view as never, voice)).toBe("Stopped");
   view.state.safety.stopped = false;
-  expect(getRobotActivityState(view as never, voice)).toBe("Following Path");
+  expect(getRobotActivityState(view as never, voice)).toBe("Executing");
 });

@@ -3,7 +3,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from dimos.ar.manipulation.operation import ActiveOperation, DeferredGripper, ManipulationOperation
+from dimos.ar.manipulation.operation import (
+    ActiveOperation,
+    DeferredGripper,
+    EndpointSamplesUnavailableError,
+    ManipulationOperation,
+)
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
 
@@ -119,13 +124,17 @@ def task_motion(monkeypatch):
 
     def advance(
         offset, *, holding=True, sample_at=None, feedback_at=None, stopped=False, status="EXECUTING",
+        task_endpoint_samples=None,
     ):
         clock[0] = 100 + offset
         backend.endpoint_status = (holding, clock[0] if sample_at is None else sample_at)
         state.execution_status.name = status
         if observed.joints is not None:
             observed.joints.ts = clock[0] if feedback_at is None else feedback_at
-        return operation.advance(backend, stopped=stopped, feedback_max_age_s=.5)
+        return operation.advance(
+            backend, stopped=stopped, feedback_max_age_s=.5,
+            task_endpoint_samples=task_endpoint_samples,
+        )
 
     return operation, backend, advance
 
@@ -140,6 +149,62 @@ def test_task_motion_prefers_native_completion_while_holding(task_motion):
     assert advance(2.0, holding=False, status="COMPLETED")
     assert operation.completed_id == "move"
     backend.cancel.assert_not_called()
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("stationary", None),
+    ("moving", "joint velocity too high"),
+    ("gap", "feedback gap"),
+    ("outside", "sample outside tight pose"),
+    ("missing", "joint feedback incomplete"),
+    ("stale", "latest sample too old"),
+    ("ownership", "task ownership unavailable"),
+    ("malformed", "invalid measured history"),
+    ("uncertain", "native receipt uncertain"),
+])
+def test_live_task_endpoint_can_reuse_contiguous_stationary_feedback(
+    task_motion, case, reason, monkeypatch,
+):
+    logger = Mock()
+    monkeypatch.setattr("dimos.ar.manipulation.operation.logger", logger)
+    operation, backend, advance = task_motion
+    if case == "uncertain":
+        backend.cancel.return_value.status.name = "UNCERTAIN"
+
+    def history(group, after):
+        assert group == "arm"
+        if case == "ownership":
+            raise EndpointSamplesUnavailableError("task ownership unavailable")
+        if case == "malformed":
+            return [object()]
+        return [
+            (
+                JointState(
+                    name=["joint"], position=[.032], ts=after + i * .01,
+                    velocity=[] if case == "missing" else [.05 if case == "moving" else .001],
+                ),
+                PoseStamped(position=[.018 if case == "outside" else .009, 0, 0]),
+            )
+            for i in range(1, 43 if case == "stale" else 50)
+            if not (case == "gap" and 20 < i < 30)
+        ]
+
+    assert not advance(1.0, task_endpoint_samples=history)
+    assert not advance(1.4, task_endpoint_samples=history)
+    backend.cancel.assert_not_called()
+    assert advance(1.55, task_endpoint_samples=history) is (case == "stationary")
+    if case in {"stationary", "uncertain"}:
+        backend.cancel.assert_called_once()
+    else:
+        backend.cancel.assert_not_called()
+    assert (operation.completed_id == "move") is (case == "stationary")
+    if case != "stationary":
+        backend.cancel.return_value.status.name = "COMPLETED"
+        for offset in (1.9, 2.2):
+            callback = history if case == "malformed" else None
+            assert not advance(offset, task_endpoint_samples=callback)
+        assert advance(2.5)
+    assert logger.warning.call_args.kwargs["stationary_failure"] == reason
 
 
 @pytest.mark.parametrize("status", ["COMPLETED", "ABORTED", "UNCERTAIN", "FAULT", "TIMED_OUT"])

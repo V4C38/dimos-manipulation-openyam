@@ -478,15 +478,9 @@ export class DimOSWebXRClient {
     this.robot.reset();
   }
 
-  /** Runtime correction preserves a usable map reference; recovery reopens setup. */
+  /** Explicit realignment opens the localization step with its camera preview. */
   realign(): void {
     const origin = this.originStore.T_map_tracking, hello = this.session.view().hello;
-    if (this.ui.setupCompleted && !this.ui.alignmentReview?.pending &&
-        this.session.view().connection === "ready" && this.session.view().hasTrackingOrigin) {
-      this.episode.requestCorrection();
-      this.ui.menuOpen = false;
-      return;
-    }
     this.restartSetup();
     this.localizationBaseline = origin ? {origin,reference:hello?.odom_reference_id,hello} : null;
     this.ui.flow.showStep("localization");

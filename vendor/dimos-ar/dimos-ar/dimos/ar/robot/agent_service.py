@@ -83,6 +83,11 @@ class ARAgentService:
                 replace(pose, position=position, orientation=orientation), self._clock()
             )
 
+    @property
+    def active_actor(self) -> str | None:
+        with self._lock:
+            return self._actor
+
     def begin_turn(self, client_id: str) -> bool:
         """Pin wearer context before publishing to the native shared agent."""
         with self._lock:

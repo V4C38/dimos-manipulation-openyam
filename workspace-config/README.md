@@ -42,10 +42,11 @@ close is followed by a separate vertical lift.
 The collision model uses Git HEAD's manufacturer joint geometry. Earlier
 joint-zero offsets proved to create a false collision at the folded arm pose;
 their historical values remain in the calibration records, not the active model.
-An opt-in profile can apply measured offsets through `planning_joint_zero_offsets_rad`.
-These offsets rotate joint origins in the planning model while preserving the
-controller's encoder coordinates and joint limits. Verify the folded pose and
-the operating region with the corrected collision model before deploying it.
+This bench profile applies measured offsets through `planning_joint_zero_offsets_rad`.
+The planner and WebXR model apply the same offsets to their joint origins while
+the controller continues to report raw encoder coordinates. The link-local GLB
+geometry retains its original signature. The factory profile remains a baseline
+for comparison.
 The `arm_control` gains improve tracking of commanded poses.
 Grasp runs log `OpenYAM grasp perception`, `OpenYAM grasp target`, and
 `OpenYAM grasp tracking` records in the DimOS run's `main.jsonl`. These include
@@ -133,9 +134,9 @@ The folded zero-joint `home_joints` match Git HEAD's power-off-safe resting pose
   blend allowance avoids the severe corner slowdown seen with zero blending.
   The planner collision-checks the resulting trajectory; approaches exceeding
   8 seconds are rejected before execution. Planned endpoints must be within
-  3 mm / 2°. Bench transit confirmation requires fresh, stationary encoder
-  feedback within 15 mm / 3°. The absolute insertion is replanned from the
-  reached state. Tracking failure cancels motion.
+  3 mm / 2°. Transit and retreat confirmation accept fresh, stationary encoder
+  feedback within 25 mm / 3°. Subsequent collision-checked motion starts from
+  measured joints. Tracking failure cancels motion.
   Cartesian waypoint zero is computed from the exact joint state passed to the
   planner. Using the requested pregrasp instead caused false start-pose errors
   even when IK was within 1 mm. Contact execution uses the same single snapshot
@@ -155,9 +156,14 @@ The folded zero-joint `home_joints` match Git HEAD's power-off-safe resting pose
   Detections remain available for Preview. A physical pick first corroborates
   the registered object and scene against fresh depth.
   Repeated fresh feedback samples are skipped when counting settling/hold
-  observations; stale feedback still fails. Home failures include joint errors.
-- After closing, lift vertically 100 mm and require one second of sustained jaw
-  obstruction without another close command. Uncertain holds prevent a new pick.
+  observations; stale feedback still fails. A checked return home is verified
+  with three fresh stationary readings within 0.04 rad per joint of the
+  configured reset preset. Home failures record the measured joint errors and
+  the applied tolerance.
+- After closing, command a 100 mm vertical lift. Settling allows up to 25 mm
+  error, capped at one quarter of the commanded rise. Then require one second
+  of sustained jaw obstruction without another close command. Uncertain holds
+  prevent a new pick.
   Encoder FK and jaw obstruction are the reported evidence; neither is independent
   visual proof that the intended object was lifted.
   After verified release, one retreat plan permits the finger-sweep links to
