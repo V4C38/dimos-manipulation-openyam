@@ -186,7 +186,7 @@ export class IntegrationV2Fixture implements BindableWebSocketTransport {
       packet.set(payload, 12); this.handlers.onTransportBinary(packet);
     }
   }
-  private empty(): Value { return { type: "interaction_state", epoch: "native-fixture", revision: 0,
+  private empty(): Value { return { type: "interaction_state", spatial_authority: null, epoch: "native-fixture", revision: 0,
     mode: "manual", authority: null, target: null, targets: [], preview: null, active_goal: null, following_tail: null, motion_busy: false }; }
   private bump(): void { this.interaction.revision++; this.publish(); }
   private clearDraft(): void {

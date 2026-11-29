@@ -11,7 +11,7 @@ function fixture() {
     targets: [],
     motion_busy: false,
     following_tail: null,
-    type: "interaction_state", epoch: "robot", revision: 0, mode: "manual", authority: null, preview: null, active_goal: null };
+    type: "interaction_state", spatial_authority: null, epoch: "robot", revision: 0, mode: "manual", authority: null, preview: null, active_goal: null };
   const collaboration = new CollaborationController({ ready: () => true, clientId: () => "a", now: () => clock, send: s => sent.push(JSON.parse(s)) }); collaboration.apply({ ...state });
   const view: any = { connection: "ready", capabilities: { manipulation: { available: true } }, manipulation: { groups: [{ id: "arm", following: true, joint_names: ["j"] }], observations: { arm: { joints: { j: 0 }, measured_at: clock, pose: pose(0), gripper: 0 } } } };
   const core = new ManipulationInteraction({ collaboration, view: () => view,

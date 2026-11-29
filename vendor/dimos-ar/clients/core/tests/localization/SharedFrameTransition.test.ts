@@ -180,6 +180,6 @@ describe("shared frame adoption", () => {
 });
 
 function interactionState(): InteractionState {
-  return { type: "interaction_state", epoch: "authority", revision: 1, mode: "manual",
+  return { type: "interaction_state", spatial_authority: null, epoch: "authority", revision: 1, mode: "manual",
     authority: null, targets: [], motion_busy: false, following_tail: null, preview: null, active_goal: null };
 }

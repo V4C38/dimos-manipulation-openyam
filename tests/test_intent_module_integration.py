@@ -76,29 +76,46 @@ def test_actual_intent_rpc_reserves_once_and_publishes_only_immutable_reference(
     assert module.ledger.resolve(accepted["task_id"]).native_destination[0][3] == 0
 
 
-def test_retained_preview_reuses_plan_identity_and_only_publishes_phase_transition(
-    intent_module, monkeypatch,
-):
+def test_admitted_preview_uses_exact_plan_without_blocking_on_presentation(intent_module):
     module, _ = intent_module
     task = module.ar_spatial_admit(*_admission())["task_id"]
-    module._task_runtime.ar_task_read = Mock(side_effect=AssertionError("Unexpected plan-context RPC"))
-    module._spatial_presenter.ar_spatial_actor_context = Mock(
-        return_value={"connection_id": "connection", "bulk_epoch": "bulk"},
-    )
-    module._spatial_presenter.ar_publish_spatial_task.reset_mock()
-    present = Mock(return_value=True)
-    monkeypatch.setattr(module.preview, "present", present)
-    plan = {"plan_id": "retained", "scene_revision": 17,
-            "attachment_revision": 3, "model_signature": "model"}
+    entered = threading.Event()
+    release = threading.Event()
+    sent = threading.Event()
 
-    assert module.ar_present_retained_plan(task, plan)
-    assert module.ar_present_retained_plan(task, plan)
-    identity = present.call_args.args[0]
-    assert (identity.scene_revision, identity.attachment_revision, identity.model_signature) == (
+    def context(actor_session):
+        entered.set()
+        assert release.wait(2)
+        return {
+            "connection_id": "connection", "bulk_epoch": "bulk",
+            "active_localized_xr": True, "complete_bulk": True,
+        }
+
+    def present(*args):
+        sent.set()
+
+    module._spatial_presenter.ar_spatial_actor_context = context
+    present_mock = Mock(side_effect=present)
+    module._spatial_presenter.ar_present_motion_preview = present_mock
+    plan = {"plan_id": "retained", "scene_revision": 17, "attachment_revision": 3,
+            "model_signature": "model", "trajectory": [{"time": 0}, {"time": 8.2}]}
+
+    try:
+        module.ar_present_retained_plan(task, "operation", plan)
+        assert entered.wait(1)
+        assert not sent.is_set()
+        module.ar_record_retained_arrival(task, "operation")
+        status = module.ledger.snapshot()[0]
+        assert status.phase == "executing" and status.arrived_operation_id == "operation"
+    finally:
+        release.set()
+    assert sent.wait(1)
+    identity, sent_plan, duration = present_mock.call_args.args
+    assert identity["operation_id"] == "operation"
+    assert (identity["scene_revision"], identity["attachment_revision"], identity["model_signature"]) == (
         17, 3, "model",
     )
-    module._task_runtime.ar_task_read.assert_not_called()
-    module._spatial_presenter.ar_publish_spatial_task.assert_called_once()
+    assert sent_plan == plan and duration == 8.2
 
 
 @pytest.mark.parametrize("expired", [False, True])

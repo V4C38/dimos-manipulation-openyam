@@ -48,6 +48,12 @@ export function validateConfig(input, base) {
     attemptIds.add(attempt.id);
     if (typeof attempt.target !== "string" || !attempt.target)
       throw Error(`Set a target regex for ${attempt.id}`);
+    if (attempt.initial_try !== undefined && (!Number.isInteger(attempt.initial_try) ||
+        attempt.initial_try < 1 || attempt.initial_try > MAX_TRIES))
+      throw Error(`Set initial_try between 1 and ${MAX_TRIES} for ${attempt.id}`);
+    if (attempt.preferred_destination_m !== undefined &&
+        (!vector(attempt.preferred_destination_m) || attempt.authorization?.mode !== "workspace"))
+      throw Error(`Set a workspace preferred_destination_m for ${attempt.id}`);
     new RegExp(attempt.target, "i");
     const alternatives = attempt.alternatives ?? [];
     if (!Array.isArray(alternatives)) throw Error(`Set an alternatives array for ${attempt.id}`);
@@ -62,23 +68,33 @@ export function validateConfig(input, base) {
   };
 }
 
-export function selectPlacement(attempt, source) {
+export function selectPlacement(attempt, source, previouslyFailed = new Set()) {
   if (!vector(source)) throw Error("Missing source pose");
   const fits = [];
   for (const [index, choice] of [attempt, ...(attempt.alternatives ?? [])].entries()) {
     const destination = source.map((value, axis) => value + choice.shift_m[axis]);
     try {
       validatePlacement(choice.authorization, source, destination);
-      if (choice.authorization.mode === "workspace") return { index, choice };
-      fits.push({ index, choice });
+      fits.push({ index, choice, destination });
     } catch (error) {
       if (!(attempt.alternatives?.length > 0)) throw error;
     }
   }
+  if (attempt.authorization.mode === "workspace" && fits.length) {
+    const untried = fits.filter(option => !previouslyFailed.has(option.index));
+    const available = untried.length ? untried : fits;
+    if (attempt.preferred_destination_m) {
+      available.sort((a, b) => distance(a.destination, attempt.preferred_destination_m) -
+        distance(b.destination, attempt.preferred_destination_m));
+    }
+    const { index, choice } = available[0];
+    return { index, choice };
+  }
   if (fits.length !== 1)
     throw Error(fits.length ? "Multiple checked placements match the fresh detection" :
       "No checked placement matches the fresh detection");
-  return fits[0];
+  const { index, choice } = fits[0];
+  return { index, choice };
 }
 
 export function requiresAdvisoryPreview(attempt, execute) {
@@ -155,12 +171,34 @@ export async function poll(fn, description, timeout, signal) {
 }
 
 export class ExecutionTrace {
-  constructor(active, target) {
+  constructor(active, target, motion) {
     this.active = active;
     this.target = target;
     this.queries = new Set();
     this.terminals = new Map();
+    this.executingTasks = new Set();
+    this.motion = motion;
     this.result = null;
+  }
+
+  observeMotion(record, now) {
+    const { active, motion } = this;
+    if (!motion || active.arm_moved || !this.executingTasks.has(active.task_id) ||
+        record.operation || record.stopped || record.following ||
+        record.execution !== "executing" || record.execution_phase !== "motion") return null;
+    const sample = record.observations?.[motion.group];
+    if (!Number.isFinite(sample?.measured_at) || sample.measured_at <= motion.before ||
+        now - sample.measured_at < -.1 || now - sample.measured_at >= .3 ||
+        !finiteNumbers(sample.joints)) return null;
+    const names = Object.keys(motion.home);
+    if (!names.every(name => Object.hasOwn(sample.joints, name))) return null;
+    const away = Math.max(...names.map(name => Math.abs(sample.joints[name] - motion.home[name])));
+    const delta = Math.max(...names.map(name => Math.abs(sample.joints[name] - motion.start[name])));
+    // Ignore encoder noise and a reset inside the verified home envelope.
+    if (away <= .04 || delta <= .02) return null;
+    active.arm_moved = true;
+    return { task_id: active.task_id, operation_id: record.operation_id, measured_at: sample.measured_at,
+      joint_delta_rad: delta, home_error_rad: away };
   }
 
   observe(direction, record) {
@@ -174,6 +212,8 @@ export class ExecutionTrace {
       if (record.action === "status") this.queries.add(record.request_id);
     }
     if (direction !== "framereceived" || this.result) return false;
+    if (record.type === "spatial_task" && record.phase === "executing" && !record.outcome)
+      this.executingTasks.add(record.task_id);
     if (record.type === "spatial_task" && record.outcome) {
       this.terminals.set(record.task_id, record);
       if (record.task_id === active.task_id) this.result = record;
@@ -203,12 +243,69 @@ export class ExecutionTrace {
   }
 }
 
+export const MAX_TRIES = 3;
+
+export function retryBenchTry(attempt, tryNumber) {
+  return tryNumber < MAX_TRIES && attempt.home_verified && !attempt.uncertain &&
+    ["failed", "rejected"].includes(attempt.outcome);
+}
+
+export function retryWithAlternateDestination(attempt) {
+  return attempt.outcome === "failed" && !attempt.arm_moved &&
+    /^No reachable (loaded lift|loaded transit|placement|retreat) path$/.test(attempt.reason);
+}
+
+export function placementVerification(destination, resting) {
+  const horizontalError = Math.hypot(
+    resting.position[0] - destination[0], resting.position[1] - destination[1],
+  );
+  return {
+    verified: horizontalError <= 0.01,
+    resting_m: resting.position,
+    horizontal_error_m: horizontalError,
+    observation_revision: resting.observation_revision,
+  };
+}
+
+export function canCorrectRestingPlacement(placement, destination, policy) {
+  if (placement?.verified !== false || policy.mode !== "workspace" ||
+      !vector(placement.resting_m) || distance(placement.resting_m, destination) > .03) return false;
+  try {
+    validatePlacement(policy, placement.resting_m, destination);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+class BenchPreflightMiss extends Error {}
+
+export class ScanReceipt {
+  requestId;
+  result;
+
+  observe(direction, record) {
+    if (record.action !== "scan") return;
+    if (direction === "framesent" && record.type === "spatial_scan_request")
+      this.requestId ??= record.request_id;
+    if (direction === "framereceived" && record.type === "spatial_scan_result" &&
+        this.requestId && record.request_id === this.requestId) this.result = record;
+  }
+
+  get failure() {
+    if (this.result?.status === "failed") return this.result.reason || "Object scan failed";
+    if (this.result?.status === "completed" && this.result.count === 0)
+      return "Object scan completed with no detections";
+    return null;
+  }
+}
+
 async function run(config, execute) {
   const { chromium } = await import("../vendor/dimos-ar/clients/webxr/node_modules/playwright/index.mjs");
   fs.mkdirSync(dirname(config.output), { recursive: true });
   fs.mkdirSync(config.output);
   const batchLog = join(config.output, "batch.jsonl");
-  const attempts = config.attempts.map(({ id }) => ({ id, outcome: "not_started" }));
+  const attempts = config.attempts.map(({ id }) => ({ id, tries: [] }));
   let active;
   let batchError;
   const stop = new AbortController();
@@ -220,15 +317,23 @@ async function run(config, execute) {
   const checkpoint = () => {
     const path = join(config.output, "summary.json");
     fs.writeFileSync(path + ".tmp", JSON.stringify({
-      planned_attempts: config.attempts.length, execute, results: attempts,
+      planned_attempts: config.attempts.length, execute,
+      physical_runs: attempts.filter(slot => slot.tries.some(attempt => attempt.arm_moved)).length,
+      motion_tries: attempts.flatMap(slot => slot.tries).filter(attempt => attempt.arm_moved).length,
+      results: attempts.map(slot => ({
+        ...slot.tries.at(-1), ...slot,
+        outcome: slot.tries.at(-1)?.outcome ?? "not_started",
+        arm_moved: slot.tries.some(attempt => attempt.arm_moved),
+      })),
       ...(batchError && { reason: batchError }),
     }, null, 2) + "\n");
     fs.renameSync(path + ".tmp", path);
   };
   let prefix = config.output;
   let attemptId;
+  let tryNumber;
   const report = entry => {
-    const record = { at: Date.now(), ...(attemptId && { attempt_id: attemptId }), ...entry };
+    const record = { at: Date.now(), ...(attemptId && { attempt_id: attemptId, try_number: tryNumber }), ...entry };
     const line = JSON.stringify(record) + "\n";
     fs.appendFileSync(join(prefix, "control.jsonl"), line);
     if (!entry.direction) {
@@ -264,6 +369,7 @@ async function run(config, execute) {
 
     let controlCount = 0;
     let execution;
+    let scan;
     page.on("close", () => {
       if (!ending) interrupt("WebXR page closed");
     });
@@ -278,9 +384,9 @@ async function run(config, execute) {
         });
       }
       const tracked = new Set([
-        "localization_result", "spatial_scan_result", "spatial_scene", "spatial_intent_request",
+        "localization_result", "spatial_scan_request", "spatial_scan_result", "spatial_scene", "spatial_intent_request",
         "spatial_intent_result", "spatial_held_object", "spatial_task", "motion_preview",
-        "motion_preview_receipt_request",
+        "motion_preview_receipt_request", "manipulation_result",
       ]);
       for (const direction of ["framesent", "framereceived"]) {
         socket.on(direction, ({ payload }) => {
@@ -288,7 +394,16 @@ async function run(config, execute) {
           for (const line of payload.trim().split("\n")) {
             try {
               const record = JSON.parse(line);
+              if (direction === "framereceived" && record.type === "manipulation_state") {
+                const motion = execution?.observeMotion(record, Date.now() / 1000);
+                if (motion) {
+                  report({ type: "arm-motion-verified", ...motion });
+                  checkpoint();
+                }
+                continue;
+              }
               if (!tracked.has(record.type)) continue;
+              scan?.observe(direction, record);
               delete record.trajectory;
               if (record.type === "spatial_held_object") {
                 report({ direction, type: record.type, held: record.held_object?.state });
@@ -383,128 +498,233 @@ async function run(config, execute) {
     const home = async () => verifiedHome(
       await get(c => c.session.view().manipulation), config.group, config.home_joints, Date.now() / 1000,
     );
-    const detect = async pattern => {
+    const ensureHome = async () => {
+      const verified = await home();
+      if (verified || !execute) return verified;
+      const admitted = await get(c => {
+        const feedback = c.session.view().manipulation;
+        const interaction = c.session.collaboration.raw();
+        const observed = feedback?.observations?.manipulator;
+        const age = Date.now() / 1000 - observed?.measured_at;
+        if (!(age >= 0 && age < 0.3) ||
+            !(observed?.gripper > 0.9 || (observed?.gripper >= 0 && observed.gripper < 0.01)) ||
+            feedback?.stopped !== false || feedback.protection?.state !== "normal" ||
+            !["idle", "completed"].includes(feedback.execution) || feedback.operation ||
+            interaction?.mode !== "manual" || interaction.motion_busy || interaction.authority ||
+            c.session.spatial.heldObject) return false;
+        c.manipulation.action("reset");
+        return true;
+      });
+      if (!admitted) throw Error("Fresh feedback does not allow checked reset");
+      report({ type: "checked-reset-requested" });
+      return wait(home, "checked reset to supported home", 45_000);
+    };
+    if (execute) await ensureHome();
+    const detect = async (pattern, timeout = 35_000) => {
       const prior = Object.fromEntries(await get(c => c.session.spatial.objects.map(
         box => [box.object_id, box.observation_revision],
       )));
       report({ type: "detection-requested" });
-      await get(c => c.session.scanObjects());
-      return wait(() => page.evaluate(({ prior, pattern }) => {
-        const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
-        const boxes = c.session.spatial.objects.filter(box =>
-          new RegExp(pattern, "i").test(box.label) && box.state === "observed"
-        );
-        return !c.session.spatial.scanStatus.pending && boxes.length === 1 &&
-          boxes[0].observation_revision > (prior[boxes[0].object_id] ?? 0) ? boxes[0] : null;
-      }, { prior, pattern }), "one newly detected target", 35_000);
+      const receipt = scan = new ScanReceipt();
+      try {
+        await get(c => c.session.scanObjects());
+        return await wait(async () => {
+          if (receipt.failure) throw new BenchPreflightMiss(receipt.failure);
+          if (receipt.result?.status !== "completed") return null;
+          const matches = await page.evaluate(({ prior, pattern }) => {
+            const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
+            return c.session.spatial.objects.filter(box =>
+              new RegExp(pattern, "i").test(box.label) && box.state === "observed" &&
+              box.observation_revision > (prior[box.object_id] ?? 0)
+            );
+          }, { prior, pattern });
+          if (matches.length > 1) throw new BenchPreflightMiss("Object scan matched multiple fresh targets");
+          return matches[0] ?? null;
+        }, "one newly detected target", timeout);
+      } catch (error) {
+        if (error.message === "Timed out: one newly detected target") throw new BenchPreflightMiss(error.message);
+        throw error;
+      } finally {
+        scan = undefined;
+      }
     };
     for (const [attemptIndex, attempt] of config.attempts.entries()) {
-      stop.signal.throwIfAborted();
-      attemptId = attempt.id;
-      prefix = join(config.output, "attempts", attempt.id);
-      fs.mkdirSync(prefix, { recursive: true });
-      active = attempts[attemptIndex];
-      active.outcome = "started";
-      active.home_verified = false;
-      execution = undefined;
-      checkpoint();
-      report({ type: "bench-test", execute });
-      const before = await wait(home, "verified home before attempt", 5000);
-      fs.writeFileSync(join(prefix, "home-before.json"), JSON.stringify(before) + "\n");
-
-      const observed = await detect(attempt.target);
-      snapshotColor("fresh-detection");
-      report({ type: "observed", source_m: observed.position, revision: observed.observation_revision });
-      const { index, choice } = selectPlacement(attempt, observed.position);
-
-      await page.evaluate(id => {
-        const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
-        if (!c.begin(id)) throw Error("Bounding box refused acquisition");
-      }, observed.object_id);
-      await wait(() => get(c => c.session.spatial.owns()), "server box lease");
-      await page.evaluate(({ observed, shift }) => {
-        const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
-        c.aim({
-          position: observed.position.map((value, axis) => value + shift[axis]),
-          orientation: observed.orientation,
-        });
-        c.end(true);
-      }, { observed, shift: choice.shift_m });
-      const staged = await wait(() => get(c => c.session.spatial.canPlaceAction("preview") &&
-        c.session.spatial.draft), "server staged revision");
-      report({
-        type: "staged", choice: index, destination_m: staged.position,
-        target_revision: staged.target_revision,
-      });
-      validatePlacement(choice.authorization, observed.position, staged.position);
-
-      const requirePermit = choice.authorization.mode === "permit";
-      if (requiresAdvisoryPreview(attempt, execute)) {
-        await get(c => {
-          if (!c.session.spatial.previewPlacement()) throw Error("Staged preview did not submit");
-        });
-        const result = await wait(() => get(c => c.session.spatial.status?.terminal &&
-          c.session.spatial.status), "no-motion placement preview", 120_000);
-        if (result.tone !== "success") throw Error(result.text);
-        report({ type: "preview_complete", status: result.text });
-        if (!execute) await page.screenshot({ path: join(prefix, "preview.png") });
-      }
-
-      if (execute) {
-        const token = requirePermit ? randomUUID() : undefined;
-        report({
-          type: "ready", policy: choice.authorization.mode, choice: index, token,
-          source_m: observed.position, destination_m: staged.position,
-          observation_revision: observed.observation_revision, target_revision: staged.target_revision,
-        });
-        if (requirePermit) {
-          const permit = join(prefix, "execute.permit");
-          await wait(() => fs.existsSync(permit) && fs.readFileSync(permit, "utf8").trim() === token,
-            "operator acceptance of this exact preview", 40_000);
-          fs.unlinkSync(permit);
-        }
-        if (controlCount !== 1) throw Error("Bench client connection changed");
-        await wait(home, "verified home before physical Execute", 5000);
-        execution = new ExecutionTrace(active, {
-          object_id: observed.object_id, observation_revision: observed.observation_revision,
-          target_revision: staged.target_revision,
-        });
-        active.outcome = "dispatched";
-        checkpoint();
-        await interruptible(() => page.evaluate(({ observed, staged }) => {
-          const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
-          const view = c.session.view();
-          const state = c.session.collaboration.raw();
-          const spatial = c.session.spatial;
-          const currentSource = spatial.objects.find(box => box.object_id === observed.object_id);
-          if (view.connection !== "ready" || !view.hasTrackingOrigin ||
-              view.manipulation?.stopped !== false || view.manipulation?.protection?.state !== "normal" ||
-              state?.mode !== "manual" || state?.motion_busy || state?.authority || spatial.heldObject ||
-              currentSource?.state !== "observed" ||
-              currentSource.observation_revision !== observed.observation_revision ||
-              spatial.draft?.target_revision !== staged.target_revision ||
-              JSON.stringify(spatial.draft.position) !== JSON.stringify(staged.position))
-            throw Error("Arm, localization or staged target changed before physical Execute");
-          if (!spatial.execute()) throw Error("Staged Execute did not submit");
-        }, { observed, staged }), stop.signal);
-        const task = await wait(() => execution.result, "physical placement task", 220_000);
+      const slot = attempts[attemptIndex];
+      let stagedPlacement;
+      let correction;
+      const failedDestinations = new Set();
+      for (tryNumber = attempt.initial_try ?? 1; tryNumber <= MAX_TRIES; tryNumber++) {
+        stop.signal.throwIfAborted();
+        attemptId = attempt.id;
+        const evidenceId = tryNumber === 1 ? attempt.id : `${attempt.id}.try-${tryNumber}`;
+        prefix = join(config.output, "attempts", evidenceId);
+        fs.mkdirSync(prefix, { recursive: true });
+        active = { evidence_id: evidenceId, try_number: tryNumber, outcome: "started",
+          home_verified: false, arm_moved: false };
+        slot.tries.push(active);
         execution = undefined;
-        report({
-          type: "attempt_result", request_id: active.request_id, task_id: active.task_id,
-          outcome: task.outcome, reason: task.reason, uncertain: active.uncertain,
-        });
-        if (task.uncertain) throw Error("Task ended with uncertain physical effect");
-      } else {
-        active.outcome = "previewed";
-      }
+        checkpoint();
+        report({ type: "bench-test", execute });
+        const before = await wait(home, "verified home before attempt", 5000);
+        fs.writeFileSync(join(prefix, "home-before.json"), JSON.stringify(before) + "\n");
 
-      const after = await wait(home, "verified home after attempt", 5000);
-      fs.writeFileSync(join(prefix, "home-after.json"), JSON.stringify(after) + "\n");
-      active.home_verified = true;
-      checkpoint();
-      report({ type: "verified-home", error_rad: after.error_rad, jaws: after.jaws });
-      if (execute) snapshotColor("after-reset");
-      stop.signal.throwIfAborted();
+        try {
+          if (stagedPlacement && !await get(c => c.session.spatial.canPlaceAction("execute")))
+            stagedPlacement = undefined;
+          if (!stagedPlacement) {
+            const observed = await detect(attempt.target);
+            snapshotColor("fresh-detection");
+            report({ type: "observed", source_m: observed.position, revision: observed.observation_revision });
+            let placement;
+            try {
+              if (correction) {
+                if (!canCorrectRestingPlacement({ verified: false, resting_m: observed.position },
+                  correction.target.position, correction.choice.authorization))
+                  throw Error("Fresh object no longer qualifies for the checked placement correction");
+                placement = correction;
+              } else {
+                placement = selectPlacement(attempt, observed.position, failedDestinations);
+              }
+            } catch (error) {
+              throw new BenchPreflightMiss(error.message);
+            }
+            const { index, choice } = placement;
+
+            await page.evaluate(id => {
+              const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
+              if (!c.begin(id)) throw Error("Bounding box refused acquisition");
+            }, observed.object_id);
+            await wait(() => get(c => c.session.spatial.owns()), "server box lease");
+            await page.evaluate(({ observed, shift, correctionTarget }) => {
+              const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
+              c.aim({
+                position: correctionTarget?.position ?? observed.position.map((value, axis) => value + shift[axis]),
+                orientation: correctionTarget?.orientation ?? observed.orientation,
+              });
+              c.end(true);
+            }, { observed, shift: choice.shift_m, correctionTarget: correction?.target });
+            const staged = await wait(() => get(c => c.session.spatial.canPlaceAction("preview") &&
+              c.session.spatial.draft), "server staged revision");
+            report({
+              type: "staged", choice: index, destination_m: staged.position, correction: !!correction,
+              target_revision: staged.target_revision,
+            });
+            validatePlacement(choice.authorization, observed.position, staged.position);
+            stagedPlacement = { observed, staged, index, choice };
+          } else {
+            report({ type: "staged-reused", target_revision: stagedPlacement.staged.target_revision });
+          }
+          const { observed, staged, index, choice } = stagedPlacement;
+
+          const requirePermit = choice.authorization.mode === "permit";
+          if (requiresAdvisoryPreview(attempt, execute)) {
+            await get(c => {
+              if (!c.session.spatial.previewPlacement()) throw Error("Staged preview did not submit");
+            });
+            const result = await wait(() => get(c => c.session.spatial.status?.terminal &&
+              c.session.spatial.status), "no-motion placement preview", 120_000);
+            if (result.tone !== "success") throw new BenchPreflightMiss(result.text);
+            report({ type: "preview_complete", status: result.text });
+            if (!execute) await page.screenshot({ path: join(prefix, "preview.png") });
+          }
+
+          if (execute) {
+            const token = requirePermit ? randomUUID() : undefined;
+            report({
+              type: "ready", policy: choice.authorization.mode, choice: index, token,
+              evidence_id: evidenceId,
+              source_m: observed.position, destination_m: staged.position,
+              observation_revision: observed.observation_revision, target_revision: staged.target_revision,
+            });
+            if (requirePermit) {
+              const permit = join(prefix, "execute.permit");
+              await wait(() => fs.existsSync(permit) && fs.readFileSync(permit, "utf8").trim() === token,
+                "operator acceptance of this exact preview", 40_000);
+              fs.unlinkSync(permit);
+            }
+            if (controlCount !== 1) throw Error("Bench client connection changed");
+            const dispatchHome = await wait(home, "verified home before physical Execute", 5000);
+            execution = new ExecutionTrace(active, {
+              object_id: observed.object_id, observation_revision: observed.observation_revision,
+              target_revision: staged.target_revision,
+            }, {
+              group: config.group, home: config.home_joints, start: dispatchHome.joints,
+              before: dispatchHome.ts - dispatchHome.feedback_age_s,
+            });
+            active.outcome = "dispatched";
+            checkpoint();
+            await interruptible(() => page.evaluate(({ observed, staged }) => {
+              const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
+              const view = c.session.view();
+              const state = c.session.collaboration.raw();
+              const spatial = c.session.spatial;
+              const currentSource = spatial.objects.find(box => box.object_id === observed.object_id);
+              if (view.connection !== "ready" || !view.hasTrackingOrigin ||
+                  view.manipulation?.stopped !== false || view.manipulation?.protection?.state !== "normal" ||
+                  state?.mode !== "manual" || state?.motion_busy || state?.authority || spatial.heldObject ||
+                  currentSource?.state !== "observed" ||
+                  currentSource.observation_revision !== observed.observation_revision ||
+                  spatial.draft?.target_revision !== staged.target_revision ||
+                  JSON.stringify(spatial.draft.position) !== JSON.stringify(staged.position))
+                throw Error("Arm, localization or staged target changed before physical Execute");
+              if (!spatial.execute()) throw Error("Staged Execute did not submit");
+            }, { observed, staged }), stop.signal);
+            const task = await wait(() => execution.result, "physical placement task", 220_000);
+            execution = undefined;
+            report({
+              type: "attempt_result", request_id: active.request_id, task_id: active.task_id,
+              outcome: task.outcome, reason: task.reason, uncertain: active.uncertain, arm_moved: active.arm_moved,
+            });
+            if (task.uncertain) throw Error("Task ended with uncertain physical effect");
+          } else {
+            active.outcome = "previewed";
+          }
+        } catch (error) {
+          if (!(error instanceof BenchPreflightMiss)) throw error;
+          active.outcome = "rejected";
+          active.reason = error.message;
+          report({ type: "attempt_result", outcome: active.outcome, reason: active.reason, arm_moved: false });
+        }
+
+        const after = execute ? await ensureHome() : await wait(home, "verified home after attempt", 5000);
+        fs.writeFileSync(join(prefix, "home-after.json"), JSON.stringify(after) + "\n");
+        active.home_verified = true;
+        checkpoint();
+        report({ type: "verified-home", error_rad: after.error_rad, jaws: after.jaws });
+        if (execute) snapshotColor("after-reset");
+        if (active.outcome === "completed") {
+          try {
+            const resting = await detect(attempt.target, 8_000);
+            active.placement = placementVerification(stagedPlacement.staged.position, resting);
+          } catch (error) {
+            if (!(error instanceof BenchPreflightMiss)) throw error;
+            active.placement = { verified: false, reason: error.message };
+          }
+          report({ type: "placement-verification", ...active.placement });
+          const { staged, choice, index } = stagedPlacement;
+          if (tryNumber < MAX_TRIES && canCorrectRestingPlacement(active.placement, staged.position,
+            choice.authorization)) {
+            active.controller_outcome = active.outcome;
+            active.outcome = "failed";
+            active.reason = "Resting position missed the target";
+            correction = { target: staged, index, choice };
+            stagedPlacement = undefined;
+          }
+          checkpoint();
+        }
+        stop.signal.throwIfAborted();
+        const retry = retryBenchTry(active, tryNumber);
+        if (retry && !correction && stagedPlacement && attempt.authorization.mode === "workspace" &&
+            attempt.alternatives?.length && retryWithAlternateDestination(active)) {
+          failedDestinations.add(stagedPlacement.index);
+          stagedPlacement = undefined;
+          await get(c => c.session.spatial.resetPlacement());
+        }
+        if (["failed", "rejected"].includes(active.outcome) && !retry)
+          await get(c => c.session.spatial.resetPlacement());
+        if (!retry) break;
+        report({ type: "retry", next_try: tryNumber + 1, arm_moved: active.arm_moved, reason: active.reason });
+      }
     }
   } catch (error) {
     batchError = error.message;
@@ -524,9 +744,12 @@ async function run(config, execute) {
     for (const [signal, handle] of interrupts) process.removeListener(signal, handle);
     await browser?.close();
   }
-  return attempts.every(attempt => execute
-    ? attempt.outcome === "completed" && attempt.home_verified
-    : attempt.outcome === "previewed");
+  return attempts.every(slot => {
+    const result = slot.tries.at(-1);
+    return execute ? result?.outcome === "completed" && result.home_verified &&
+        result.arm_moved && result.placement?.verified
+      : result?.outcome === "previewed";
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

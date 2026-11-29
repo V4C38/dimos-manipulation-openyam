@@ -12,7 +12,7 @@ function fixture() {
   const state: InteractionState = {
     motion_busy: false,
     following_tail: null,
-    type: "interaction_state", epoch: "robot", revision: 0, mode: "manual", authority: null, targets: [], preview: null, active_goal: null };
+    type: "interaction_state", spatial_authority: null, epoch: "robot", revision: 0, mode: "manual", authority: null, targets: [], preview: null, active_goal: null };
   collaboration.apply(state);
   const view = { connection: "ready", hasTrackingOrigin: true, nav_goal: null, nav: null,
     capabilities: { navigation: { available: true, nav_goal: { available: true, preview: false } } } } as unknown as ARModuleSessionState;

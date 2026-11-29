@@ -60,7 +60,7 @@ def attempt_report(path: Path, events: list[Record], checkpoint: Record) -> Reco
         (event["at"] / 1000, event["type"], event) for event in control
         if event["type"] in {
             "spatial_scan_result", "motion_preview", "spatial_intent_request", "ready",
-            "placement-verification",
+            "placement-verification", "arm-motion-verified",
         } or event is task
     ]
     for event in rows:
@@ -75,6 +75,10 @@ def attempt_report(path: Path, events: list[Record], checkpoint: Record) -> Reco
         "request_id": request_id,
         "task_id": task_id,
         "outcome": outcome,
+        "try_number": checkpoint.get("try_number"),
+        "arm_moved": checkpoint.get("arm_moved", True if any(
+            event["type"] == "arm-motion-verified" for event in control
+        ) else None),
         "reason": checkpoint.get("reason") or task.get("reason") or next((
             event.get("reason") for event in reversed(control) if event["type"] == "batch_stopped"
         ), None),
@@ -160,12 +164,17 @@ def main() -> None:
     checkpoint = args.batch / "summary.json"
     batch = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
     results = {row["id"]: row for row in batch.get("results", [])}
+    tries = {
+        attempt["evidence_id"]: attempt
+        for slot in results.values()
+        for attempt in slot.get("tries", [])
+    }
     reports = []
     attempts = args.batch / "attempts"
     for attempt in sorted(attempts.iterdir()) if attempts.exists() else ():
         if not (attempt / "control.jsonl").exists():
             continue
-        report = attempt_report(attempt, backend, results.get(attempt.name, {}))
+        report = attempt_report(attempt, backend, tries.get(attempt.name, results.get(attempt.name, {})))
         rows = report.pop("_backend")
         stages = report.pop("_stages")
         (attempt / "backend.jsonl").write_text("".join(json.dumps(event) + "\n" for event in rows))
@@ -184,6 +193,8 @@ def main() -> None:
         "batch": str(args.batch.resolve()), "backend": str(args.backend.resolve()),
         "attempts": reports, "retained_dispatch_timing": timings,
         "not_started": [row["id"] for row in results.values() if row["outcome"] == "not_started"],
+        "physical_runs": batch.get("physical_runs"),
+        "motion_tries": batch.get("motion_tries"),
         "reason": batch.get("reason"),
         "verified_placements": sum((row.get("placement") or {}).get("verified") is True
                                     for row in reports),
@@ -191,10 +202,11 @@ def main() -> None:
     (args.batch / "evidence-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps({
         "attempts": [{key: row[key] for key in (
-            "id", "task_id", "outcome", "reason", "execute_to_terminal_s",
+            "id", "try_number", "arm_moved", "task_id", "outcome", "reason", "execute_to_terminal_s",
             "home_error_rad", "rgbd_matches", "placement",
         )} for row in reports],
         "not_started": summary["not_started"], "reason": summary["reason"],
+        "physical_runs": summary["physical_runs"], "motion_tries": summary["motion_tries"],
         "verified_placements": summary["verified_placements"],
         "retained_dispatch_timing": timings,
     }, indent=2))

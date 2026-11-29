@@ -6,7 +6,7 @@ interaction coordinator; only a normally released staged revision can enter here
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import threading
 import time
 from typing import Any, Callable, Literal, Protocol
@@ -96,6 +96,7 @@ class TaskProgress:
     reason: str = ""
     uncertain: bool = False
     revision: int = 0
+    arrived_operation_id: str | None = None
 
 
 class PublicationNotStarted(RuntimeError):
@@ -222,14 +223,19 @@ class IntentLedger:
         with self._lock:
             return self._accepted[task_id]
 
-    def progress(self, task_id: str, phase: str) -> TaskProgress | None:
+    def progress(
+        self, task_id: str, phase: str, *, arrived_operation_id: str | None = None,
+    ) -> TaskProgress | None:
         with self._lock:
             current = self._progress[task_id]
             if current.outcome is not None:
                 raise RuntimeError("task is terminal")
-            if current.phase == phase:
+            arrived = arrived_operation_id or current.arrived_operation_id
+            if current.phase == phase and current.arrived_operation_id == arrived:
                 return None
-            current = replace(current, phase=phase, revision=current.revision + 1)
+            current = replace(
+                current, phase=phase, revision=current.revision + 1, arrived_operation_id=arrived,
+            )
             self._progress[task_id] = current
             return current
 
@@ -337,82 +343,7 @@ class PreviewIdentity:
     actor_session: str
     connection_id: str
     bulk_epoch: str
-
-
-@dataclass
-class _Presentation:
-    identity: PreviewIdentity
-    deadline: float
-    event: threading.Event = field(default_factory=threading.Event)
-    result: bool | None = None
-
-
-class ExactPlanPreview:
-    """Wait for active XR presentation evidence, never for user approval."""
-
-    def __init__(self, *, duration_s: float = 0.4, timeout_s: float = 5.0) -> None:
-        if not 0 < duration_s < timeout_s:
-            raise ValueError("preview duration must fit within its presentation deadline")
-        self.duration_s = duration_s
-        self.timeout_s = timeout_s
-        self._lock = threading.Lock()
-        self._pending: dict[str, _Presentation] = {}
-
-    def present(
-        self,
-        identity: PreviewIdentity,
-        trajectory: Any,
-        publish: Callable[[PreviewIdentity, Any, float], None],
-        still_current: Callable[[], bool],
-    ) -> bool:
-        pending = _Presentation(identity, time.monotonic() + self.timeout_s)
-        with self._lock:
-            if identity.preview_id in self._pending:
-                raise ValueError("preview IDs cannot be reused")
-            self._pending[identity.preview_id] = pending
-        try:
-            publish(identity, trajectory, self.duration_s)
-            while time.monotonic() < pending.deadline:
-                if not still_current():
-                    return False
-                if pending.event.wait(min(0.025, max(0, pending.deadline - time.monotonic()))):
-                    return pending.result is True and still_current()
-            return False
-        finally:
-            with self._lock:
-                self._pending.pop(identity.preview_id, None)
-
-    def receipt(
-        self,
-        identity: PreviewIdentity,
-        *,
-        completed: bool,
-        active_localized_xr: bool,
-        complete_bulk: bool,
-        frame_loop_running: bool,
-    ) -> bool:
-        with self._lock:
-            pending = self._pending.get(identity.preview_id)
-            if (
-                pending is None
-                or identity != pending.identity
-                or time.monotonic() >= pending.deadline
-                or not active_localized_xr
-                or not frame_loop_running
-                or not complete_bulk
-                or pending.result is not None
-            ):
-                return False
-            pending.result = completed
-            pending.event.set()
-            return True
-
-    def cancel_task(self, task_id: str) -> None:
-        with self._lock:
-            for pending in self._pending.values():
-                if pending.identity.task_id == task_id:
-                    pending.result = False
-                    pending.event.set()
+    operation_id: str
 
 
 class TaskRuntime(Protocol):

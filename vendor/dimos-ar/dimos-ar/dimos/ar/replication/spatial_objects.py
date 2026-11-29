@@ -143,37 +143,6 @@ class SpatialScanRequest:
         return cls(required_identifier(data.get("request_id"), "request_id"), action, enabled)
 
 
-@dataclass(frozen=True)
-class MotionPreviewReceiptRequest:
-    preview_id: str
-    plan_id: str
-    task_id: str
-    task_generation: int
-    target_revision: int
-    scene_revision: int
-    attachment_revision: int
-    model_signature: str
-    bulk_epoch: str
-    status: Literal["completed", "failed"]
-
-    @classmethod
-    def decode(cls, data: dict[str, Any]) -> MotionPreviewReceiptRequest:
-        status = data.get("status")
-        if status not in {"completed", "failed"}:
-            raise ValueError("invalid preview receipt status")
-        return cls(
-            required_identifier(data.get("preview_id"), "preview_id"),
-            required_identifier(data.get("plan_id"), "plan_id"),
-            required_identifier(data.get("task_id"), "task_id"),
-            nonnegative_integer(data.get("task_generation"), "task_generation"),
-            nonnegative_integer(data.get("target_revision"), "target_revision"),
-            nonnegative_integer(data.get("scene_revision"), "scene_revision"),
-            nonnegative_integer(data.get("attachment_revision"), "attachment_revision"),
-            required_identifier(data.get("model_signature"), "model_signature"),
-            required_identifier(data.get("bulk_epoch"), "bulk_epoch"), status,
-        )
-
-
 def validate_objects(value: object) -> list[dict[str, Any]]:
     if not isinstance(value, list) or len(value) > MAX_SPATIAL_OBJECTS:
         raise ValueError("spatial catalog exceeds 256 descriptors")

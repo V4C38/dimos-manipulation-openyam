@@ -194,8 +194,8 @@ preview and active goal. Headset tracking origins, input capture and interpolati
 remain local. The supported validation target is two to five simultaneous clients.
 
 `interaction_state` is a complete revisioned snapshot. It contains `epoch` (robot
-interaction reference), `revision`, `mode`, `motion_busy`, `authority`, `target` (last edited
-canonical target), `targets` (retained navigation and per-group manipulation targets),
+interaction reference), `revision`, `mode`, `motion_busy`, `authority`,
+`spatial_authority`, `targets` (retained navigation, arm and object targets),
 `preview`, and `active_goal`. Poses use shared-map metres and XYZW quaternions.
 `arm_takeover_available` indicates that an Agent turn can be interrupted by a
 manual arm gesture once native quiescence is confirmed.
@@ -210,11 +210,15 @@ content `revision` or interpolation `sample_ts`. Revision covers the complete dr
 pose, speed and gripper. Clients retain predicted settings while a release settles
 and must compare the complete effective draft before adopting or executing a plan.
 
-Authority is robot-wide: `client_id`, `source_id`, `acquisition_id`, `lease_id`,
+Motion authority is robot-wide: `client_id`, `source_id`, `acquisition_id`, `lease_id`,
 `kind`, `held`, `expires_at`, `sequence`, and optional `group_id`. Kinds are `live`,
 `navigation_planning`, `joystick`, `manipulation_planning`, and
 `manipulation_following`. A lease lasts 500 ms; its client renews at 100 ms.
-Only the owning connection can edit or command while a lease is present.
+Only the owning connection can edit or command in that domain while a lease is
+present. The separate `spatial_authority` field holds the `object_placement`
+draft lease or `null`. It uses the same lease credentials plus `object_id`.
+Spatial drafting and release can overlap robot motion, motion authority, and a
+stop. Place and Preview remain subject to native arm admission.
 Hosts tint remotely owned markers warning yellow, retain their pose/heading
 indicators, exclude them from grabs, and retain Emergency Stop.
 
@@ -225,7 +229,7 @@ indicators, exclude them from grabs, and retain Emergency Stop.
 | Action | Additional fields | Effect |
 |---|---|---|
 | `snapshot` | None | Return current state. |
-| `acquire` | `epoch`, `kind`, `source_id`, `acquisition_id`; optional pose and `group_id` | First accepted acquisition owns the robot. |
+| `acquire` | `epoch`, `kind`, `source_id`, `acquisition_id`; optional pose and `group_id`; `object_id` for spatial edits | First accepted acquisition owns its interaction domain. |
 | `takeover` | Same fields as `acquire`, with `kind` set to `live`, `manipulation_planning`, or `manipulation_following` | Reserve a marker grab in Agent mode, fence the interrupted turn, and confirm native quiescence before atomically switching to Manual and granting the lease. |
 | `renew` | `epoch`, `lease_id` | Extend the current lease. |
 | `update` | `epoch`, `lease_id`, increasing `sequence`, pose; optional speed/gripper | Accept an exact intended target. |
@@ -233,7 +237,7 @@ indicators, exclude them from grabs, and retain Emergency Stop.
 | `confirm` | Same credentials, increasing sequence and frozen final pose | Commit selected navigation and release planning authority. |
 | `cancel` | `epoch`, `lease_id` | Retire this interaction without confirming its draft. |
 | `cancel_acquire` | `epoch`, `acquisition_id` | Cancel pending acquisition; a late grant cannot restore it. |
-| `mode` | `epoch`, `mode` (`manual` or `agent`) | Change shared robot mode only while no interaction/agent turn owns it. |
+| `mode` | `epoch`, `mode` (`manual` or `agent`) | Change shared robot mode once robot authority and native agent work have cleared. |
 
 A takeover cannot replace another human lease or bypass an operation stop or
 uncertain native motion. Only one transition is admitted at once. Cancellation,
@@ -1324,7 +1328,7 @@ the bulk lane and are reconstructed by ClientCore. Available snapshots include t
 `operation_id`, `plan`, `following`, `owner`, `stopped`, and `stop_confirmed`.
 The optional `following_tail` summary is independent of editing ownership and
 does not set `motion_busy`; a new grab supersedes it. An unavailable snapshot contains `available=false` and a message. Accepted,
-executing, uncertain, or faulted native motion blocks new robot interaction and
+executing, uncertain, or faulted native motion blocks new motion interaction and
 mode changes through `interaction_state.motion_busy`. A transport failure after
 a motion command is uncertain; only positive native stop confirmation clears
 that uncertainty. Emergency Stop remains available to every client.
@@ -1909,9 +1913,13 @@ convention. Box orientation is a frozen geometric reference, not semantic pose.
 
 Object editing uses the existing `interaction_request` lease with kind
 `object_placement`, keyed by `object_id`; updates carry full position and
-orientation. Normal release stages a revision without moving hardware. Cancel,
-suspension, and tracking loss never stage a destination. Agent-mode idle permits
-editing; active tasks exclude competing editors and submissions.
+orientation. The `spatial_authority` snapshot field holds this lease or `null`.
+It uses the authority fields and `object_id`, and resolves update, renew,
+release and cancellation by lease ID. A spatial edit may coexist with a robot
+lease, motion, a stopped arm, or agent work. One client at a time owns the
+spatial edit. Normal release stages a revision without moving hardware. Cancel,
+suspension, and tracking loss never stage a destination. Preview and Execute
+still pass separate robot admission checks.
 
 `spatial_intent_request` contains `request_id`, `epoch`, `object_id`,
 `observation_revision`, `target_revision`, `shared_frame_id`, and
@@ -1945,18 +1953,19 @@ A reset during release can cancel the exact acquisition using
 unconsumed target originating from that acquisition even if release already
 arrived. An admitted task continues to be tracked independently of the draft.
 
-`motion_preview` is server-origin state separate from manual arm drafts. It binds
-`preview_id`, `plan_id`, `task_id`, `task_generation`, `target_revision`,
-`scene_revision`, `attachment_revision`, `model_signature`, `bulk_epoch`, and
-`trajectory_ref`. `duration_s` defaults to 1; the entire retained trajectory must
-be animated before holding the endpoint. `deadline_ts` gives the five-second
-presentation deadline. The active initiating localized XR connection sends
-`motion_preview_receipt_request` with all identity fields above except
-`trajectory_ref`, plus `status` (`completed` or `failed`). Receipt admission binds
-the live connection as well as task/frame/plan identities; incomplete bulk,
-suspended frame loops, reconnects, and stale epochs cannot complete presentation.
-A receipt is automatic presentation evidence, not user approval. Execution must
-revalidate and dispatch the same retained plan ID.
+`motion_preview` is server-origin state separate from manual arm drafts. An
+admitted segment binds `preview_id`, `plan_id`, `operation_id`, `task_id`,
+`task_generation`, `target_revision`, `scene_revision`, `attachment_revision`,
+`model_signature`, `bulk_epoch`, and `trajectory_ref`. Native motion revalidates and
+admits the exact plan before the server publishes this preview. It can proceed
+without a client rendering the preview or acknowledging receipt. `duration_s`
+is the natural duration of the admitted trajectory. Animate at 0.5× and hold the
+endpoint if the animation finishes first. Measured arrival retires the ghost
+immediately, even if playback is still running. The
+optional `spatial_task.arrived_operation_id` reports that measured arrival even
+if the arm-state stream coalesces its terminal sample. The admitted preview is
+visible only on the initiating localized XR connection. `deadline_ts` expires
+a stale presentation, and a newer segment, stop or task terminal retires it.
 
 An advisory `motion_preview` has `advisory: true` and uses the preview request ID
 as its `task_id`. It displays a hypothetical pick-and-place trajectory with no

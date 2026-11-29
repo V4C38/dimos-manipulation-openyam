@@ -1050,26 +1050,30 @@ function interactionCredentials(value: InteractionCredentials): InteractionCrede
 function nonnegativeInteger(data: Record<string, unknown>, key: string): number {
   const n = requireInteger(data, key); if (n < 0) throw new Error(`${key} must be nonnegative`); return n;
 }
+function decodeAuthority(raw: unknown, spatial: boolean): InteractionAuthority | null {
+  if (raw === null) return null;
+  const a = asObject(raw, spatial ? "spatial_authority" : "authority");
+  const kind = requireString(a, "kind");
+  const allowed = spatial ? ["object_placement"] :
+    ["live", "navigation_planning", "joystick", "manipulation_planning", "manipulation_following"];
+  if (!allowed.includes(kind)) throw new Error("Invalid interaction kind");
+  return { client_id: requireString(a, "client_id"), source_id: requireString(a, "source_id"),
+    acquisition_id: requireString(a, "acquisition_id"), lease_id: requireString(a, "lease_id"),
+    kind: kind as InteractionAuthority["kind"], held: requireBoolean(a, "held"),
+    expires_at: finiteField(a, "expires_at"), sequence: interactionSequence(a),
+    ...(a.object_id == null ? {} : { object_id: requireString(a, "object_id") }),
+    ...(a.group_id == null ? {} : { group_id: requireString(a, "group_id") }) };
+}
 function decodeInteractionState(data: Record<string, unknown>): InteractionState {
   const mode = requireString(data, "mode");
   if (mode !== "manual" && mode !== "agent") throw new Error("Invalid interaction mode");
-  let authority: InteractionAuthority | null = null;
-  if (data.authority !== null) {
-    const a = asObject(data.authority, "authority"), kind = requireString(a, "kind");
-    if (!["live", "navigation_planning", "joystick", "manipulation_planning", "manipulation_following", "object_placement"].includes(kind)) throw new Error("Invalid interaction kind");
-    authority = { client_id: requireString(a, "client_id"), source_id: requireString(a, "source_id"),
-      acquisition_id: requireString(a, "acquisition_id"), lease_id: requireString(a, "lease_id"),
-      kind: kind as InteractionAuthority["kind"], held: requireBoolean(a, "held"),
-      expires_at: finiteField(a, "expires_at"), sequence: interactionSequence(a),
-      ...(a.object_id == null ? {} : { object_id: requireString(a, "object_id") }),
-      ...(a.group_id == null ? {} : { group_id: requireString(a, "group_id") }) };
-  }
   const targets = (() => {
     if (!Array.isArray(data.targets)) throw new Error("targets must be an array");
     return data.targets.map(t => decodeInteractionTarget(asObject(t, "target")));
   })();
   return { type: "interaction_state", epoch: requireString(data, "epoch"), revision: nonnegativeInteger(data, "revision"),
-    mode, authority, targets, preview: data.preview == null ? null : decodeNavGoal(asObject(data.preview, "preview")),
+    mode, authority: decodeAuthority(data.authority, false),
+    spatial_authority: decodeAuthority(data.spatial_authority, true), targets, preview: data.preview == null ? null : decodeNavGoal(asObject(data.preview, "preview")),
     motion_busy: requireBoolean(data, "motion_busy"),
     ...(data.arm_takeover_available === undefined ? {} : { arm_takeover_available: requireBoolean(data, "arm_takeover_available") }),
     following_tail: decodeFollowingTail(requireKey(data, "following_tail")),

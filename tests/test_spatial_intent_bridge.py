@@ -11,7 +11,7 @@ import pytest
 
 from dimos.ar.replication.interaction import InteractionCoordinator, InteractionRequest
 from dimos.ar.replication.spatial_intent import SpatialIntentBridge
-from dimos.ar.replication.spatial_objects import MotionPreviewReceiptRequest, SpatialIntentRequest
+from dimos.ar.replication.spatial_objects import SpatialIntentRequest
 from dimos.protocol.rpc.rpc_utils import RemoteError
 
 
@@ -22,7 +22,7 @@ def bridge():
     app = SpatialIntentBridge()
     app._initialize_spatial_intents()
     app._safety = SimpleNamespace(stopped=False)
-    sent, admitted, receipts = [], [], []
+    sent, admitted, previews = [], [], []
     clients = {
         actor: SimpleNamespace(active=True, alignment=object(), seen_at=time.monotonic())
         for actor in ("a", "b")
@@ -48,10 +48,7 @@ def bridge():
         admitted.append((staged, admission))
         return {"status": "accepted", "task_id": "task-1"}
 
-    app._spatial_intent = SimpleNamespace(
-        ar_spatial_admit=admit,
-        ar_motion_preview_receipt=lambda *args: receipts.append(args) or True,
-    )
+    app._spatial_intent = SimpleNamespace(ar_spatial_admit=admit)
     app._spatial_objects["cup"] = {
         "object_id": "cup",
         "observation_revision": 1,
@@ -60,7 +57,7 @@ def bridge():
         "orientation": [0, 0, 0, 1],
         "size": [0.1, 0.1, 0.2],
     }
-    return app, owner, sent, admitted, receipts
+    return app, owner, sent, admitted, previews
 
 
 def test_expected_preview_failure_keeps_traceback_off_the_headset():
@@ -198,57 +195,31 @@ def test_duplicate_place_retains_task_after_observation_refresh():
     assert len(admitted) == 1
 
 
-def test_receipts_bind_connection_actor_and_all_retained_plan_references():
-    app, _, _, _, receipts = bridge()
-    receipt = MotionPreviewReceiptRequest(
-        "preview",
-        "plan",
-        "task",
-        2,
-        3,
-        4,
-        5,
-        "model",
-        "bulk",
-        "completed",
+def test_admitted_preview_requires_initiating_connection_and_retires_at_measured_arrival():
+    app, _, _, _, previews = bridge()
+    app._schedule_spatial = lambda message, client_id=None: previews.append((client_id, message))
+    app._loop = SimpleNamespace(call_soon_threadsafe=lambda callback: callback())
+    app._broadcast_interaction = lambda: None
+    identity = dict(
+        preview_id="preview", plan_id="plan", operation_id="leg", task_id="task",
+        actor_session="a", connection_id="connection-a", bulk_epoch="bulk",
     )
-    identity = {key: value for key, value in asdict(receipt).items() if key != "status"}
-    identity.update(actor_session="a", connection_id="connection-a")
-    app._spatial_previews["preview"] = identity
-    app._on_motion_preview_receipt(receipt, "b")
-    app._on_motion_preview_receipt(replace(receipt, plan_id="different-plan"), "a")
-    assert not receipts
     connection = app._ws_server._connection("a")
     connection.bulk_token = "reconnected"
-    app._on_motion_preview_receipt(receipt, "a")
-    assert not receipts
+    with pytest.raises(ValueError, match="no longer active"):
+        app.ar_present_motion_preview(identity, [], 6)
     connection.bulk_token = "connection-a"
-    app._on_motion_preview_receipt(receipt, "a")
-    assert len(receipts) == 1 and receipts[0][0] == identity
+    app.ar_present_motion_preview(identity, [], 6)
+    assert previews[-1][0] == "a"
+    assert previews[-1][1]["operation_id"] == "leg"
+    assert previews[-1][1]["duration_s"] == 6
+    assert "preview" in app._spatial_previews
+
+    app.ar_publish_spatial_task({"task_id": "task", "revision": 1, "arrived_operation_id": "leg"})
     assert "preview" not in app._spatial_previews
-
-
-def test_suspended_or_incomplete_bulk_cannot_provide_successful_evidence():
-    app, _, _, _, receipts = bridge()
-    receipt = MotionPreviewReceiptRequest(
-        "preview",
-        "plan",
-        "task",
-        2,
-        3,
-        4,
-        5,
-        "model",
-        "bulk",
-        "completed",
-    )
-    identity = {key: value for key, value in asdict(receipt).items() if key != "status"}
-    identity.update(actor_session="a", connection_id="connection-a")
-    app._spatial_previews["preview"] = identity
-    app._localization._clients["a"].active = False
-    app._ws_server._connection("a").bulk_peer = None
-    app._on_motion_preview_receipt(receipt, "a")
-    assert receipts[0][2:] == (False, False, False)
+    app.ar_present_motion_preview(identity, [], 6)
+    assert "preview" not in app._spatial_previews
+    assert len(previews) == 2
 
 
 def test_inherited_optional_intent_spec_is_discovered_by_native_blueprint():

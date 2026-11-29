@@ -324,7 +324,6 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
                 on_manipulation_request=self._on_manipulation_request,
                 on_spatial_intent_request=self._on_spatial_intent_request,
                 on_spatial_scan_request=self._on_spatial_scan_request,
-                on_motion_preview_receipt=self._on_motion_preview_receipt,
             )
             if self._manipulation is not None:
                 self._manipulation_service = ManipulationService(
@@ -905,14 +904,15 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
 
     def _on_interaction_request(self, request: InteractionRequest, client_id: str) -> None:
         if request.kind == "object_placement" and request.action == "acquire":
+            state = self._interaction_controller.state
             with self._spatial_scene_lock:
                 held = self._spatial_held_object
                 exists = (
-                    request.object_id == held["object_id"] and held["state"] == "held"
-                    if held is not None else request.object_id in self._spatial_objects
+                    request.object_id in self._spatial_objects
+                    or (held is not None and request.object_id == held["object_id"])
+                    or state.target_for("object", request.object_id) is not None
                 )
             if not exists:
-                state = self._interaction_controller.state
                 self._ws_server.schedule_send_to_client(
                     client_id,
                     encode_text(

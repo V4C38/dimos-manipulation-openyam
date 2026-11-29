@@ -20,7 +20,9 @@ export class InteractionPeer {
       following_tail: null,
       type: "interaction_state", shared_frame_id: this.sharedFrameId,
       epoch: this.epoch, revision: ++this.revision,
-      mode: this.mode, authority: this.authority,
+      mode: this.mode,
+      authority: this.authority?.kind === "object_placement" ? null : this.authority,
+      spatial_authority: this.authority?.kind === "object_placement" ? this.authority : null,
       targets: this.target ? [this.target] : [], preview: this.preview,
       active_goal: this.activeGoal, ...extra };
   }

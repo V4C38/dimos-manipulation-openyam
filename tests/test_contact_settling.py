@@ -172,7 +172,7 @@ def test_one_sided_apple_fit_failure_requests_correction_without_authorizing_clo
     assert quality.filter.call_args.kwargs["stationary_close"] is True
 
 
-@pytest.mark.parametrize("pad_difference_m", [.017, None])
+@pytest.mark.parametrize("pad_difference_m", [.01432, None])
 def test_measured_apple_fit_inside_physical_opening_can_close_when_both_pads_reach(
     pad_difference_m,
 ):
@@ -203,7 +203,7 @@ def test_measured_apple_fit_inside_physical_opening_can_close_when_both_pads_rea
     )
     assert reached is measured
     assert (failure is None) == (pad_difference_m is not None)
-    assert bool(report.get("close_without_correction")) == (pad_difference_m is not None)
+    assert bool(report.get("apple_contact_correction_preferred")) == (pad_difference_m is not None)
     assert engine._grasp_quality.filter.call_args.kwargs["stationary_close"]
 
 
@@ -454,6 +454,8 @@ def test_lift_requires_distinct_held_jaw_measurements(monkeypatch, mode, success
     (1.0, .002, .95, "cached_after", False),
     (0.0, .95, .61, "fresh", True),
     (1.0, .002, .95, "fresh", True),
+    (0.0, .63, .63, "obstructed_reference", True),
+    (0.0, .63, .63, "fresh", False),
 ])
 def test_gripper_settle_requires_distinct_post_dispatch_acquisitions(
     monkeypatch, target, first, stopped, mode, settled,
@@ -488,12 +490,79 @@ def test_gripper_settle_requires_distinct_post_dispatch_acquisitions(
     )
     result = task_workflow.TaskBoundPickAndPlaceModule._settle_acquired_gripper(
         engine, target, "manipulator", config.open_tolerance if target == 1.0 else None,
-        (began, first),
+        (began, first), settled_reference=first if mode == "obstructed_reference" else None,
     )
     assert dispatched == [(target, "manipulator")]
     assert result.settled is settled
     if settled:
-        assert result.moved
+        assert result.moved == (first != stopped)
         assert result.position == stopped
     if mode == "before_dispatch":
         assert result.position is None
+
+
+@pytest.mark.parametrize(("mode", "targets"), [
+    ("normal", [.8, .55, 0.]),
+    ("unobstructed_contact_stage", [.8, .55, 0.]),
+    ("early_obstruction", [.8]),
+    ("contact_obstruction", [.8, .55]),
+    ("stale", [.8]),
+    ("retired", [.8]),
+])
+def test_apple_closure_stages_keep_attachment_uncertain_until_final_clamp(
+    monkeypatch, mode, targets,
+):
+    from dimos.manipulation.grasp_verification import GraspVerificationConfig, GripperSettle
+    from openyam_coordinator_agentic import task_workflow
+    from openyam_coordinator_agentic.manipulation_intent import AcceptedIntent
+
+    clock = Clock()
+    monkeypatch.setattr(task_workflow, "time", clock)
+    identity = np.eye(4)
+    engine = object.__new__(task_workflow.TaskBoundPickAndPlaceModule)
+    engine.config = SimpleNamespace(
+        grasp_verification=GraspVerificationConfig(), max_joint_state_age_s=.5,
+    )
+    engine._accepted_intent = AcceptedIntent(
+        "task", 1, "actor", "arm", "control", "object", 1, 2, "map", "odom",
+        identity, identity, (.08, .08, .07), label="apple",
+    )
+    events = []
+    engine._task_presentation = SimpleNamespace(
+        ar_record_held_object=lambda _, held: events.append(("context", held.state)),
+    )
+    engine._manipulation = SimpleNamespace(get_state=lambda: SimpleNamespace(groups={
+        "arm": SimpleNamespace(end_effector_pose=PoseStamped(frame_id="world")),
+    }))
+    sent = []
+    reading = 1.
+
+    def settle(target, _group, _tolerance, baseline, *, settled_reference=None):
+        nonlocal reading
+        assert engine._held_context.state == "uncertain"
+        assert baseline[1] == reading
+        assert settled_reference == (.63 if target == 0. and mode == "normal" else None)
+        reading = {
+            .8: .88 if mode == "early_obstruction" else .8,
+            .55: {"contact_obstruction": .74, "unobstructed_contact_stage": .55}.get(mode, .63),
+            0.: 0. if mode == "unobstructed_contact_stage" else .63,
+        }[target]
+        sent.append(target)
+        events.append(("effect", target))
+        clock.sleep(.1)
+        return GripperSettle(True, reading, True, .1)
+
+    engine._settle_acquired_gripper = settle
+    engine._hold_feedback = lambda _: (clock.now - int(mode == "stale" and bool(sent)), reading)
+    engine._task_current = lambda: not (mode == "retired" and bool(sent))
+    if mode == "retired":
+        with pytest.raises(RuntimeError, match="retired"):
+            engine._command_and_settle(0., "arm")
+    else:
+        result = engine._command_and_settle(0., "arm")
+        assert result.settled == (mode in {"normal", "unobstructed_contact_stage"})
+        if mode == "normal":
+            assert result.position == .63
+            assert result.elapsed == pytest.approx(.3)
+    assert events[0] == ("context", "uncertain")
+    assert sent == targets

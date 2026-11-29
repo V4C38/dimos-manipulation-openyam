@@ -155,6 +155,7 @@ class InteractionCoordinator:
         self._revision = 0
         self._mode: InteractionMode = "manual"
         self._authority: Authority | None = None
+        self._spatial_authority: Authority | None = None
         self._targets: dict[tuple[str, str | None], SharedTarget] = {}
         self._active_target_key: tuple[str, str | None] | None = None
         self.preview: dict[str, Any] | None = None
@@ -212,6 +213,10 @@ class InteractionCoordinator:
         return self._authority
 
     @property
+    def spatial_authority(self) -> Authority | None:
+        return self._spatial_authority
+
+    @property
     def mode_change_available(self) -> bool:
         return not (
             self._authority is not None
@@ -231,8 +236,9 @@ class InteractionCoordinator:
         self._clients.discard(client_id)
         if self._takeover is not None and self._takeover[0] == client_id:
             self._takeover = None
-        if self._authority is not None and self._authority.client_id == client_id:
-            self._retire("disconnect")
+        for authority in (self._authority, self._spatial_authority):
+            if authority is not None and authority.client_id == client_id:
+                self._retire("disconnect", spatial=authority.kind == "object_placement")
         self._requests.pop(client_id, None)
         self._cancelled.pop(client_id, None)
         self._acquisitions.pop(client_id, None)
@@ -253,16 +259,20 @@ class InteractionCoordinator:
             "following_tail": copy.deepcopy(self.following_tail),
             "mode": self._mode,
             "authority": self._authority.wire() if self._authority is not None else None,
+            "spatial_authority": (
+                self._spatial_authority.wire() if self._spatial_authority is not None else None
+            ),
             "targets": [target.wire() for target in self._targets.values()],
             "preview": copy.deepcopy(self.preview),
             "active_goal": copy.deepcopy(self.active_goal),
         }
 
     def poll(self) -> bool:
-        if self._authority is not None and self._clock() >= self._authority.expires_at:
-            self._retire("expired")
-            return True
-        return False
+        revision = self._revision
+        for authority in (self._authority, self._spatial_authority):
+            if authority is not None and self._clock() >= authority.expires_at:
+                self._retire("expired", spatial=authority.kind == "object_placement")
+        return revision != self._revision
 
     def drain_retirements(self) -> tuple[tuple[Authority, str], ...]:
         retired = tuple(self._retired)
@@ -325,6 +335,7 @@ class InteractionCoordinator:
     def reset(self) -> None:
         self._takeover = None
         self._retire("reference_reset")
+        self._retire("reference_reset", spatial=True)
         self.epoch = uuid4().hex
         self._active_target_key = None
         self.following_tail = None
@@ -336,6 +347,18 @@ class InteractionCoordinator:
         self._acquisitions = {client: OrderedDict() for client in self._clients}
         self._revision += 1
 
+    def _authority_for_lease(self, lease_id: str | None) -> Authority | None:
+        for authority in (self._authority, self._spatial_authority):
+            if authority is not None and authority.lease_id == lease_id:
+                return authority
+        return None
+
+    def _set_authority(self, authority: Authority) -> None:
+        if authority.kind == "object_placement":
+            self._spatial_authority = authority
+        else:
+            self._authority = authority
+
     def authorized(
         self,
         client_id: str,
@@ -345,7 +368,7 @@ class InteractionCoordinator:
         kind: InteractionKind | None = None,
     ) -> bool:
         self.poll()
-        authority = self._authority
+        authority = self._authority_for_lease(lease_id)
         return bool(
             (
                 self._mode == "manual"
@@ -690,11 +713,12 @@ class InteractionCoordinator:
     def suspend(self, client_id: str, deadline: float) -> bool:
         if not math.isfinite(deadline):
             raise ValueError("suspension deadline must be finite")
-        if self._authority is None or self._authority.client_id != client_id:
-            return False
-        self._authority = replace(self._authority, expires_at=deadline)
-        self._revision += 1
-        return True
+        revision = self._revision
+        for authority in (self._authority, self._spatial_authority):
+            if authority is not None and authority.client_id == client_id:
+                self._set_authority(replace(authority, expires_at=deadline))
+                self._revision += 1
+        return revision != self._revision
 
     def cancel_manipulation_target(self, group_id: str) -> None:
         self.clear_manipulation_target(group_id)
@@ -715,7 +739,7 @@ class InteractionCoordinator:
         if previous is not None:
             # A replayed grant can report success only while that exact lease is live.
             if previous.lease_id is not None and (
-                self._authority is None or self._authority.lease_id != previous.lease_id
+                self._authority_for_lease(previous.lease_id) is None
             ):
                 return self._result(request, "stale", "lease_retired")
             return replace(previous, revision=self._revision)
@@ -745,12 +769,12 @@ class InteractionCoordinator:
         elif request.action == "cancel_acquire":
             acquisition = request.acquisition_id or request.request_id
             self._remember(self._cancelled[client_id], acquisition, None)
-            if (
-                self._authority is not None
-                and self._authority.client_id == client_id
-                and self._authority.acquisition_id == acquisition
-            ):
-                self._retire("cancelled_acquisition")
+            for authority in (self._authority, self._spatial_authority):
+                if (authority is not None and authority.client_id == client_id
+                        and authority.acquisition_id == acquisition):
+                    self._retire(
+                        "cancelled_acquisition", spatial=authority.kind == "object_placement"
+                    )
             for object_id, (actor, target, staged_acquisition) in tuple(self._staged_objects.items()):
                 if actor == client_id and staged_acquisition == acquisition and request.epoch is not None:
                     self.reset_object_target(object_id, target.revision, client_id, request.epoch)
@@ -760,7 +784,8 @@ class InteractionCoordinator:
         elif request.action == "acquire":
             result = self._acquire(client_id, request)
         elif not self.authorized(client_id, request.epoch, request.lease_id):
-            result = self._result(request, "busy" if self._authority else "stale", "not_owner")
+            busy = self._authority is not None or self._spatial_authority is not None
+            result = self._result(request, "busy" if busy else "stale", "not_owner")
         else:
             result = self._owned(request, commit, commit_map)
         self._remember(cache, request.request_id, result)
@@ -797,12 +822,15 @@ class InteractionCoordinator:
             return self._result(request, "stale", "acquisition_cancelled")
         known = self._acquisitions[client_id].get(acquisition)
         if known is not None:
-            if self._authority is not None and self._authority.lease_id == known:
+            if self._authority_for_lease(known) is not None:
                 return self._result(request, "accepted", "already_acquired", known)
             return self._result(request, "stale", "acquisition_retired")
-        if (
+        spatial = request.kind == "object_placement"
+        if spatial and self._spatial_authority is not None:
+            return self._result(request, "busy", "object_edit_busy")
+        if not spatial and (
             (self._mode != "manual" and request.kind not in {
-                "object_placement", "manipulation_planning", "manipulation_following",
+                "manipulation_planning", "manipulation_following",
             })
             or self._takeover is not None
             or self.motion_busy
@@ -828,8 +856,9 @@ class InteractionCoordinator:
         if request.kind == "object_placement" and (not request.object_id or request.group_id):
             return self._result(request, "rejected", "object_id_required")
         lease = uuid4().hex
-        self.following_tail = None
-        self._authority = Authority(
+        if not spatial:
+            self.following_tail = None
+        authority = Authority(
             client_id,
             request.source_id or "default",
             acquisition,
@@ -840,21 +869,20 @@ class InteractionCoordinator:
             group_id=request.group_id,
             object_id=request.object_id,
         )
+        self._set_authority(authority)
         self._remember(self._acquisitions[client_id], acquisition, lease)
         self._revision += 1
         if request.position is not None and request.orientation is not None:
-            self._update_target(request, sequence=-1)
-        elif request.kind != "joystick" and request.source_id != NAVIGATION_MAP_SOURCE:
+            self._update_target(request, authority, sequence=-1)
+        elif not spatial and request.kind != "joystick" and request.source_id != NAVIGATION_MAP_SOURCE:
             domain = (
-                "object"
-                if request.kind == "object_placement"
-                else "manipulation"
+                "manipulation"
                 if request.kind.startswith("manipulation_")
                 else "navigation"
             )
             self._active_target_key = (
                 domain,
-                request.object_id if domain == "object" else request.group_id,
+                request.group_id,
             )
         if request.kind == "object_placement":
             self._staged_objects.pop(request.object_id or "", None)
@@ -864,7 +892,8 @@ class InteractionCoordinator:
                 self._targets[key] = replace(
                     previous_target, revision=previous_target.revision + 1, phase="draft"
                 )
-        self._tail_floor = self._revision
+        if not spatial:
+            self._tail_floor = self._revision
         return self._result(request, "accepted", "acquired", lease)
 
     def _owned(
@@ -873,10 +902,11 @@ class InteractionCoordinator:
         commit: Callable[[SharedTarget, InteractionKind], bool] | None,
         commit_map: Callable[[NavigationMapTarget], SharedTarget | None] | None,
     ) -> InteractionResult:
-        authority = self._authority
+        authority = self._authority_for_lease(request.lease_id)
         assert authority is not None
+        spatial = authority.kind == "object_placement"
         if request.action == "renew":
-            self._authority = replace(authority, expires_at=self._clock() + self._lease_duration)
+            self._set_authority(replace(authority, expires_at=self._clock() + self._lease_duration))
             self._revision += 1
             return self._result(request, "accepted", "renewed", authority.lease_id)
         if request.action == "cancel":
@@ -888,7 +918,7 @@ class InteractionCoordinator:
             ):
                 self._targets.pop(("navigation", None), None)
                 self._active_target_key = None
-            self._retire("cancelled")
+            self._retire("cancelled", spatial=spatial)
             return self._result(request, "accepted", "cancelled")
         if request.action not in ("update", "release", "confirm"):
             return self._result(request, "rejected", "invalid_action")
@@ -921,16 +951,14 @@ class InteractionCoordinator:
             if authority.kind != "joystick" and not (
                 authority.kind == "object_placement"
                 and request.action == "release"
-                and self.target is not None
+                and self.target_for("object", authority.object_id) is not None
             ):
                 return self._result(request, "rejected", "pose_required")
         else:
-            self._update_target(request, sequence=request.sequence)
-        self._authority = replace(
-            authority,
-            sequence=request.sequence,
-            expires_at=self._clock() + self._lease_duration,
-        )
+            self._update_target(request, authority, sequence=request.sequence)
+        self._set_authority(replace(
+            authority, sequence=request.sequence, expires_at=self._clock() + self._lease_duration,
+        ))
         self._revision += 1
         if request.action == "update":
             return self._result(request, "accepted", "updated", authority.lease_id)
@@ -938,8 +966,8 @@ class InteractionCoordinator:
             self._authority = replace(self._authority, held=False)
             self._revision += 1
             return self._result(request, "accepted", "planning", authority.lease_id)
-        target = self.target
-        if authority.kind == "object_placement" and target is not None:
+        target = self.target_for("object", authority.object_id) if spatial else self.target
+        if spatial and target is not None:
             target = replace(target, phase="staged")
             self._targets[("object", authority.object_id)] = target
             self._staged_objects[authority.object_id or ""] = (
@@ -949,12 +977,13 @@ class InteractionCoordinator:
             if commit is not None and not commit(target, authority.kind):
                 return self._result(request, "rejected", "native_unavailable", authority.lease_id)
             self._targets[(target.domain, target.group_id)] = replace(target, phase="committed")
-        self._retire("released" if request.action == "release" else "confirmed")
+        self._retire("released" if request.action == "release" else "confirmed", spatial=spatial)
         return self._result(request, "accepted", "released")
 
-    def _update_target(self, request: InteractionRequest, *, sequence: int) -> None:
+    def _update_target(
+        self, request: InteractionRequest, authority: Authority, *, sequence: int
+    ) -> None:
         assert request.position is not None and request.orientation is not None
-        assert self._authority is not None
         position = request.position
         orientation = request.orientation
         if not all(math.isfinite(v) for v in (*position, *orientation)):
@@ -964,19 +993,21 @@ class InteractionCoordinator:
             raise ValueError("target orientation must be nonzero")
         domain: Literal["navigation", "manipulation", "object"] = (
             "object"
-            if self._authority.kind == "object_placement"
+            if authority.kind == "object_placement"
             else "manipulation"
-            if self._authority.kind.startswith("manipulation_")
+            if authority.kind.startswith("manipulation_")
             else "navigation"
         )
-        group = self._authority.object_id if domain == "object" else self._authority.group_id
-        self._active_target_key = (domain, group)
-        previous = self._targets.get(self._active_target_key)
+        group = authority.object_id if domain == "object" else authority.group_id
+        key = (domain, group)
+        if domain != "object":
+            self._active_target_key = key
+        previous = self._targets.get(key)
         # Reapplying an already canonical quaternion on release must keep the checked revision.
         if previous is None or orientation != previous.orientation:
             orientation = tuple(v / norm for v in orientation)  # type: ignore[assignment]
         phase: Literal["draft", "live", "committed", "staged"] = (
-            "draft" if self._authority.kind.endswith("planning") or domain == "object" else "live"
+            "draft" if authority.kind.endswith("planning") or domain == "object" else "live"
         )
         speed = (
             request.speed_scale
@@ -999,13 +1030,13 @@ class InteractionCoordinator:
             and previous.speed_scale == speed
             and previous.gripper == gripper
         ):
-            self._targets[self._active_target_key] = replace(
+            self._targets[key] = replace(
                 previous, phase=phase, sequence=sequence
             )
             if previous.phase != phase:
                 self._revision += 1
             return
-        self._targets[self._active_target_key] = SharedTarget(
+        self._targets[key] = SharedTarget(
             position,
             orientation,
             1 if previous is None else previous.revision + 1,
@@ -1016,9 +1047,9 @@ class InteractionCoordinator:
             None if domain == "object" else group,
             speed,
             gripper,
-            self._authority.object_id,
+            authority.object_id,
         )
-        if self.preview is not None and not self._preview_matches_target(
+        if domain != "object" and self.preview is not None and not self._preview_matches_target(
             self.preview, source_pose=self._preview_aim
         ):
             self.preview = None
@@ -1121,12 +1152,16 @@ class InteractionCoordinator:
         self._revision += 1
         return True
 
-    def _retire(self, reason: str) -> None:
-        if self._authority is None:
+    def _retire(self, reason: str, *, spatial: bool = False) -> None:
+        authority = self._spatial_authority if spatial else self._authority
+        if authority is None:
             return
-        self._retired.append((self._authority, reason))
-        self._authority = None
-        self.preview = None
+        self._retired.append((authority, reason))
+        if spatial:
+            self._spatial_authority = None
+        else:
+            self._authority = None
+            self.preview = None
         self._revision += 1
 
     def _result(

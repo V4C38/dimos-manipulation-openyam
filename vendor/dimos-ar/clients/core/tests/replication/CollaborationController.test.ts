@@ -7,7 +7,7 @@ function state(revision = 0): InteractionState { return {
   targets: [],
   motion_busy: false,
   following_tail: null,
-  type: "interaction_state", epoch: "robot", revision, mode: "manual", authority: null, preview: null, active_goal: null }; }
+  type: "interaction_state", spatial_authority: null, epoch: "robot", revision, mode: "manual", authority: null, preview: null, active_goal: null }; }
 function fixture() {
   const clock = { now: 0 }, messages: any[] = [];
   const core = new CollaborationController({ ready: () => true, clientId: () => "a", now: () => clock.now,

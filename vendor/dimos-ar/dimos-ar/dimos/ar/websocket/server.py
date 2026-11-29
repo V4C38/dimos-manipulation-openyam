@@ -24,7 +24,6 @@ from dimos.ar.navigation.types import NavGoalRequest, NavJoystickRequest
 from dimos.ar.replication.interaction import InteractionRequest
 from dimos.ar.replication.presence import ClientPresence, PresenceRelay
 from dimos.ar.replication.spatial_objects import (
-    MotionPreviewReceiptRequest,
     SpatialIntentRequest,
     SpatialScanRequest,
 )
@@ -191,7 +190,6 @@ class WebSocketServer:
         on_interaction_request: Callable[[InteractionRequest, str], None] | None = None,
         on_spatial_intent_request: Callable[[SpatialIntentRequest, str], None] | None = None,
         on_spatial_scan_request: Callable[[SpatialScanRequest, str], None] | None = None,
-        on_motion_preview_receipt: Callable[[MotionPreviewReceiptRequest, str], None] | None = None,
         on_manipulation_request: Callable[[ManipulationRequest, str, float], None] | None = None,
         on_localization_progress: Callable[
             [LocalizationTracking | LocalizationCaptureProgress, str, TimeSync], None
@@ -225,7 +223,6 @@ class WebSocketServer:
         self._on_interaction_request = on_interaction_request
         self._on_spatial_intent_request = on_spatial_intent_request
         self._on_spatial_scan_request = on_spatial_scan_request
-        self._on_motion_preview_receipt = on_motion_preview_receipt
         self._on_manipulation_request = on_manipulation_request
         self._closing_tasks: set[asyncio.Task[None]] = set()
 
@@ -1104,12 +1101,11 @@ class WebSocketServer:
                 suppressed_count=inbound.suppressed_count,
             )
             return
-        if isinstance(inbound, (SpatialIntentRequest, SpatialScanRequest, MotionPreviewReceiptRequest)):
+        if isinstance(inbound, (SpatialIntentRequest, SpatialScanRequest)):
             connection = self._connection(client_id)
             feature = {
                 SpatialIntentRequest: "object_placement",
                 SpatialScanRequest: "spatial_objects",
-                MotionPreviewReceiptRequest: "motion_preview",
             }[type(inbound)]
             if (connection is None or connection.websocket is not websocket
                     or feature not in connection.client_features
@@ -1118,11 +1114,8 @@ class WebSocketServer:
             if isinstance(inbound, SpatialIntentRequest):
                 if self._on_spatial_intent_request is not None:
                     self._on_spatial_intent_request(inbound, client_id)
-            elif isinstance(inbound, SpatialScanRequest):
-                if self._on_spatial_scan_request is not None:
-                    self._on_spatial_scan_request(inbound, client_id)
-            elif self._on_motion_preview_receipt is not None:
-                self._on_motion_preview_receipt(inbound, client_id)
+            elif self._on_spatial_scan_request is not None:
+                self._on_spatial_scan_request(inbound, client_id)
             return
         if isinstance(inbound, ManipulationRequest):
             if self._on_manipulation_request is not None:
@@ -1219,7 +1212,7 @@ class WebSocketServer:
     async def send_retained_motion_preview(
         self, payload: dict[str, Any], still_current: Callable[[], bool],
     ) -> None:
-        """Send an exact preview to the connection bound to its native receipt."""
+        """Send an exact admitted preview to its initiating connection."""
         actor = payload["actor_session"]
         connection = self._connection(actor)
         if (

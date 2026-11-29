@@ -3,6 +3,9 @@
 Interaction target sequence acknowledges cumulative accepted input, even when
 pose/settings content and its revision are unchanged. Reset clears its group draft
 only after ownership and busy admission; it introduces no additional wire fields.
+An interaction snapshot carries independent robot and spatial editing leases.
+Admitted motion previews carry the native operation ID. Spatial task progress
+reports measured arrival for that ID; presentation has no inbound receipt.
 The explicit interaction takeover action reuses acquisition fields and grants
 manual navigation authority only after native agent work has been fenced/stopped.
 Navigation-map bulk headers identify the shared frame and carry the native-to-shared
@@ -35,7 +38,6 @@ from dimos.ar.replication.interaction import (
 )
 from dimos.ar.replication.presence import ClientPresence, decode_cues
 from dimos.ar.replication.spatial_objects import (
-    MotionPreviewReceiptRequest,
     SpatialIntentRequest,
     SpatialScanRequest,
 )
@@ -229,7 +231,6 @@ Inbound = (
     InteractionRequest
     | SpatialIntentRequest
     | SpatialScanRequest
-    | MotionPreviewReceiptRequest
     | ClientError
     | ManipulationRequest
     | NavGoalRequest
@@ -327,8 +328,6 @@ def decode_inbound(text: str) -> Inbound:
         # workbench operations, handled independently of arm authority.
         return SpatialScanRequest.decode(data)
 
-    if msg_type == "motion_preview_receipt_request":
-        return MotionPreviewReceiptRequest.decode(data)
 
     if msg_type == "manipulation_request":
         if data.get("action") == "update":

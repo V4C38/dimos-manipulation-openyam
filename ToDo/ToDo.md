@@ -58,6 +58,18 @@ attempts can be tied to the configuration actually tested.
 - A template from the lower visible apple matched at image row 277 before motion and row 190 at both the terminal frame and the later resting frame. The near-placement frame with the gripper still over the apple matched row 189. The visible shift was already present by release or early retreat. Future capture should include closure and the start of lift to distinguish contact displacement from attachment or calibration error.
 - Evidence is retained under `.cache/bench-authorized-attempt-01-*`. After the attempt, checked Reset completed within 0.020 rad by encoder feedback and the blueprint was stopped.
 
+### Reliability rerun
+
+- The ten-iteration WebXR batch verified two placements within 10 mm. Four
+  Places completed and reset. The other two landed 12.1 and 13.3 mm from
+  target. Grip loss later rolled the apple past the checked region.
+- Replaying the two resting misses qualifies both for retry at the original
+  target. The next build also compensates measured XY residual before
+  release and preserves Reset ownership through unrelated box edits.
+- The first setup Reset dispatched a trajectory, then returned an ownership
+  rejection. The subsequent launch verified home. The records and stage
+  evidence are in `runs/run-id-20261129T201422Z-reliability-apple-10/`.
+
 ## Hardware thermal protection
 
 - Joint 2 continued to apply holding effort during the thermal pause. Rotor telemetry reached 65°C. E-stop holds the arm and should be treated as powered time.
@@ -142,3 +154,16 @@ full scene. Archived proxy reconstruction showed that a 2 mm per-side
 increase could recreate finger contact. The exact live proxy was absent
 from the log. The follow-up has offline regression coverage and awaits a
 bench run after the arm has been supported, powered down and cooled.
+
+### Direct Place batch with fresh detections
+
+Run `20261129-181327-c7bc` submitted ten Place requests. Four reached a
+physical pickup approach (01, 02, 08, and 10). The other six failed planning
+without pickup motion. No placement succeeded. After the apple rolled
+outside the initial test box, attempts 02–10 reused one new client and
+staged from each fresh detection. The 02–03 transition took 105 ms from
+the terminal result to the next detection request and 1.54 s to Place.
+The visible pause was planning after Place. Every dispatched request
+verified home, and all seven motor-disable commands were captured.
+Evidence is under `.cache/physical-tests/` in the `20261129-ten-direct-*`
+batch, with separate initial and continuation logs.

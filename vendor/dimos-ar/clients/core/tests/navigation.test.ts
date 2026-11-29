@@ -38,14 +38,14 @@ function grant(session: ARModuleSession, transport: FakeTransport): void {
     targets: [],
     motion_busy: false,
     following_tail: null,
-    type: "interaction_state", shared_frame_id: "fixture-map", epoch: "epoch", revision: 0, mode: "manual", authority: null, target: null, preview: null, active_goal: null }) + "\n");
+    type: "interaction_state", spatial_authority: null, shared_frame_id: "fixture-map", epoch: "epoch", revision: 0, mode: "manual", authority: null, target: null, preview: null, active_goal: null }) + "\n");
   session.collaboration.begin("live", "test");
   const request = JSON.parse(transport.texts[transport.texts.length - 1]);
   session.onTransportText(JSON.stringify({
     targets: [],
     motion_busy: false,
     following_tail: null,
-    type: "interaction_state", shared_frame_id: "fixture-map", epoch: "epoch", revision: 1, mode: "manual", target: null, preview: null, active_goal: null,
+    type: "interaction_state", spatial_authority: null, shared_frame_id: "fixture-map", epoch: "epoch", revision: 1, mode: "manual", target: null, preview: null, active_goal: null,
     authority: { client_id: "c3f1a9", source_id: "test", acquisition_id: request.acquisition_id, lease_id: "lease", kind: "live", held: true, expires_at: 1, sequence: -1 } }) + "\n");
   session.onTransportText(JSON.stringify({ type: "interaction_result", request_id: request.request_id, epoch: "epoch", revision: 1, status: "accepted", code: "acquired", lease_id: "lease" }) + "\n");
 }

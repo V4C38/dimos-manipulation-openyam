@@ -365,7 +365,6 @@ export class DimOSWebXRClient {
     try {
       this.navigation.cancelDrag();
       this.session.requestEstop();
-      this.spatial.suspend();
       this.stopFeedbackRemaining = 0.35;
       this.notifications.show({ text: "Emergency stop requested", tone: "danger", glyph: "stop", priority: 100 });
     } catch {

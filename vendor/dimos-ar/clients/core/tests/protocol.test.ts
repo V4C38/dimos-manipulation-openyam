@@ -721,7 +721,7 @@ it("preserves the validated finishing tail in native and shared interaction snap
   const shared = {
     targets: [],
     motion_busy: false,
-    type: "interaction_state", shared_frame_id: "fixture-map", epoch: "robot", revision: 5, mode: "manual",
+    type: "interaction_state", spatial_authority: null, shared_frame_id: "fixture-map", epoch: "robot", revision: 5, mode: "manual",
     authority: null, target: null, preview: null, active_goal: null, following_tail: tail };
   for (const snapshot of [native, shared]) {
     expect((decodeOutbound(JSON.stringify(snapshot)) as any).following_tail).toEqual(tail);
@@ -730,6 +730,19 @@ it("preserves the validated finishing tail in native and shared interaction snap
       expect(() => decodeOutbound(JSON.stringify({...snapshot, following_tail: {...tail, ...invalid}}))).toThrow();
     }
   }
+});
+
+it("decodes independent motion and spatial leases and rejects cross-domain kinds", () => {
+  const lease = {client_id: "client", source_id: "source", acquisition_id: "grab",
+    lease_id: "arm", kind: "manipulation_following", group_id: "manipulator", held: true,
+    expires_at: 10, sequence: 0};
+  const {group_id: group, ...shared} = lease;
+  const spatial = {...shared, lease_id: "spatial", kind: "object_placement", object_id: "apple"};
+  const message = {type: "interaction_state", epoch: "epoch", revision: 2, mode: "manual",
+    authority: lease, spatial_authority: spatial, motion_busy: true, targets: [], following_tail: null};
+  expect(decodeOutbound(JSON.stringify(message))).toMatchObject({authority: lease, spatial_authority: spatial});
+  expect(() => decodeOutbound(JSON.stringify({...message, authority: spatial}))).toThrow(/kind/);
+  expect(() => decodeOutbound(JSON.stringify({...message, spatial_authority: lease}))).toThrow(/kind/);
 });
 
 it("validates revision-bound observational arm evaluations", () => {

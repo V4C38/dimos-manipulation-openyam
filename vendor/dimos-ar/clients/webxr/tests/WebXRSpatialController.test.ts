@@ -64,6 +64,11 @@ describe("WebXR staged boxes", () => {
     expect(port.execute).not.toHaveBeenCalled();
     controller.begin(place, [0, 0, 0], [0, 0, 0, 1]);
     expect(port.execute).toHaveBeenCalledOnce();
+    port.canPlaceAction.mockReturnValue(false);
+    frame();
+    expect(controller.canInteract(place)).toBe(true);
+    controller.begin(place, [0, 0, 0], [0, 0, 0, 1]);
+    expect(port.execute).toHaveBeenCalledTimes(2);
     expect(port.pickup).not.toHaveBeenCalled();
     controller.dispose();
   });
@@ -141,9 +146,11 @@ describe("WebXR staged boxes", () => {
     port.canPlaceAction.mockReturnValue(false);
     frame(3);
     expect(menu.visible).toBe(true);
-    expect(preview.userData.interactionEnabled).toBe(false);
-    expect(controller.canInteract(preview)).toBe(false);
+    expect(preview.userData.interactionEnabled).toBe(true);
+    expect(controller.canInteract(preview)).toBe(true);
     expect(controller.canInteract(preview, true)).toBe(true);
+    controller.begin(preview, [0, 0, 0], [0, 0, 0, 1]);
+    expect(port.previewPlacement).toHaveBeenCalledOnce();
     expect(controller.canInteract(source)).toBe(true);
     expect(controller.begin(source, [0, 0, 0], [0, 0, 0, 1])).toBe(false);
     expect(port.resetPlacement).toHaveBeenCalledOnce();

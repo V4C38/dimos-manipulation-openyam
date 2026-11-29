@@ -8,7 +8,7 @@ function fixture() {
   const session = new ARModuleSession({ transport, clock, clientTrackingOriginStore: createTrackingOriginStore() });
   session.start(); session.onTransportOpen();
   session.onTransportText(JSON.stringify(helloAt(0)) + "\n" + JSON.stringify(stateFrame()) + "\n"); session.tick();
-  const base: InteractionState = { type: "interaction_state", shared_frame_id: "fixture-map", epoch: "robot", revision: 0, mode: "manual",
+  const base: InteractionState = { type: "interaction_state", spatial_authority: null, shared_frame_id: "fixture-map", epoch: "robot", revision: 0, mode: "manual",
     authority: null, targets: [], following_tail: null, motion_busy: false, preview: null, active_goal: null };
   const send = (value: object) => { session.onTransportText(JSON.stringify(value) + "\n"); session.tick(); };
   const ref = (id: string) => ({ epoch: "fixture-epoch", id, revision: id });

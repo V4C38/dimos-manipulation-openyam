@@ -132,3 +132,53 @@ def test_cancel_and_disconnect_never_stage():
                 InteractionRequest("cancel", "cancel", coordinator.epoch, lease_id=grant.lease_id),
             )
         assert coordinator.staged_object("cup", 1, "a", coordinator.epoch) is None
+
+
+def test_spatial_edit_does_not_change_robot_lease_or_preview():
+    coordinator = owner()
+    arm = coordinator.handle(
+        "b",
+        InteractionRequest(
+            "arm", "acquire", coordinator.epoch, kind="manipulation_planning",
+            group_id="manipulator", position=(0.1, 0.0, 0.2),
+            orientation=(0.0, 0.0, 0.0, 1.0),
+        ),
+    )
+    assert arm.status == "accepted"
+    robot_target = coordinator.target
+    coordinator.set_agent_busy(True)
+    staged = stage(coordinator)
+    assert coordinator.target == robot_target
+    assert coordinator.authority.lease_id == arm.lease_id
+    assert coordinator.snapshot()["spatial_authority"] is None
+    blocked = coordinator.admit_object_target(
+        "cup", staged.revision, "a", coordinator.epoch,
+        lambda _: {"status": "accepted", "task_id": "unsafe"},
+    )
+    assert blocked["status"] == "busy"
+
+
+def test_robot_stop_keeps_spatial_edit_and_rejects_competing_editor():
+    coordinator = owner()
+    epoch = coordinator.epoch
+    grant = coordinator.handle(
+        "a",
+        InteractionRequest(
+            "grab", "acquire", epoch, kind="object_placement", object_id="cup",
+            position=(0.1, 0.0, 0.2), orientation=(0.0, 0.0, 0.0, 1.0),
+        ),
+    )
+    assert grant.status == "accepted"
+    coordinator.stop()
+    coordinator.request_manipulation_stop()
+    assert coordinator.snapshot()["spatial_authority"]["lease_id"] == grant.lease_id
+    assert coordinator.handle(
+        "b", InteractionRequest("competing", "acquire", epoch,
+                                kind="object_placement", object_id="cup"),
+    ).status == "busy"
+    assert coordinator.handle(
+        "a", InteractionRequest("release", "release", epoch,
+                                lease_id=grant.lease_id, sequence=1),
+    ).status == "accepted"
+    assert coordinator.target_for("object", "cup").phase == "staged"
+    assert coordinator.motion_busy

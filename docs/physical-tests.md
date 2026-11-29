@@ -71,10 +71,10 @@ failed or interrupted run. Record the shutdown in the summary.
 ## WebXR placement batch runner
 
 The runner opens the WebXR app in Chromium with an emulated headset and live
-camera input. Its automatic sequence is suitable for diagnostics. It verifies
-home and restarts attempts from detection. For the procedure above, use an
-operator in the actual WebXR client or automation that implements
-operation-level retries and checked reset.
+camera input. It uses the WebXR Reset control when verified home feedback is
+unavailable and the current state admits checked reset. It retries Place
+from the existing staged box while its source and target revisions remain
+valid. When prerequisites change, it obtains a fresh detection and restages.
 
 Prepare a local JSON configuration with the following fields.
 
@@ -85,8 +85,10 @@ Prepare a local JSON configuration with the following fields.
 | `live_color_file`, `camera_pose_file` | Live camera JSON and calibrated pose JSON |
 | `group`, `home_joints` | Manipulator group and reset joint values by joint name in radians |
 | `attempts` | One entry per requested run with unique `id`, object-label regex `target`, and XYZ `shift_m` |
+| `attempts[].initial_try` | Optional next try number when resuming an interrupted iteration after verifying it is safe to continue |
 | `attempts[].authorization` | `{"mode":"workspace","min_m":[...],"max_m":[...]}` for checked XYZ bounds |
 | `attempts[].alternatives` | Optional array of additional `shift_m` and `authorization` pairs with checked workspace bounds |
+| `attempts[].preferred_destination_m` | Optional XYZ point used to rank the checked 10 cm destinations by distance |
 
 File paths are relative to the configuration. Keep bench-specific settings in
 the local configuration. Run with the project's Node version and the WebXR
@@ -102,8 +104,18 @@ stage events. Its atomic `summary.json` records task IDs, outcomes, home
 feedback, and interruptions. Report completed iterations in the run summary
 and retain motion-bearing attempt counts as diagnostics.
 Workspace alternatives take the first configured 10 cm shift that keeps the
-fresh detection and destination inside checked bounds. Press Place directly.
-Score resting position from the recorded RGB-D evidence after the batch.
+fresh detection and destination inside checked bounds, or the valid shift
+closest to the optional preferred destination. Use a region that can
+accommodate both directions. After a loaded-path planning failure without
+arm motion, prefer a different checked destination on the next try when
+one is available. Press Place directly. Native motion starts
+when its checked plan is admitted and the executed preview runs alongside it.
+An explicit advisory Preview sends no motion.
+After Place reports completion, measure the resting object with a fresh scan
+and save the synchronized RGB-D evidence for replay. Score placement against
+the 10 mm horizontal criterion. If a measured miss leaves the object within
+30 mm of the original destination and inside the checked workspace, use an
+available retry to place it at that same destination.
 Stop the blueprint and turn off the motors when the runner exits.
 
 Generate a compact batch report from the saved backend and control logs.

@@ -81,7 +81,7 @@ export function stateFrame(): State { return {
 /** Fixture server publication: navigation domain facts ride one revisioned snapshot. */
 export function navigationSnapshot(current: import("../../src/ClientContracts").InteractionState | null,
   goal: import("../../src/ClientContracts").NavGoal) {
-  const state = current ?? { type: "interaction_state" as const, shared_frame_id: "fixture-map", epoch: "fixture-navigation", revision: 0,
+  const state = current ?? { type: "interaction_state" as const, spatial_authority: null, shared_frame_id: "fixture-map", epoch: "fixture-navigation", revision: 0,
     mode: "manual" as const, authority: null, targets: [], motion_busy: false, following_tail: null,
     preview: null, active_goal: null };
   return { ...state, shared_frame_id: "fixture-map", revision: state.revision + 1, [goal.preview ? "preview" : "active_goal"]: goal };

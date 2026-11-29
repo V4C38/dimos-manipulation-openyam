@@ -65,7 +65,7 @@ function pythonLidar(ts: number, points: [number, number, number][]): Uint8Array
 describe("session handshake", () => {
   it("sends Resume for the current canonical stop even while readiness is stale", () => {
     const { session, transport } = makeSession(); handshake(session, transport);
-    session.onTransportText(JSON.stringify({ type: "interaction_state", shared_frame_id: "fixture-map", epoch: "source", revision: 1,
+    session.onTransportText(JSON.stringify({ type: "interaction_state", spatial_authority: null, shared_frame_id: "fixture-map", epoch: "source", revision: 1,
       mode: "manual", authority: null, target: null, targets: [], preview: null, active_goal: null,
       following_tail: null, motion_busy: false }) + "\n");
     session.onTransportText(JSON.stringify({ ...STATE, safety: { stopped: true, can_resume: true, stop_id: "stop-a" } }) + "\n"); session.tick();
@@ -152,7 +152,7 @@ describe("session facts and tracking origin", () => {
       targets: [],
       motion_busy: false,
       following_tail: null,
-      type: "interaction_state", shared_frame_id: "fixture-map", epoch: "robot", revision: 1, mode: "manual", authority: null, target: null,
+      type: "interaction_state", spatial_authority: null, shared_frame_id: "fixture-map", epoch: "robot", revision: 1, mode: "manual", authority: null, target: null,
       active_goal: { type: "nav_goal", pose: [2,0,0,0], path_poses: [], ts: 1 },
       preview: { type: "nav_goal", preview: true, pose: [2,0,0,0], path_poses: [[0,0,0,0],[2,0,0,0]], ts: 1 } };
     session.onTransportText(JSON.stringify(interaction) + "\n"); session.tick();
@@ -566,7 +566,7 @@ describe("bulk isolation and capture replacement", () => {
       targets: [],
       motion_busy: false,
       following_tail: null,
-      type: "interaction_state", shared_frame_id: "fixture-map", epoch: "robot", revision: 1, mode: "manual",
+      type: "interaction_state", spatial_authority: null, shared_frame_id: "fixture-map", epoch: "robot", revision: 1, mode: "manual",
       authority: null, target: null, preview: null, active_goal: { ...goal, path_poses: [] } }) + "\n"); session.tick();
     session.onTransportText(JSON.stringify(navigationSnapshot(session.view().interaction ?? null, goal)) + "\n"); session.tick();
     expect(session.view().nav_goal).toMatchObject({ pose: [3, 0, 0, 0], path_poses: [] });
@@ -610,7 +610,7 @@ describe("deferred asset state ordering", () => {
   const interaction = (revision: number, epoch = "robot") => ({
     motion_busy: false,
     following_tail: null,
-    type: "interaction_state", shared_frame_id: "fixture-map", epoch, revision,
+    type: "interaction_state", spatial_authority: null, shared_frame_id: "fixture-map", epoch, revision,
     mode: "manual", authority: null, target: null, targets: [], preview: null, active_goal: null });
   const wire = (session: ARModuleSession, value: object) => session.onTransportText(JSON.stringify(value) + "\n");
   const finishRoute = (transport: FakeTransport) => {
@@ -784,7 +784,7 @@ it("exposes navigation facts through the canonical interaction snapshot", () => 
     targets: [],
     motion_busy: false,
     following_tail: null,
-    type: "interaction_state", shared_frame_id: "fixture-map", epoch: "robot", revision: 1, mode: "manual",
+    type: "interaction_state", spatial_authority: null, shared_frame_id: "fixture-map", epoch: "robot", revision: 1, mode: "manual",
     authority: null, target: null, active_goal: null, preview: null };
   session.onTransportText(JSON.stringify(interaction) + "\n"); session.tick();
   const active = { type: "nav_goal", pose: [2, 0, 0, 0], path_poses: [[0, 0, 0, 0], [2, 0, 0, 0]], ts: 1 };

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import json
 import logging
 import threading
 import time
 from typing import Any, Protocol
+from uuid import uuid4
 
 from pydantic import Field
 
@@ -21,7 +23,6 @@ from dimos.protocol.rpc.rpc_utils import RemoteError
 from dimos.spec.utils import Spec
 from openyam_coordinator_agentic.manipulation_intent import (
     AcceptedIntent,
-    ExactPlanPreview,
     HeldObject,
     IntentLedger,
     PreviewIdentity,
@@ -67,8 +68,6 @@ class TaskWorkflowSpec(Spec, Protocol):
 
 class ManipulationIntentConfig(ModuleConfig):
     task_lease_s: float = Field(default=5.0, gt=0)
-    preview_duration_s: float = Field(default=0.15, gt=0)
-    preview_timeout_s: float = Field(default=5.0, gt=0)
 
 
 class ManipulationIntentModule(Module):
@@ -84,9 +83,7 @@ class ManipulationIntentModule(Module):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.ledger = IntentLedger()
-        self.preview = ExactPlanPreview(
-            duration_s=self.config.preview_duration_s, timeout_s=self.config.preview_timeout_s
-        )
+        self._presentation = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openyam-presentation")
         self._gateways: dict[str, TaskManipulationGateway] = {}
         self._held: HeldObject | None = None
         self._held_revision = 0
@@ -215,27 +212,6 @@ class ManipulationIntentModule(Module):
         self._task_workflow.prepare_pickup_preview_geometry(object_id, observation_revision)
 
     @rpc
-    def ar_motion_preview_receipt(
-        self,
-        identity: dict[str, Any],
-        completed: bool,
-        active_localized_xr: bool,
-        complete_bulk: bool,
-        frame_loop_running: bool,
-    ) -> bool:
-        try:
-            key = PreviewIdentity(**identity)
-        except (TypeError, ValueError):
-            return False
-        return self.preview.receipt(
-            key,
-            completed=completed,
-            active_localized_xr=active_localized_xr,
-            complete_bulk=complete_bulk,
-            frame_loop_running=frame_loop_running,
-        )
-
-    @rpc
     def ar_spatial_stop(self, reason: str, actor_session: str | None = None) -> None:
         pending = {p.task_id for p in self.ledger.snapshot() if p.outcome is None}
         with self._lock:
@@ -254,7 +230,6 @@ class ManipulationIntentModule(Module):
 
     def _retire_spatial_gateway(self, gateway: TaskManipulationGateway, reason: str) -> None:
         task_id = gateway.context.task_id
-        self.preview.cancel_task(task_id)
         retirement_uncertain = False
         try:
             gateway.retire()
@@ -423,63 +398,54 @@ class ManipulationIntentModule(Module):
 
     @rpc
     def ar_present_retained_plan(
-        self, task_id: str, plan: dict[str, Any], references: dict[str, Any] | None = None
-    ) -> bool:
-        intent = self.ledger.resolve(task_id)
-        gateway = self._gateways[task_id]
-        from uuid import uuid4
+        self, task_id: str, operation_id: str, plan: dict[str, Any],
+    ) -> None:
+        if self.ledger.progress(task_id, "executing") is not None:
+            self._presentation.submit(self._emit_snapshot)
+        self._presentation.submit(self._publish_admitted_preview, task_id, operation_id, plan)
 
-        if references is None:
-            keys = ("scene_revision", "attachment_revision", "model_signature")
-            references = (
-                {key: plan[key] for key in keys}
-                if all(key in plan for key in keys)
-                else self._task_runtime.ar_task_read(gateway.context, "plan_context", {})
+    @rpc
+    def ar_record_retained_arrival(self, task_id: str, operation_id: str) -> None:
+        """Publish only completion of the checked native operation."""
+        if self.ledger.progress(task_id, "executing", arrived_operation_id=operation_id) is not None:
+            self._presentation.submit(self._emit_snapshot)
+
+    def _publish_admitted_preview(
+        self, task_id: str, operation_id: str, plan: dict[str, Any],
+    ) -> None:
+        gateway = self._gateways[task_id]
+        if not gateway.current():
+            return
+        try:
+            intent = self.ledger.resolve(task_id)
+            actor = self._spatial_presenter.ar_spatial_actor_context(intent.actor_session)
+            if not (actor["active_localized_xr"] and actor["complete_bulk"] and gateway.current()):
+                return
+            duration = float(plan["trajectory"][-1]["time"])
+            if duration <= 0:
+                return
+            identity = PreviewIdentity(
+                preview_id=uuid4().hex,
+                plan_id=plan["plan_id"],
+                task_id=task_id,
+                task_generation=intent.task_generation,
+                target_revision=intent.target_revision,
+                scene_revision=plan["scene_revision"],
+                attachment_revision=plan["attachment_revision"],
+                model_signature=plan["model_signature"],
+                actor_session=intent.actor_session,
+                connection_id=actor["connection_id"],
+                bulk_epoch=actor["bulk_epoch"],
+                operation_id=operation_id,
             )
-        else:
-            references = dict(references)
-        references.update(self._spatial_presenter.ar_spatial_actor_context(intent.actor_session))
-        identity = PreviewIdentity(
-            preview_id=uuid4().hex,
-            plan_id=plan["plan_id"],
-            task_id=task_id,
-            task_generation=intent.task_generation,
-            target_revision=intent.target_revision,
-            scene_revision=references["scene_revision"],
-            attachment_revision=references["attachment_revision"],
-            model_signature=references["model_signature"],
-            actor_session=intent.actor_session,
-            connection_id=references["connection_id"],
-            bulk_epoch=references["bulk_epoch"],
-        )
-        # Internal trajectory receipts are part of Execute. Keep the task in
-        # planning until its first dispatch, then executing between segments.
-        started = time.monotonic()
-        accepted = self.preview.present(
-            identity,
-            plan,
-            lambda key, trajectory, duration: self._spatial_presenter.ar_present_motion_preview(
-                asdict(key), trajectory, duration
-            ),
-            gateway.current,
-        )
-        logger.info(
-            "Retained plan presentation %s for task %s, plan %s (%.3f s)",
-            "completed" if accepted else "failed",
-            task_id,
-            identity.plan_id,
-            time.monotonic() - started,
-        )
-        if accepted:
-            # The task can retire between acknowledgement and dispatch. Native
-            # admission still checks the reservation immediately before motion.
-            try:
-                changed = self.ledger.progress(task_id, "executing")
-            except RuntimeError:
-                return False
-            if changed is not None:
-                self._emit_snapshot()
-        return accepted
+            self._spatial_presenter.ar_present_motion_preview(asdict(identity), plan, duration)
+        except Exception:
+            logger.warning("Could not present admitted arm operation %s", operation_id, exc_info=True)
+
+    @rpc
+    def stop(self) -> None:
+        self._presentation.shutdown(wait=False, cancel_futures=True)
+        super().stop()
 
     @skill(uses=[CAP_MOVEMENT])
     def execute_manipulation_task(self, task_id: str) -> SkillResult:

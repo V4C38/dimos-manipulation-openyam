@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict
 from functools import partial
 import logging
 import threading
@@ -53,14 +52,6 @@ class ARSpatialIntentSpec(Spec, Protocol):  # type: ignore[misc]
         self, staged: dict[str, Any], admission: dict[str, Any],
     ) -> dict[str, Any]: ...
     def ar_spatial_prepare_pickup_preview(self, object_id: str, observation_revision: int) -> None: ...
-    def ar_motion_preview_receipt(
-        self,
-        identity: dict[str, Any],
-        completed: bool,
-        active_localized_xr: bool,
-        complete_bulk: bool,
-        frame_loop_running: bool,
-    ) -> bool: ...
     def ar_spatial_stop(self, reason: str, actor_session: str | None = None) -> None: ...
     def ar_spatial_quiescent(self) -> bool: ...
     def ar_spatial_resolve_stopped_motion(self) -> None: ...
@@ -474,6 +465,10 @@ class SpatialIntentBridge:
             elif request.action in ("execute", "pickup") and self._safety.stopped:
                 result = {"status": "rejected", "reason": "Arm is stopped"}
             elif not self._interaction_controller.arm_quiescent:
+                # Drop obsolete advisory work for this actor even when a
+                # native operation prevents admitting the new request.
+                self._cancel_advisory_preview(client_id)
+                self._invalidate_placement_preparation(client_id)
                 result = {"status": "busy", "reason": self._spatial_busy_reason()}
             else:
 
@@ -741,39 +736,6 @@ class SpatialIntentBridge:
             result = {"status": "rejected", "reason": detail}
         self._send_spatial_intent_result(request, client_id, result)
 
-    def _on_motion_preview_receipt(self, receipt: Any, client_id: str) -> None:
-        identity = self._spatial_previews.get(receipt.preview_id)
-        if identity is None or self._spatial_intent is None:
-            return
-        actor = self.ar_spatial_actor_context(client_id)
-        if (
-            identity["actor_session"] != client_id
-            or identity["connection_id"] != actor["connection_id"]
-            or identity["bulk_epoch"] != actor["bulk_epoch"]
-        ):
-            return
-        fields = asdict(receipt)
-        if any(
-            fields.get(key) != value
-            for key, value in identity.items()
-            if key not in {"actor_session", "connection_id"}
-        ):
-            return
-        received_at = time.monotonic()
-        accepted = self._spatial_intent.ar_motion_preview_receipt(
-            identity,
-            receipt.status == "completed",
-            actor["active_localized_xr"],
-            actor["complete_bulk"],
-            actor["active_localized_xr"],
-        )
-        if accepted:
-            self._spatial_previews.pop(receipt.preview_id, None)
-            logger.info(
-                "Retained preview receipt accepted preview=%s plan=%s rpc_ms=%.2f",
-                receipt.preview_id, receipt.plan_id, 1000 * (time.monotonic() - received_at),
-            )
-
     @rpc  # type: ignore[untyped-decorator]
     def ar_present_motion_preview(
         self, identity: dict[str, Any], trajectory: Any, duration_s: float
@@ -781,17 +743,28 @@ class SpatialIntentBridge:
         actor = self.ar_spatial_actor_context(identity["actor_session"])
         if (
             not actor["active_localized_xr"]
+            or not actor["complete_bulk"]
             or actor["connection_id"] != identity["connection_id"]
             or actor["bulk_epoch"] != identity["bulk_epoch"]
         ):
             raise ValueError("preview actor connection is no longer active")
-        self._spatial_previews[identity["preview_id"]] = dict(identity)
+        with self._spatial_scene_lock:
+            task = self._spatial_tasks.get(identity["task_id"], {})
+            if task.get("outcome") is not None or (
+                task.get("arrived_operation_id") == identity["operation_id"]
+            ):
+                return
+            self._spatial_previews = {
+                key: preview for key, preview in self._spatial_previews.items()
+                if preview["task_id"] != identity["task_id"]
+            }
+            self._spatial_previews[identity["preview_id"]] = dict(identity)
         self._schedule_spatial(
             {
                 "type": "motion_preview",
                 **identity,
                 "duration_s": duration_s,
-                "deadline_ts": time.time() + 5.0,
+                "deadline_ts": time.time() + 2 * duration_s + 5.0,
                 "trajectory": trajectory,
             },
             identity["actor_session"],
@@ -903,6 +876,7 @@ class SpatialIntentBridge:
                     self._schedule_spatial({
                         "type": "spatial_held_object", "held_object": held, "revision": incoming
                     })
+        updates: list[dict[str, Any]] = []
         for progress in task.get("tasks", [task]):
             if isinstance(progress.get("reason"), str):
                 progress = {**progress, "reason": _short_spatial_reason(progress["reason"])}
@@ -911,15 +885,25 @@ class SpatialIntentBridge:
                 if previous is not None and progress["revision"] <= previous["revision"]:
                     continue
                 self._spatial_tasks[progress["task_id"]] = dict(progress)
-                if progress.get("outcome") is not None:
+                terminal = progress.get("outcome") is not None
+                if terminal:
                     self._spatial_task_owners.pop(progress["task_id"], None)
-            self._schedule_spatial({"type": "spatial_task", **progress})
+                arrived = progress.get("arrived_operation_id")
+                if terminal or arrived is not None:
+                    self._spatial_previews = {
+                        key: preview for key, preview in self._spatial_previews.items()
+                        if preview["task_id"] != progress["task_id"]
+                        or (not terminal and preview["operation_id"] != arrived)
+                    }
+            updates.append({"type": "spatial_task", **progress})
 
-        def update_busy() -> None:
+        def publish() -> None:
             self._update_spatial_agent_busy()
             self._broadcast_interaction()
+            for update in updates:
+                self._schedule_spatial(update)
 
-        self._loop.call_soon_threadsafe(update_busy)
+        self._loop.call_soon_threadsafe(publish)
 
     def _update_spatial_agent_busy(self) -> None:
         """Union native agent turns, pending handoff and reserved spatial tasks."""

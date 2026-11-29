@@ -70,7 +70,7 @@ it("both peers retain the creation frame in route metadata and asset identity", 
     driver.text({ type: "bulk_hello_request" });
     const references: string[] = [];
     for (const shared_frame_id of ["session-map", "vps-map"]) {
-      driver.send({ type: "interaction_state", shared_frame_id, active_goal: {
+      driver.send({ type: "interaction_state", spatial_authority: null, shared_frame_id, active_goal: {
         type: "nav_goal", shared_frame_id, pose: [1, 2, 0, 0], ts: 1,
         path_poses: [[0, 0, 0, 0], [1, 2, 0, 0]] } });
       const control = driver.controls.at(-1)!.active_goal;

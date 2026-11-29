@@ -697,7 +697,7 @@ export class WebXRInputController {
     if (!this.gestures.observePress(this.navigationSourceId(event.target), true)) return;
     const hit = this.interaction.hit(event.target);
     if (this.mainMenu?.isEmergencyTarget(hit?.object) || hit?.object.userData.manipulationAction === "estop") {
-      this.clearInput("stop");
+      if (!this.gestures.spatialHold) this.clearInput("stop");
       this.client.emergencyStop();
       return;
     }
@@ -719,9 +719,8 @@ export class WebXRInputController {
       return;
     }
     if (hit.object.userData.manipulationAction === "stop") {
-      this.clearInput("stop");
+      if (!this.gestures.spatialHold) this.clearInput("stop");
       this.client.manipulation.action("stop");
-      this.client.spatial?.suspend();
       return;
     }
     if (hit.object.userData.manipulationAction === "gripper" && this.gestures.manipulationHold &&

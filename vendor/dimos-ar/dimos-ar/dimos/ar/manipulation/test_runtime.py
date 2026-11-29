@@ -1654,3 +1654,21 @@ def test_blocked_gripper_acknowledgement_cannot_publish_uncommitted_lifecycle_pr
     assert module.operation.id == "successor"
     assert module.operation.published_phase == "motion"
     assert module.operation.outcome is None
+
+
+@pytest.mark.parametrize("reason", ["superseded", "expired"])
+def test_editing_retirement_cannot_invalidate_a_robot_owned_reset(monkeypatch, reason):
+    module, observed, clock = zero_fixture(monkeypatch, position=0.3, duration=0.3)
+    step = time.sleep
+
+    def settle(dt):
+        if clock[0] == 1.0:
+            module.revoke_authority("epoch", "editing-lease", 10, reason)
+            observed.joints.position = [0.0]
+        step(dt)
+
+    monkeypatch.setattr(time, "sleep", settle)
+    assert command(module, "reset_joints")["status"] == "completed"
+    assert module.session.owner is None
+    assert not module.session.stopped
+    module.adapter.execute.assert_called_once()

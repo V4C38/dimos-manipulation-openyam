@@ -50,7 +50,24 @@ it("preloads the arm and shows a filled moving ghost once a trajectory is sample
 
     renderer.apply(state, { slide: .2 }, origin, 1.1);
     expect(tool.position.distanceTo(start)).toBeCloseTo(.2);
-    renderer.apply(state, { slide: .2 }, null, 1.2);
+    const executing: ManipulationState = {
+      ...state, execution: "executing",
+      groups: [{id: "arm", joint_names: ["slide"], base_frame: "base", tip_frame: "tool",
+        has_gripper: false, following: false}],
+      observations: {arm: {joints: {slide: .2}, measured_at: 1.1, pose: null, gripper: null}},
+    };
+    renderer.apply(executing, { slide: .24 }, origin, 1.2, true);
+    const base = renderer.object.getObjectByName("base") as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+    expect(base.material.uniforms.uOpacity.value).toBe(0);
+    expect(tool.material.uniforms.uOpacity.value).toBeGreaterThan(0);
+    expect(tool.material.uniforms.uOpacity.value).toBeLessThan(1);
+    expect(outline.material.uniforms.uOpacity.value).toBe(tool.material.uniforms.uOpacity.value);
+    renderer.apply(executing, { slide: .35 }, origin, 1.3, true);
+    expect(tool.material.uniforms.uOpacity.value).toBe(1);
+    renderer.apply(executing, { slide: .2 }, origin, 1.4, true);
+    expect(tool.material.uniforms.uOpacity.value).toBe(0);
+
+    renderer.apply(state, { slide: .2 }, null, 1.5);
     expect(renderer.object.visible).toBe(false);
     expect(renderer.ready).toBe(false);
   } finally {

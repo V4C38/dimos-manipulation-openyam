@@ -503,6 +503,7 @@ export interface InteractionAuthority {
 export interface InteractionState {
   type: "interaction_state"; epoch: string; revision: number; mode: "manual" | "agent";
   authority: InteractionAuthority | null;
+  spatial_authority: InteractionAuthority | null;
   targets: InteractionTarget[];
   following_tail: import("./manipulation/ManipulationTypes").FollowingTail | null;
   motion_busy: boolean;

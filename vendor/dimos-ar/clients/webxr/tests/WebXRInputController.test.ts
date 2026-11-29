@@ -70,8 +70,25 @@ it("lets Stop interrupt a different hand capture before dispatching the stop act
   expect(f.controller.gestures.owner).toBeNull();
   expect(f.client.manipulation.interrupt).not.toHaveBeenCalled();
   expect(f.client.manipulation.action).toHaveBeenCalledWith("stop");
-  expect(f.client.spatial.suspend).toHaveBeenCalledOnce();
+  expect(f.client.spatial.suspend).not.toHaveBeenCalled();
   expect(f.client.emergencyStop).not.toHaveBeenCalled();
+  f.controller.dispose();
+});
+
+it("dispatches arm Stop without cancelling the other hand’s box drag", () => {
+  const f = fixture();
+  const owner = new THREE.Group(), other = new THREE.Group();
+  const stop = new THREE.Mesh();
+  stop.userData.manipulationAction = "stop";
+  f.controller.gestures.authorize(owner, {});
+  f.controller.gestures.begin({kind: "spatial", source: owner} as never);
+  f.internal.mainMenu.isEmergencyTarget = () => false;
+  f.internal.canInteract = () => true;
+  f.internal.interaction.hit.mockReturnValue({object: stop, point: new THREE.Vector3()});
+  f.controller.onSelectStart({target: other});
+  expect(f.controller.gestures.spatialHold).toBe(owner);
+  expect(f.client.manipulation.action).toHaveBeenCalledWith("stop");
+  expect(f.client.spatial.suspend).not.toHaveBeenCalled();
   f.controller.dispose();
 });
 

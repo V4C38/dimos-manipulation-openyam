@@ -8,10 +8,8 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from openyam_coordinator_agentic.manipulation_intent import (
-    ExactPlanPreview,
     HeldObject,
     IntentLedger,
-    PreviewIdentity,
     PublicationNotStarted,
     StagedTarget,
     rigid_matrix,
@@ -147,50 +145,16 @@ def test_full_pose_payload_composition_and_frozen_intent():
         rigid_matrix(np.diag([2, 2, 2, 1]))
 
 
-def identity():
-    return PreviewIdentity(
-        "preview", "plan", "task", 4, 2, 8, 3, "model", "actor", "connection", "bulk"
-    )
 
-
-def test_receipt_requires_exact_actor_epoch_and_running_xr():
-    preview = ExactPlanPreview(duration_s=0.01, timeout_s=0.5)
-    key = identity()
-    observed = []
-
-    def publish(actual, trajectory, duration):
-        flags = dict(
-            completed=True, active_localized_xr=True, complete_bulk=True, frame_loop_running=True
-        )
-        observed.append(preview.receipt(replace(actual, connection_id="reconnected"), **flags))
-        observed.append(preview.receipt(actual, **(flags | {"frame_loop_running": False})))
-        observed.append(preview.receipt(actual, **(flags | {"complete_bulk": False})))
-        observed.append(preview.receipt(actual, **flags))
-
-    assert preview.present(key, [1, 2], publish, lambda: True)
-    assert observed == [False, False, False, True]
-    assert not preview.receipt(
-        key, completed=True, active_localized_xr=True, complete_bulk=True, frame_loop_running=True
-    )
-
-
-def test_stop_during_preview_does_not_wait_for_deadline():
-    preview = ExactPlanPreview(duration_s=0.01, timeout_s=0.5)
-    assert not preview.present(
-        identity(), [1], lambda *_: preview.cancel_task("task"), lambda: True
-    )
-
-
-def test_preview_deadline_expires_without_dispatch_or_late_receipt():
-    preview = ExactPlanPreview(duration_s=0.001, timeout_s=0.01)
-    key = identity()
-    published = []
-    assert not preview.present(key, [1, 2], lambda *args: published.append(args), lambda: True)
-    assert len(published) == 1
-    assert not preview.receipt(
-        key,
-        completed=True,
-        active_localized_xr=True,
-        complete_bulk=True,
-        frame_loop_running=True,
-    )
+def test_arrival_advances_progress_once_per_native_operation():
+    ledger = IntentLedger()
+    accepted = admit(ledger)
+    task_id = accepted.task_id
+    assert task_id is not None
+    first = ledger.progress(task_id, "executing", arrived_operation_id="operation-1")
+    assert first is not None and first.arrived_operation_id == "operation-1"
+    assert ledger.progress(task_id, "executing", arrived_operation_id="operation-1") is None
+    second = ledger.progress(task_id, "executing", arrived_operation_id="operation-2")
+    assert second is not None
+    assert second.revision == first.revision + 1
+    assert second.phase == "executing" and second.arrived_operation_id == "operation-2"

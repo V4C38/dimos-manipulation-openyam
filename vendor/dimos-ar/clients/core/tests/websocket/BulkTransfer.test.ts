@@ -69,7 +69,7 @@ describe("paired v2 bulk records", () => {
       targets: [],
       motion_busy: false,
       following_tail: null,
-      type: "interaction_state", shared_frame_id: "fixture-map", authority: { client_id: "other" }, preview: { type: "nav_goal", preview: true, route_ref: f.ref }, active_goal: null };
+      type: "interaction_state", spatial_authority: null, shared_frame_id: "fixture-map", authority: { client_id: "other" }, preview: { type: "nav_goal", preview: true, route_ref: f.ref }, active_goal: null };
     const hydrated = f.bulk.hydrate(value);
     expect(hydrated.pending).toBe(true); expect(hydrated.value.authority).toEqual(value.authority); expect(hydrated.value.preview).toBeNull();
   });

@@ -198,19 +198,31 @@ class GripperGeometry:
             points = shell[np.all((shell >= low) & (shell <= high), axis=1)]
             if not len(points):
                 return None
-            rates = inward * pad[:, 1]
-            advance, withdraw = rates > 1e-8, rates < -1e-8
-            fixed = ~(advance | withdraw)
-            plane_errors = points @ pad[:, :3].T + pad[:, 3]
-            start = np.maximum(0, (plane_errors[:, advance] / rates[advance]).max(axis=1))
-            end = np.minimum(
-                jaw_travel, (plane_errors[:, withdraw] / rates[withdraw]).min(axis=1)
+            # A subset of hull planes can only remove impossible contacts.
+            # The complete hull still determines the actual travel.
+            broad = pad[::max(1, len(pad) // 32)]
+            _, possible = self._pad_contact_interval(points, broad, inward, jaw_travel)
+            if not np.any(possible):
+                return None
+            start, touches = self._pad_contact_interval(
+                points[possible], pad, inward, jaw_travel
             )
-            touches = (start <= end) & np.all(plane_errors[:, fixed] <= 0, axis=1)
             if not np.any(touches):
                 return None
             contacts.append(float(start[touches].min()))
         return margin, (contacts[0], contacts[1])
+
+    @staticmethod
+    def _pad_contact_interval(
+        points: np.ndarray, planes: np.ndarray, inward: int, jaw_travel: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        rates = inward * planes[:, 1]
+        advance, withdraw = rates > 1e-8, rates < -1e-8
+        fixed = ~(advance | withdraw)
+        errors = points @ planes[:, :3].T + planes[:, 3]
+        start = (errors[:, advance] / rates[advance]).max(axis=1, initial=0)
+        end = (errors[:, withdraw] / rates[withdraw]).min(axis=1, initial=jaw_travel)
+        return start, (start <= end) & np.all(errors[:, fixed] <= 0, axis=1)
 
     def obstruction(
         self,

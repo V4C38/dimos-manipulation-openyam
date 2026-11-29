@@ -28,6 +28,20 @@ describe("spatial host presentation", () => {
     renderer.dispose();
   });
 
+  it("keeps the admitted target after its observation disappears and while a new box is edited", () => {
+    const renderer = new SpatialObjectRenderer();
+    const placement = { ...box, position: [.4, .1, .4] as [number, number, number] };
+    renderer.apply([], null, origin, true, [], placement);
+    expect(renderer.draftCollider?.scale.toArray()).toEqual([.06, .08, .04]);
+    const edited = { ...placement, position: [.5, .2, .4] as [number, number, number] };
+    renderer.apply([], edited, origin, true, [], placement);
+    expect(renderer.object.children.filter(node => node instanceof THREE.Group && node.visible)).toHaveLength(2);
+    renderer.apply([], edited, origin, true);
+    expect(renderer.object.children.filter(node => node instanceof THREE.Group && node.visible)).toHaveLength(1);
+    expect(renderer.draftCollider?.parent?.position.toArray()).toEqual(clientTrackingToWebxrPoint(edited.position));
+    renderer.dispose();
+  });
+
   it("reveals the bottom outline first and reverses a clear if the same object returns", () => {
     const renderer = new SpatialObjectRenderer();
     const objects = [box];

@@ -13,7 +13,7 @@ export function immediateAuthority(options: {
   const state: InteractionState & { target: InteractionTarget | null } = {
     motion_busy: false,
     following_tail: null,
-    type: "interaction_state", epoch: "test-epoch", revision: 0,
+    type: "interaction_state", spatial_authority: null, epoch: "test-epoch", revision: 0,
     mode: "manual", authority: null, target: null, targets: [], preview: null, active_goal: null };
   let serial = 0;
   const collaboration = new CollaborationController({ ready: options.ready ?? (() => true),

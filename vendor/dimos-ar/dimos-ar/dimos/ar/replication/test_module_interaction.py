@@ -852,3 +852,38 @@ async def test_rebase_during_preview_asset_preparation_discards_old_geometry(reb
     await task
     assert owner.preview is None
     assert owner.epoch == epoch and owner.authority == authority
+
+
+def test_terminal_spatial_task_clears_busy_before_publishing_progress():
+    module = _module_with_localization([])
+    state = module._interaction_controller.state
+    state.set_agent_busy(True)
+    module._spatial_tasks["task"] = {"task_id": "task", "revision": 1, "outcome": None}
+    module._spatial_task_owners["task"] = "wearer"
+
+    events = []
+    module._loop = SimpleNamespace(call_soon_threadsafe=lambda callback: callback())
+    module._broadcast_interaction = lambda: events.append(("busy", state.agent_busy))
+    module._schedule_spatial = lambda payload: events.append(("task", payload["outcome"]))
+    module.ar_publish_spatial_task({"task_id": "task", "revision": 2, "outcome": "completed"})
+
+    assert events == [("busy", False), ("task", "completed")]
+    assert not module._has_spatial_task("wearer")
+
+
+def test_object_acquisition_during_arm_motion_never_supersedes_native_authority():
+    module = _module_with_localization([])
+    module._manipulation_service = Mock()
+    controller = module._interaction_controller
+    state = controller.state
+    state.connect("wearer")
+    state.begin_manipulation_motion("reset")
+    request = InteractionRequest(
+        "grab-cup", "acquire", state.epoch, kind="object_placement", object_id="cup",
+        position=(0.0, 0.0, 0.0), orientation=(0.0, 0.0, 0.0, 1.0),
+    )
+    controller.handle_request(request, "wearer")
+
+    assert state.spatial_authority is not None
+    assert state.manipulation_motion_pending("reset")
+    module._manipulation_service.revoke.assert_not_called()

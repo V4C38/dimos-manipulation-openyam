@@ -27,7 +27,7 @@ class Socket {
     targets: [],
     motion_busy: false,
     following_tail: null,
-    type: "interaction_state", epoch: "fixture-robot", revision: 0,
+    type: "interaction_state", spatial_authority: null, epoch: "fixture-robot", revision: 0,
     mode: "manual", authority: null, preview: null, active_goal: null };
   send(value: string | Uint8Array) {
     this.sent.push(value);
@@ -532,7 +532,7 @@ it("excludes the arm handle from ray picking while another client owns control",
     targets: [],
     motion_busy: false,
     following_tail: null,
-    type: "interaction_state", epoch: "fixture-robot", revision: 100, mode: "manual",
+    type: "interaction_state", spatial_authority: null, epoch: "fixture-robot", revision: 100, mode: "manual",
     authority: { client_id: "other", source_id: "hand", acquisition_id: "other-grab",
       lease_id: "other-lease", kind: "manipulation_following", group_id: "arm",
       held: true, expires_at: 1000, sequence: 0 },

@@ -47,20 +47,20 @@ test("box drag carries its laser contact and explicit Execute presents both reta
     { previewId: "placement-transit-preview", trajectory: retained },
     { previewId: "placement-insertion-preview", trajectory: insertion },
   ];
-  let submitted: any = null, outcome = "", previewStarted = 0;
+  let submitted: any = null;
   let taskRevision = 0;
   const executed: (typeof retained)[] = [];
   let clockOffset = 0;
-  const retainedPlaybackS = .15;
   const serverNow = () => performance.now() / 1000 + clockOffset;
   const publishStage = (send: (value: object) => void, index: number) => {
     const stage = stages[index];
-    previewStarted = performance.now();
-    send({ type: "spatial_task", task_id: "placement-task", phase: "preview", revision: ++taskRevision });
+    executed.push(stage.trajectory);
+    send({ type: "spatial_task", task_id: "placement-task", phase: "executing", revision: ++taskRevision });
     send({ type: "motion_preview", preview_id: stage.previewId, plan_id: stage.trajectory.plan_id,
-      task_id: "placement-task", task_generation: 1, target_revision: submitted.target_revision,
+      task_id: "placement-task", operation_id: stage.previewId, task_generation: 1,
+      target_revision: submitted.target_revision,
       scene_revision: 1, attachment_revision: 1, model_signature: fixture.model.visual_signature,
-      bulk_epoch: "fixture-epoch", duration_s: retainedPlaybackS, deadline_ts: serverNow() + 5,
+      bulk_epoch: "fixture-epoch", duration_s: stage.trajectory.duration, deadline_ts: serverNow() + 5,
       trajectory: stage.trajectory });
   };
   const runtime = await bootstrap(page, "controller", { manipulation: true, onCommand(command, send) {
@@ -77,22 +77,9 @@ test("box drag carries its laser contact and explicit Execute presents both reta
     if (command.type === "spatial_intent_request" && command.action === "execute") {
       submitted = command;
       send({ type: "spatial_intent_result", request_id: command.request_id, status: "accepted", task_id: "placement-task" });
+      send({ type: "spatial_scene", scene_revision: 2, shared_frame_id: "fixture-map",
+        odom_reference_id: "fixture-odom", objects: [] });
       publishStage(send, 0);
-    }
-    if (command.type === "motion_preview_receipt_request") {
-      expect(command.status).toBe("completed");
-      expect(performance.now() - previewStarted).toBeGreaterThanOrEqual(retainedPlaybackS * 900);
-      const stage = stages[executed.length];
-      expect(command).toMatchObject({ preview_id: stage.previewId, plan_id: stage.trajectory.plan_id,
-        task_id: "placement-task", task_generation: 1, target_revision: submitted.target_revision });
-      executed.push(stage.trajectory);
-      send({ type: "spatial_task", task_id: "placement-task", phase: "executing", revision: ++taskRevision });
-      if (executed.length < stages.length) {
-        setTimeout(() => publishStage(send, executed.length), 200);
-      } else {
-        outcome = "completed";
-        send({ type: "spatial_task", task_id: "placement-task", phase: "terminal", outcome, revision: ++taskRevision });
-      }
     }
   } });
   await runtime.localized();
@@ -177,17 +164,35 @@ test("box drag carries its laser contact and explicit Execute presents both reta
   await aimSpatial(page, "execute");
   await setSelection(page, 1);
   await setSelection(page, 0);
-  await expect.poll(() => outcome).toBe("completed");
+  for (const [index, stage] of stages.entries()) {
+    if (index > 0) publishStage(runtime.send, index);
+    await expect.poll(() => page.evaluate(() => {
+      const app = (window as any).xb.core.scene.children.find((o: any) => o.client?.manipulation);
+      const { spatial } = app.client.session;
+      return { sourceCount: spatial.objects.length, target: spatial.placingTarget?.object_id,
+        rendered: !!app.client.spatial.renderer.draftCollider,
+        ghost: app.client.spatial.object.getObjectByName("SpatialPreview")?.visible === true };
+    })).toEqual({ sourceCount: 0, target: "observed-cup", rendered: true, ghost: true });
+    runtime.send({ type: "spatial_task", task_id: "placement-task", phase: "executing",
+      arrived_operation_id: stage.previewId, revision: ++taskRevision });
+    await expect.poll(() => page.evaluate(() => {
+      const app = (window as any).xb.core.scene.children.find((o: any) => o.client?.manipulation);
+      return app.client.spatial.object.getObjectByName("SpatialPreview")?.visible === true;
+    })).toBe(false);
+  }
+  runtime.send({ type: "spatial_task", task_id: "placement-task", phase: "terminal",
+    outcome: "completed", revision: ++taskRevision });
   await expect.poll(() => page.evaluate(() => {
     const app = (window as any).xb.core.scene.children.find((o: any) => o.client?.manipulation);
     return { outcome: app.client.session.spatial.task?.outcome,
       notification: app.client.notifications.center.snapshot().notification?.text,
-      glyph: app.client.notifications.center.snapshot().notification?.glyph };
-  })).toEqual({ outcome: "completed", notification: "Placement: completed", glyph: "check" });
+      glyph: app.client.notifications.center.snapshot().notification?.glyph,
+      rendered: !!app.client.spatial.renderer.draftCollider };
+  })).toEqual({ outcome: "completed", notification: "Placement: completed", glyph: "check", rendered: false });
   expect(submitted.object_id).toBe("observed-cup");
   expect(executed).toEqual([retained, insertion]);
   expect(runtime.commands.filter(c => c.type === "spatial_intent_request" && c.action === "execute")).toHaveLength(1);
-  expect(runtime.commands.filter(c => c.type === "motion_preview_receipt_request")).toHaveLength(2);
+  expect(runtime.commands.filter(c => c.type === "motion_preview_receipt_request")).toHaveLength(0);
   // The same staged release cannot create an independent attempt after completion.
   await setSelection(page, 1);
   await setSelection(page, 0);

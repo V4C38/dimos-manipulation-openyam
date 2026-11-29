@@ -398,8 +398,11 @@ class ManipulationRuntime:
     ) -> None:
         retire_generation = None
         with self.lock:
+            resetting = self.operation.kind in {"resetting", "parking"}
             if reason == "superseded":
-                if self.authority().supersede(epoch, revision):
+                # An editing lease can retire pending drafts and following.
+                # Reset and parking own native motion until completion or Stop.
+                if self.authority().supersede(epoch, revision) and not resetting:
                     if self.session.token is not None or self.following_tail:
                         retire_generation = self.session.generation
                     else:
@@ -449,7 +452,7 @@ class ManipulationRuntime:
                         self._following_target = None
                     else:
                         retire_generation = self.session.generation
-                elif reason not in {"released", "target_changed"}:
+                elif not resetting and reason not in {"released", "target_changed"}:
                     self.session.generation += 1
         if retire_generation is not None:
             self.retire_following(retire_generation)

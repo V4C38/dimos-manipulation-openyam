@@ -26,6 +26,7 @@ export interface PreviewIdentity {
 export interface MotionPreview extends PreviewIdentity {
   type: "motion_preview"; duration_s: number; deadline_ts: number; trajectory_ref: BulkRef;
   advisory?: boolean;
+  operation_id?: string;
   trajectory?: { joint_names: string[]; duration: number; trajectory: { time: number; positions: number[] }[] };
 }
 export interface SpatialIntentResult {
@@ -34,7 +35,7 @@ export interface SpatialIntentResult {
 }
 export interface SpatialTask {
   type: "spatial_task"; task_id: string; phase: string; outcome?: string | null; reason?: string | null;
-  uncertain?: boolean; revision?: number;
+  uncertain?: boolean; revision?: number; arrived_operation_id?: string | null;
 }
 export interface SpatialHeldObject {
   object_id: string; observation_revision: number; attachment_revision: number;
@@ -107,8 +108,11 @@ export function decodeSpatial(r: Record<string, unknown>): SpatialOutbound {
   } else if (r.type === "motion_preview") {
     for (const k of ["preview_id", "plan_id", "task_id", "model_signature", "bulk_epoch"]) str(r[k]);
     for (const k of ["task_generation", "target_revision", "scene_revision", "attachment_revision"]) rev(r[k]);
-    if (num(r.duration_s) <= 0 || num(r.duration_s) > 5) throw new Error("Invalid preview duration"); num(r.deadline_ts); ref(r.trajectory_ref);
+    if (num(r.duration_s) <= 0 || (r.advisory === true && num(r.duration_s) > 5)) throw new Error("Invalid preview duration");
+    num(r.deadline_ts); ref(r.trajectory_ref);
     if (r.advisory !== undefined && typeof r.advisory !== "boolean") throw new Error("Invalid advisory preview");
+    if (r.advisory !== true) str(r.operation_id);
+    else if (r.operation_id !== undefined) throw new Error("Advisory previews cannot claim a native operation");
   } else if (r.type === "spatial_intent_result") {
     str(r.request_id); if (!["accepted", "busy", "stale", "rejected"].includes(String(r.status))) throw new Error("Invalid intent status");
     if (r.task_id != null) str(r.task_id);
@@ -135,6 +139,7 @@ export function decodeSpatial(r: Record<string, unknown>): SpatialOutbound {
   } else if (r.type === "spatial_task") {
     str(r.task_id); str(r.phase);
     if (r.revision !== undefined) rev(r.revision);
+    if (r.arrived_operation_id != null) str(r.arrived_operation_id);
     if (r.uncertain !== undefined && typeof r.uncertain !== "boolean") throw new Error("Invalid task uncertainty");
   }
   else throw new Error("Unknown spatial message");
@@ -155,7 +160,4 @@ export function encodeSpatialIntent(request: SpatialPlacementReference & { reque
   if (request.attachment_revision !== undefined) rev(request.attachment_revision);
   if (request.attempt_id !== undefined) str(request.attempt_id);
   return JSON.stringify({ type: "spatial_intent_request", ...request }) + "\n";
-}
-export function encodePreviewReceipt(identity: PreviewIdentity, status: "completed" | "failed"): string {
-  return JSON.stringify({ type: "motion_preview_receipt_request", ...identity, status }) + "\n";
 }

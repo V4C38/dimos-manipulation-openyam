@@ -5,7 +5,6 @@ import json
 import pytest
 
 from dimos.ar.replication.spatial_objects import (
-    MotionPreviewReceiptRequest,
     SpatialIntentRequest,
     validate_cloud,
     validate_objects,
@@ -53,12 +52,6 @@ def test_requests_preserve_exact_identity() -> None:
                   "odom_reference_id": "odom", "epoch": "epoch"}
     assert isinstance(decode_inbound(json.dumps(intent)), SpatialIntentRequest)
     assert decode_inbound(json.dumps({**intent, "action": "status"})).action == "status"
-    receipt = {"type": "motion_preview_receipt_request", "preview_id": "p", "plan_id": "plan",
-                   "task_id": "task", "task_generation": 4, "target_revision": 2, "scene_revision": 3,
-                   "attachment_revision": 0, "model_signature": "model", "bulk_epoch": "bulk", "status": "completed"}
-    assert isinstance(decode_inbound(json.dumps(receipt)), MotionPreviewReceiptRequest)
-    with pytest.raises(ValueError):
-        decode_inbound(json.dumps({**receipt, "task_generation": True}))
 
 
 def test_bulk_spatial_assets_are_immutable_and_bounded() -> None:

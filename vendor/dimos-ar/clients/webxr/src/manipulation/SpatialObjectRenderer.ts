@@ -14,7 +14,10 @@ export interface SpatialBox {
   object_id: string; label: string; position: Readonly<Vec3>; orientation: Readonly<Quat>;
   size: Readonly<Vec3>; state: string; confidence?: number; observation_revision?: number;
 }
-export interface SpatialDraft { object_id: string; position: Readonly<Vec3>; orientation: Readonly<Quat> }
+export interface SpatialDraft {
+  object_id: string; position: Readonly<Vec3>; orientation: Readonly<Quat>;
+  label?: string; size?: Readonly<Vec3>; confidence?: number;
+}
 
 interface BoxView {
   group: THREE.Group;
@@ -38,6 +41,7 @@ export class SpatialObjectRenderer {
   private readonly colliderMaterial = new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide });
   private readonly unitEdges: readonly Vec3[];
   private readonly clone: BoxView;
+  private readonly placement: BoxView;
   private readonly cloudMaterial = new RgbdPointMaterial();
   private readonly hoveredIds = new Set<string>();
   private readonly scratch = new THREE.Vector3();
@@ -50,6 +54,7 @@ export class SpatialObjectRenderer {
   private points = EMPTY_POINTS;
   private origin: ReadonlyFacts<ClientTrackingOrigin> | null = null;
   private draft: SpatialDraft | null = null;
+  private placingTarget: SpatialDraft | null = null;
 
   constructor() {
     const edges = new THREE.EdgesGeometry(this.colliderGeometry);
@@ -60,6 +65,8 @@ export class SpatialObjectRenderer {
     edges.dispose();
     this.clone = this.createBox(true);
     this.setBoxVisible(this.clone, false);
+    this.placement = this.createBox(true, false);
+    this.setBoxVisible(this.placement, false);
   }
 
   get draftCollider(): THREE.Mesh | null {
@@ -76,6 +83,7 @@ export class SpatialObjectRenderer {
     origin: ReadonlyFacts<ClientTrackingOrigin> | null,
     _editable: boolean,
     points: readonly ObjectPoint[] = EMPTY_POINTS,
+    placingTarget: SpatialDraft | null = null,
   ): void {
     this.object.visible = origin !== null;
     if (!origin) {
@@ -116,18 +124,29 @@ export class SpatialObjectRenderer {
       this.points = points;
       this.updateCloudSamples();
     }
-    if (sceneChanged || originChanged || draft !== this.draft) {
+    if (sceneChanged || originChanged || draft !== this.draft || placingTarget !== this.placingTarget) {
       this.draft = draft;
-      const source = draft && objects.find(box => box.object_id === draft.object_id);
-      this.setBoxVisible(this.clone, !!source);
-      if (draft && source) {
-        this.pose(this.clone.group, draft, origin);
-        this.resize(this.clone, source.size);
-        this.clone.collider.userData.spatialObjectId = source.object_id;
-        this.setLabel(this.clone.label, source);
-      }
+      this.placingTarget = placingTarget;
+      this.applyDraft(this.clone, draft ?? placingTarget, origin);
+      this.applyDraft(this.placement, draft && draft !== placingTarget ? placingTarget : null, origin);
       this.updateCloudPresentation();
     }
+  }
+
+  private applyDraft(
+    view: BoxView, draft: SpatialDraft | null, origin: ReadonlyFacts<ClientTrackingOrigin>,
+  ): void {
+    const observed = draft && this.objects.find(box => box.object_id === draft.object_id);
+    const size = draft?.size ?? observed?.size;
+    this.setBoxVisible(view, !!size);
+    if (!draft || !size) return;
+    this.pose(view.group, draft, origin);
+    this.resize(view, size);
+    view.collider.userData.spatialObjectId = draft.object_id;
+    this.setLabel(view.label, {
+      label: draft.label ?? observed?.label ?? "Object",
+      confidence: draft.confidence ?? observed?.confidence,
+    });
   }
 
   tick(deltaS: number): void {
@@ -151,13 +170,14 @@ export class SpatialObjectRenderer {
   }
 
   faceViewer(eye: THREE.Vector3): void {
-    if (!this.object.visible || (!this.boxes.size && !this.clone.group.visible)) return;
+    if (!this.object.visible || (!this.boxes.size && !this.clone.group.visible && !this.placement.group.visible)) return;
     this.object.updateWorldMatrix(true, false);
     this.inverseMatrix.copy(this.object.matrixWorld).invert();
     this.object.matrixWorld.decompose(this.scratch, this.inverseQuaternion, this.anchor);
     this.inverseQuaternion.invert();
     for (const view of this.boxes.values()) this.orientLabel(view, eye);
     if (this.clone.group.visible) this.orientLabel(this.clone, eye);
+    if (this.placement.group.visible) this.orientLabel(this.placement, eye);
   }
 
   getDraftActionAnchor(target: THREE.Vector3): boolean {
@@ -223,13 +243,13 @@ export class SpatialObjectRenderer {
     }
   }
 
-  private createBox(draft: boolean): BoxView {
+  private createBox(draft: boolean, interactive = true): BoxView {
     const group = new THREE.Group();
     const collider = new THREE.Mesh(this.colliderGeometry, this.colliderMaterial);
     collider.scale.setScalar(0);
     if (draft) collider.userData.spatialDraft = true;
     else collider.userData.spatialObservation = true;
-    registerRayTarget(collider);
+    if (interactive) registerRayTarget(collider);
 
     const outline = new AdaptiveDashedLineRenderer();
     outline.object.frustumCulled = true;
@@ -237,7 +257,8 @@ export class SpatialObjectRenderer {
       draft ? ROBOT_LINE_STYLE.selectedWidthM : ROBOT_LINE_STYLE.hoverWidthM,
       draft ? ROBOT_LINE_STYLE.selectedOpacity : ROBOT_LINE_STYLE.hoverOpacity,
     );
-    group.add(collider, outline.object);
+    if (interactive) group.add(collider);
+    group.add(outline.object);
 
     const label = new Text();
     label.font = UI_FONT_REGULAR;
@@ -267,7 +288,7 @@ export class SpatialObjectRenderer {
     );
   }
 
-  private setLabel(label: Text, box: SpatialBox): void {
+  private setLabel(label: Text, box: Pick<SpatialBox, "label" | "confidence">): void {
     const text = box.confidence === undefined
       ? box.label : `${box.label} [${Math.round(box.confidence * 100)}%]`;
     if (label.text === text) return;
@@ -322,6 +343,7 @@ export class SpatialObjectRenderer {
     for (const view of this.boxes.values()) this.releaseBox(view);
     this.boxes.clear();
     this.releaseBox(this.clone);
+    this.releaseBox(this.placement);
     this.colliderGeometry.dispose();
     this.colliderMaterial.dispose();
     this.cloudMaterial.dispose();

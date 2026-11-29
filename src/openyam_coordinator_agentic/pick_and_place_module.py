@@ -215,6 +215,8 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         longest_stationary_s = 0.0
         outside_tolerance = moving = missing_velocity = feedback_gaps = 0
         last_joints = None
+        minimum_positions: np.ndarray | None = None
+        maximum_positions: np.ndarray | None = None
         while time.monotonic() < deadline:
             if not getattr(self, "_task_current", lambda: True)():
                 return WorkflowOutcome.fail("CANCELLED", "Task retired during feedback wait")
@@ -231,6 +233,13 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 gap = joints.ts - previous_ts
                 previous_ts = joints.ts
                 last_joints = joints
+                positions = np.asarray(joints.position)
+                if minimum_positions is None or maximum_positions is None:
+                    minimum_positions = positions.copy()
+                    maximum_positions = positions.copy()
+                else:
+                    np.minimum(minimum_positions, positions, out=minimum_positions)
+                    np.maximum(maximum_positions, positions, out=maximum_positions)
                 distance, angle = pose_error(reached, target)
                 if first_error is None:
                     first_error = (distance, angle)
@@ -295,6 +304,8 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             final_joint_names=None if last_joints is None else last_joints.name,
             final_joint_positions_rad=None if last_joints is None else last_joints.position,
             final_joint_velocities_rad_s=None if last_joints is None else last_joints.velocity,
+            measured_joint_span_rad=(maximum_positions - minimum_positions).tolist()
+            if maximum_positions is not None and minimum_positions is not None else None,
             out_of_tolerance_samples=outside_tolerance,
             moving_samples=moving,
             missing_velocity_samples=missing_velocity,
@@ -415,11 +426,12 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         if apple_shell is not None:
             usable, depth, balance = self._grasp_quality.apple_bite(pose_matrix(actual), apple_shell)
             report["apple_bite_depth_m"] = depth
+            report["apple_pad_travel_difference_m"] = balance
             logger.info("OpenYAM measured apple bite", depth_m=depth, pad_travel_difference_m=balance)
             if report.get("closing_fit", {}).get("fits_physical_aperture") and balance is not None:
-                # Both physical pads can contact at this measured pose. The
-                # preference for more even travel is useful during planning.
-                report["close_without_correction"] = True
+                # The physical aperture can admit a fallback close even when
+                # predicted uneven pad travel favors recentering first.
+                report["apple_contact_correction_preferred"] = not usable
                 return reached, None
             if not usable:
                 failure = WorkflowOutcome.fail(
@@ -1160,8 +1172,8 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                     correction_requested = (
                         failure.metadata.get("apple_contact_correction")
                         if failure is not None else
-                        not attained_quality.get("close_without_correction")
-                        and attained_quality.get("apple_bite_depth_m", 0.0) > APPLE_PREFERRED_BITE_DEPTH_M
+                        attained_quality.get("apple_contact_correction_preferred")
+                        or attained_quality.get("apple_bite_depth_m", 0.0) > APPLE_PREFERRED_BITE_DEPTH_M
                     )
                     if (attained is not None and apple_shell is not None
                             and correction_requested and not correction_attempted):

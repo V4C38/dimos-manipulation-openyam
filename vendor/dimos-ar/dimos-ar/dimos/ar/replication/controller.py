@@ -217,7 +217,8 @@ class InteractionController:
     def drain_retirements(self) -> None:
         manipulation = self._ports.manipulation()
         for authority, reason in self._state.drain_retirements():
-            self._ports.previews().cancel(authority.client_id)
+            if authority.kind != "object_placement":
+                self._ports.previews().cancel(authority.client_id)
             self._native_sequences.pop(authority.lease_id, None)
             if authority.kind.startswith("manipulation_") and manipulation is not None:
                 manipulation.revoke(
@@ -245,6 +246,7 @@ class InteractionController:
     def handle_request(self, request: InteractionRequest, client_id: str) -> None:
         if self._closed:
             return
+        spatial_acquisition = request.action == "acquire" and request.kind == "object_placement"
         arm = request.kind in {"manipulation_planning", "manipulation_following"}
         arm_acquisition = arm and request.action == "acquire"
         if request.source_id == NAVIGATION_MAP_SOURCE and (
@@ -252,7 +254,10 @@ class InteractionController:
         ):
             self._interaction_reply(request, client_id, "rejected", "invalid_map_acquisition")
             return
-        if self._ports.operation_stopped() and request.action in {"acquire", "takeover", "confirm", "mode"}:
+        if (
+            not spatial_acquisition and self._ports.operation_stopped()
+            and request.action in {"acquire", "takeover", "confirm", "mode"}
+        ):
             self._interaction_reply(request, client_id, "rejected", "operation_stopped")
             return
         manipulation = self._ports.manipulation()
@@ -332,7 +337,7 @@ class InteractionController:
             self._state.set_agent_busy(True)
             self._mode_task = asyncio.create_task(self._change_native_mode(request, client_id))
             return
-        if request.action == "acquire" and (
+        if request.action == "acquire" and not spatial_acquisition and (
             self.mode_task is not None or self._native_mode_uncertain
         ):
             self._interaction_reply(request, client_id, "busy", "robot_busy")
@@ -353,7 +358,7 @@ class InteractionController:
                 "epoch": self._state.epoch,
                 "revision": self._state.revision,
             }
-        elif request.action == "acquire" and (
+        elif request.action == "acquire" and not spatial_acquisition and (
             not self._ports.capabilities().supports(
                 CapabilityName.MANIPULATION
                 if manipulation_acquire
@@ -379,7 +384,11 @@ class InteractionController:
             "update",
             "renew",
         }
-        if accepted_sample and manipulation is not None:
+        authority = self._state.authority
+        if (
+            accepted_sample and manipulation is not None and authority is not None
+            and request.lease_id == authority.lease_id
+        ):
             self._forward_following_target(client_id, manipulation)
         self.drain_retirements()
         if not accepted_sample:
@@ -417,10 +426,8 @@ class InteractionController:
                 "target_changed",
             )
         if (
-            (request.action == "acquire" or (
-                request.action == "takeover"
-                and request.kind in {"manipulation_planning", "manipulation_following"}
-            ))
+            request.action in {"acquire", "takeover"}
+            and request.kind in {"manipulation_planning", "manipulation_following"}
             and result.status == "accepted"
             and result.code == "acquired"
             and manipulation is not None

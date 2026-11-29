@@ -30,11 +30,13 @@ export interface SpatialInteractionPort {
   pickup?(objectId: string, revision: number): boolean;
   previewPickup?(objectId: string, revision: number): boolean;
   readonly draft: SpatialDraft | null;
+  readonly placingTarget?: SpatialDraft | null;
   readonly editable: boolean;
   readonly boxMenuAvailable: boolean;
   readonly placementPending: boolean;
   readonly points?: readonly ReadonlyFacts<SpatialObjectPoint>[];
   readonly previewJoints: Readonly<Record<string,number>> | null;
+  readonly previewTracksMotion?: boolean;
   canPlaceAction(action: SpatialPlacementAction): boolean;
   begin(objectId: string, fromDraft?: boolean): boolean;
   aim(pose: {position: Vec3; orientation: Quat}): void;
@@ -116,8 +118,8 @@ export class WebXRSpatialController {
       const source = this.pickupSource;
       return this.pickupMenu.visible && !!source && (hover || this.core.canPickup?.(source.id, source.revision) === true);
     }
-    return action ? this.actionMenu.visible && this.actionButtons.get(action)?.visible === true &&
-      (hover || this.core.canPlaceAction(action)) : this.renderer.owns(target);
+    return action ? this.actionMenu.visible && this.actionButtons.get(action)?.visible === true
+      : this.renderer.owns(target);
   }
 
   get grabbedTarget(): THREE.Mesh | null {
@@ -252,7 +254,7 @@ export class WebXRSpatialController {
       }
       boxes = this.renderedSources?.boxes ?? boxes;
     } else this.renderedSources = null;
-    this.renderer.apply(boxes, this.core.draft, origin, this.core.editable, this.core.points);
+    this.renderer.apply(boxes, this.core.draft, origin, this.core.editable, this.core.points, this.core.placingTarget);
   }
   private updatePickupMenu(now: number, deltaS: number, active: boolean): void {
     const source = this.pickupSource;
@@ -272,7 +274,7 @@ export class WebXRSpatialController {
   tick(deltaS: number, active: boolean, viewer: Vec3): void {
     const origin = active ? this.origin() : null;
     const now = this.now();
-    this.preview.apply(this.state(), this.core.previewJoints, origin, now);
+    this.preview.apply(this.state(), this.core.previewJoints, origin, now, this.core.previewTracksMotion);
     this.core.tick(deltaS, origin !== null, this.preview.ready);
     this.updateBoxes(origin);
     this.renderer.tick(deltaS);
@@ -294,7 +296,7 @@ export class WebXRSpatialController {
     this.positionObjectMenu(this.actionMenu, this.hoverMenu.progress);
     for (const [action, button] of this.actionButtons) {
       button.visible = !this.heldSourceId;
-      const enabled = button.visible && this.core.canPlaceAction(action);
+      const enabled = button.visible;
       button.setEnabled(enabled);
       button.feedbackPressed = enabled && this.hoveredAction === action;
       button.update();

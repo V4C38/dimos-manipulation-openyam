@@ -21,7 +21,7 @@ it("pumps real queued control and reconnect work once per update without a viewe
     expect(client.session.view().state?.nav.state).toBe("idle");
     expect(tick).toHaveBeenCalledOnce(); expect(pose).not.toHaveBeenCalled();
     const collaboration = client.session.collaboration;
-    const shared = { type: "interaction_state" as const, epoch: "robot", revision: 0, mode: "manual" as const,
+    const shared = { type: "interaction_state" as const, spatial_authority: null, epoch: "robot", revision: 0, mode: "manual" as const,
       authority: null, targets: [], motion_busy: false, following_tail: null, preview: null, active_goal: null };
     collaboration.apply(shared);
     collaboration.begin("navigation_planning", "test", { position: [0,0,0], orientation: [0,0,0,1] });
