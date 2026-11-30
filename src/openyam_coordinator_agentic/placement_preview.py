@@ -1,7 +1,7 @@
 """Build a non-executable pick/place preview in isolated planning workers."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import pickle
 import time
 from typing import Any
@@ -19,6 +19,8 @@ from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.geometry_msgs.Quaternion import Quaternion
 from dimos.msgs.geometry_msgs.Vector3 import Vector3
 from dimos.msgs.sensor_msgs.JointState import JointState
+from dimos.msgs.trajectory_msgs.JointTrajectory import JointTrajectory
+from dimos.msgs.trajectory_msgs.TrajectoryPoint import TrajectoryPoint
 from dimos.utils.logging_config import setup_logger
 from openyam_coordinator_agentic.grasp_quality import pose_matrix
 
@@ -80,9 +82,50 @@ def released_box(object_id: str, size: tuple[float, float, float], frame: str,
     )
 
 
+def join_checked_pickup(transit: PlanResult, insertion: PlanResult) -> PlanResult | None:
+    """Keep the original timing of two arm-only plans with an exact stationary seam."""
+    first, second = transit.plan, insertion.plan
+    if not transit.succeeded or not insertion.succeeded or first is None or second is None:
+        return None
+    approach, contact = first.trajectory, second.trajectory
+    if (
+        first.group_ids != second.group_ids or approach.joint_names != contact.joint_names
+        or not approach.joint_names or len(approach.points) < 2 or len(contact.points) < 2
+        or len(approach.points) + len(contact.points) - 1 > 8192
+    ):
+        return None
+    tail, head = approach.points[-1], contact.points[0]
+    joints = len(approach.joint_names)
+    if (
+        tail.time_from_start != approach.duration or head.time_from_start != 0
+        or len(tail.positions) != joints or tail.positions != head.positions
+        or len(tail.velocities) != joints or len(head.velocities) != joints
+        or not all(abs(velocity) <= 1e-12 for velocity in [*tail.velocities, *head.velocities])
+    ):
+        return None
+    trajectory = JointTrajectory(
+        joint_names=list(approach.joint_names),
+        points=[
+            *approach.points,
+            *(
+                TrajectoryPoint(
+                    time_from_start=approach.duration + point.time_from_start,
+                    positions=point.positions, velocities=point.velocities,
+                )
+                for point in contact.points[1:]
+            ),
+        ],
+    )
+    return replace(transit, plan=replace(
+        first, plan_id=uuid4().hex, trajectory=trajectory,
+        path=[*first.path, *second.path[1:]], planning_time=first.planning_time + second.planning_time,
+        path_length=first.path_length + second.path_length,
+    ))
+
+
 def preview_placement_path(
     adapter: Any, group: str, paths: list[PlacementPath], *, fast_pregrasp: bool = False,
-    retain_pregrasp: Callable[[PlanResult, JointState, bytes], None] | None = None,
+    retain_pickup: Callable[[PlanResult, JointState, bytes, bool], None] | None = None,
 ) -> dict[str, Any]:
     if fast_pregrasp and (len(paths) != 1 or paths[0].attachment_revision is not None):
         raise ValueError("Fast pregrasp requires one unladen pickup candidate")
@@ -109,14 +152,15 @@ def preview_placement_path(
         stage = "setup"
         completed_legs = 0
         pregrasp_plan = None
+        insertion_plan = None
 
         def plan_leg(name, target, *, cartesian=False, snapshot=scene, model=current_model):
-            nonlocal duration, names, stage, completed_legs, pregrasp_plan
+            nonlocal duration, names, stage, completed_legs, pregrasp_plan, insertion_plan
             stage = name
             state = JointState(ts=time.time(), name=list(joints), position=list(joints.values()))
             options = {"scene": snapshot, "planning_model": model}
             if cartesian:
-                if name == "grasp" and retain_pregrasp is not None:
+                if name == "grasp" and retain_pickup is not None:
                     options["verify_grasp_limits"] = True
                 result = worker.call("plan_absolute_cartesian", state, target, group, **options)
             else:
@@ -126,6 +170,8 @@ def preview_placement_path(
                 raise ValueError(result.message or "Unable to plan a preview segment")
             if name == "pregrasp":
                 pregrasp_plan = result
+            elif name == "grasp":
+                insertion_plan = result
             trajectory = result.plan.trajectory
             if not names:
                 names = list(trajectory.joint_names)
@@ -210,8 +256,9 @@ def preview_placement_path(
             raise ValueError("Placement preview exceeds the trajectory budget")
         if scene != adapter.scene_snapshot():
             raise ValueError("The planning scene changed during preview")
-        if retain_pregrasp is not None and pregrasp_plan is not None:
-            retain_pregrasp(pregrasp_plan, feedback, scene)
+        if retain_pickup is not None and pregrasp_plan is not None:
+            joined = join_checked_pickup(pregrasp_plan, insertion_plan) if insertion_plan else None
+            retain_pickup(joined or pregrasp_plan, feedback, scene, joined is not None)
         plan_id = uuid4().hex
         logger.info(
             "OpenYAM preview trajectory planned",

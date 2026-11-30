@@ -7,6 +7,25 @@ const advisoryPreview = (taskId: string, targetRevision = 4): MotionPreview => {
   return {...plan, advisory: true, task_id: taskId, target_revision: targetRevision, duration_s: 1};
 };
 describe("spatial protocol and presentation", () => {
+  it("sends a focused scan only when a label is supplied", () => {
+    const sent: string[] = [];
+    const controller = new SpatialController({
+      send: text => sent.push(text), now: () => 0, clientId: () => "client",
+    });
+
+    controller.scanObjects("apple");
+    const focused = JSON.parse(sent[0]);
+    expect(focused).toMatchObject({ type: "spatial_scan_request", action: "scan", label: "apple" });
+    controller.apply({
+      type: "spatial_scan_result", request_id: focused.request_id, action: "scan", status: "completed", count: 1,
+    });
+
+    controller.scanObjects();
+    const publicScan = JSON.parse(sent[1]);
+    expect(publicScan).toMatchObject({ type: "spatial_scan_request", action: "scan" });
+    expect(publicScan).not.toHaveProperty("label");
+  });
+
   it("rejects nonfinite geometry and oversized catalogs", () => {
     expect(() => validateSpatialObject({object_id:"a", observation_revision:1,label:"a",position:[NaN,0,0],orientation:[0,0,0,1],size:[1,1,1],timestamp:0,state:"observed"})).toThrow();
     expect(() => decodeSpatial({type:"spatial_scene",scene_revision:1,shared_frame_id:"s",odom_reference_id:"o",objects_ref:{epoch:"e",id:"i",revision:1},objects:Array(257).fill({})})).toThrow();

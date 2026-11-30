@@ -1269,32 +1269,11 @@ class RuntimeProcesses:
                 and self.webxr.process is None
                 and self.pending_webxr_start is None
             ):
-                self.host._append_log("Waiting for ARModule before starting WebXR…")
+                self.host._append_log("Preparing WebXR while ARModule starts…")
+                self.webxr.paired_backend = self.backend.process
                 self.pending_webxr_start = asyncio.create_task(
-                    self._start_webxr_when_ready(
-                        self.backend.process, self.backend.ready, self._webxr_environment()
-                    )
+                    self.start_webxr(scheduled=True)
                 )
-
-    async def _start_webxr_when_ready(
-        self,
-        proc: asyncio.subprocess.Process,
-        ready: asyncio.Event,
-        env: dict[str, str],
-    ) -> None:
-        try:
-            await ready.wait()
-            async with self.host._lock:
-                if (
-                    self.backend.process is not proc
-                    or proc.returncode is not None
-                    or self.host.status.phase != Phase.RUNNING
-                ):
-                    return
-            await self.start_webxr(env=env, scheduled=True)
-        finally:
-            if self.pending_webxr_start is asyncio.current_task():
-                self.pending_webxr_start = None
 
     @staticmethod
     def _webxr_environment() -> dict[str, str]:
@@ -1314,21 +1293,32 @@ class RuntimeProcesses:
                 raise RuntimeError("WebXR is already running or starting")
             if self.host.dependency_running or self.host.can_setup_running:
                 raise RuntimeError("Wait for dimOS setup to finish before starting WebXR")
-            paired_backend = self.backend.process if scheduled else None
+            paired_backend = self.webxr.paired_backend if scheduled else None
+            backend_ready = self.backend.ready if paired_backend is not None else None
             self.pending_webxr_start = asyncio.current_task()
             self.update_status(webxr_phase="starting", webxr_error=None)
         webxr_env = dict(env) if env is not None else self._webxr_environment()
         dist = tempfile.TemporaryDirectory(prefix="dimos-webxr-")
         webxr_env["DIMOS_WEBXR_RUN_DIST"] = dist.name
         try:
+            prepare_at = time.monotonic()
             await self.host._ensure_webxr_deps(webxr_env)
             await self.host._build_webxr(webxr_env)
+            self.host._append_log(f"WebXR assets prepared in {time.monotonic() - prepare_at:.2f} s")
+            if backend_ready is not None:
+                if not backend_ready.is_set():
+                    self.host._append_log("WebXR assets ready; waiting for ARModule…")
+                await backend_ready.wait()
             async with self.host._lock:
-                if paired_backend is not None and self.backend.process is not paired_backend:
-                    raise RuntimeError("ARModule changed during the WebXR build")
+                if paired_backend is not None and (
+                    self.backend.process is not paired_backend
+                    or paired_backend.returncode is not None
+                    or self.host.status.phase != Phase.RUNNING
+                ):
+                    self.update_status(webxr_phase="stopped")
+                    return
                 await self._spawn_webxr(webxr_env)
                 self.webxr.webxr_dist = dist
-                self.webxr.paired_backend = paired_backend
         except asyncio.CancelledError:
             if self.pending_webxr_start is asyncio.current_task():
                 self.update_status(
@@ -1351,6 +1341,8 @@ class RuntimeProcesses:
         finally:
             if self.webxr.webxr_dist is not dist:
                 dist.cleanup()
+                if self.webxr.paired_backend is paired_backend:
+                    self.webxr.paired_backend = None
             if self.pending_webxr_start is asyncio.current_task():
                 self.pending_webxr_start = None
 
@@ -1399,13 +1391,6 @@ class RuntimeProcesses:
 
     async def _stop_backend_unlocked(self) -> bool:
         proc = self.backend.process
-        # Cancel a pending client start waiting for this backend.
-        if (
-            self.pending_webxr_start is not None
-            and self.host.status.webxr_phase != "starting"
-        ):
-            task, self.pending_webxr_start = self.pending_webxr_start, None
-            await self._cancel_task(task)
         if proc is not None and self.webxr.paired_backend is proc:
             await self._stop_webxr_unlocked()
         stopped = await self._stop_one(proc, "ARModule")

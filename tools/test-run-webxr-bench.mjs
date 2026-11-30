@@ -3,8 +3,8 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   ExecutionTrace, PoweredHoldMonitor, ResetReceipt, ScanReceipt, canCorrectRestingPlacement, motorCooldown, placementVerification, poll,
-  requiresAdvisoryPreview, retryBenchTry,
-  placementForObservation, selectPlacement, validateConfig, verifiedHome,
+  BenchPreflightMiss, requiresAdvisoryPreview, retryMeasuredPlacement, retryPreflight,
+  placementForObservation, reusableRestingObservation, selectFreshScanTarget, selectPlacement, validateConfig, verifiedHome,
 } from "./run-webxr-bench.mjs";
 
 test("Reset waits for the matching terminal controller reply", () => {
@@ -56,6 +56,30 @@ test("placement scoring uses the fresh resting object's horizontal error", () =>
   assert.equal(placementVerification(target, { ...resting, position: [.015, .021, .03] }).verified, false);
 });
 
+test("the next step reuses only a fresh, unique resting observation still in the scene", () => {
+  const resting = {
+    object_id: "one", observation_revision: 3, label: "apple", state: "observed", timestamp: 100,
+  };
+  assert.equal(reusableRestingObservation(resting, [resting], "^apple$", 100.8), resting);
+  assert.equal(reusableRestingObservation(resting, [resting], "^apple$", 101.6), null);
+  assert.equal(reusableRestingObservation(resting, [resting], "^orange$", 100.8), null);
+  assert.equal(reusableRestingObservation(resting, [{ ...resting, observation_revision: 4 }], "^apple$", 100.8), null);
+  assert.equal(reusableRestingObservation(resting, [resting, { ...resting, object_id: "two" }], "^apple$", 100.8), null);
+});
+
+test("a completed scan retries a missing target only after its full fresh scene arrives", () => {
+  const prior = { revision: 3, objects: { one: 3 } };
+  const old = { object_id: "one", observation_revision: 3, label: "apple", state: "observed" };
+  const next = { ...old, observation_revision: 4 };
+  const other = { ...next, object_id: "two", label: "pear" };
+  assert.equal(selectFreshScanTarget(prior, { revision: 3, objects: [old] }, 1, "^apple$"), null);
+  assert.equal(selectFreshScanTarget(prior, { revision: 4, objects: [other] }, 2, "^apple$"), null);
+  assert.throws(() => selectFreshScanTarget(prior, { revision: 4, objects: [other] }, 1, "^apple$"),
+    /Fresh scan did not detect/);
+  assert.equal(selectFreshScanTarget(prior, { revision: 4, objects: [next, other] }, 2, "^apple$"),
+    next);
+});
+
 test("a measured miss can retry the original target anywhere inside the checked workspace", () => {
   const target = [.05, -.30, .02];
   const policy = { mode: "workspace", min_m: [0, -.4, .01], max_m: [.1, -.2, .08] };
@@ -84,6 +108,9 @@ test("bounded workspace uses each current detection and checks both 100 mm stati
     attempts: [attempt, { ...attempt, id: "second" }, { ...attempt, id: "third" }],
   };
   assert.doesNotThrow(() => validateConfig(config, "/tmp"));
+  assert.doesNotThrow(() => validateConfig({ ...config, attempts: [{ ...attempt, scan_label: "apple" }] }, "/tmp"));
+  assert.throws(() => validateConfig({ ...config, attempts: [{ ...attempt, scan_label: "^apple$" }] }, "/tmp"), /scan_label/);
+  assert.throws(() => validateConfig({ ...config, attempts: [{ ...attempt, scan_label: "pear" }] }, "/tmp"), /scan_label/);
   assert.doesNotThrow(() => validateConfig({ ...config, attempts: [{ ...attempt, initial_try: 2 }] }, "/tmp"));
   assert.throws(() => validateConfig({ ...config, attempts: [{ ...attempt, initial_try: 4 }] }, "/tmp"), /initial_try/);
   assert.equal(selectPlacement(attempt, [-.009, -.425, .027]).index, 0);
@@ -206,15 +233,50 @@ test("verified task motion ignores reset, planning, and stale samples", () => {
   assert.equal(trace.observeMotion(sample, 10.2), null);
 });
 
-test("recoverable planning or motion failures retry at most twice after verified home", () => {
-  assert(retryBenchTry({ outcome: "rejected", home_verified: true, arm_moved: false }, 1));
-  assert(retryBenchTry({ outcome: "failed", home_verified: true, arm_moved: true }, 2));
-  assert(!retryBenchTry({ outcome: "failed", home_verified: true }, 3));
-  assert(!retryBenchTry({ outcome: "failed", home_verified: false }, 1));
-  assert(retryBenchTry({ outcome: "failed", home_verified: true, uncertain: true }, 1));
-  assert(!retryBenchTry({ outcome: "interrupted", home_verified: false, uncertain: true }, 1));
-  assert(retryBenchTry({ outcome: "interrupted", home_verified: true, uncertain: true }, 1));
-  assert(!retryBenchTry({ outcome: "completed", home_verified: true }, 1));
+test("each recoverable preflight step gets two retries independently", async () => {
+  const signal = new AbortController().signal;
+  const detectionTries = [];
+  const stagingTries = [];
+  const value = await retryPreflight(scanTry => {
+    if (scanTry < 3) throw new BenchPreflightMiss("No fresh target");
+    return "detected";
+  }, retry => detectionTries.push(retry.next_try), signal);
+  assert.equal(value, "detected");
+  await assert.rejects(retryPreflight(() => {
+    throw new BenchPreflightMiss("Unable to stage");
+  }, retry => stagingTries.push(retry.next_try), signal), /Unable to stage/);
+  assert.deepEqual(detectionTries, [2, 3]);
+  assert.deepEqual(stagingTries, [2, 3]);
+});
+
+test("preflight retries never consume fatal errors or run after interruption", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  await assert.rejects(retryPreflight(() => {
+    calls++;
+    throw new Error("WebXR disconnected");
+  }, () => assert.fail("Fatal failure retried"), controller.signal), /WebXR disconnected/);
+  assert.equal(calls, 1);
+
+  await assert.rejects(retryPreflight(() => {
+    calls++;
+    throw new BenchPreflightMiss("No fresh target");
+  }, () => controller.abort(Error("Runner interrupted")), controller.signal), /Runner interrupted/);
+  assert.equal(calls, 2);
+});
+
+test("outer Place repeats only a measured miss after a confirmed completion and Reset", () => {
+  const policy = { mode: "workspace", min_m: [-0.1, -0.4, 0.01], max_m: [0.1, -0.2, 0.05] };
+  const locked = { choice: { authorization: policy }, target: { position: [0, -0.3, 0.02] } };
+  const attempt = { controller_outcome: "completed", outcome: "failed", home_verified: true,
+    placement: { verified: false, resting_m: [0.04, -0.3, 0.02] } };
+  assert(retryMeasuredPlacement(attempt, 1, locked));
+  assert(retryMeasuredPlacement(attempt, 2, locked));
+  assert(!retryMeasuredPlacement(attempt, 3, locked));
+  assert(!retryMeasuredPlacement({ ...attempt, uncertain: true }, 1, locked));
+  assert(!retryMeasuredPlacement({ ...attempt, home_verified: false }, 1, locked));
+  assert(!retryMeasuredPlacement({ ...attempt, controller_outcome: "failed" }, 1, locked));
+  assert(!retryMeasuredPlacement({ ...attempt, placement: { verified: false } }, 1, locked));
 });
 
 test("bench cooldown uses fresh hottest motor feedback and resumes at 55 degrees", () => {

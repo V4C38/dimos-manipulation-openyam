@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 import inspect
 import pickle
 import threading
@@ -75,6 +76,7 @@ class DimOSManipulationAdapter:
         self.evaluation_worker: PlanningWorker | None = None
         self._workers_lock = threading.Lock()
         self._workers_closed = False
+        self._execution_overlay_failed = False
         self._worker_builds: dict[bool, threading.Event] = {}
         self._planning_generation = 0
         self._plan_scene: bytes | None = None
@@ -119,6 +121,8 @@ class DimOSManipulationAdapter:
                 worker = self.evaluation_worker if advisory else self.worker
                 if worker is not None and not worker.closed:
                     return worker
+                if not advisory and worker is not None and worker.payload_overlay_failed is True:
+                    self._execution_overlay_failed = True
                 pending = self._worker_builds.get(advisory)
                 if pending is None:
                     pending = threading.Event()
@@ -129,6 +133,14 @@ class DimOSManipulationAdapter:
         try:
             # Payload is selected from the authoritative scene for each request.
             config = self.config.model_copy(deep=True) if advisory else self.config
+            if not advisory and self._execution_overlay_failed:
+                # The failed request stays retired. A new request gets a clean
+                # baked world and supplies its own scene and joint feedback.
+                spec = config.planning_worker_spec
+                if spec is not None:
+                    config = config.model_copy(update={
+                        "planning_worker_spec": replace(spec, execution_payload_overlay=False),
+                    })
             replacement = PlanningWorker(config, advisory=advisory)
             with self._workers_lock:
                 if not self._workers_closed:

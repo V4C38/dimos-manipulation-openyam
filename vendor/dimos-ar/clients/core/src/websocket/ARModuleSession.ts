@@ -457,8 +457,8 @@ export class ARModuleSession {
       this.hello?.server_features?.includes("spatial_scan") === true;
   }
 
-  scanObjects(): void {
-    if (this.spatialScanAvailable) this.spatial.scanObjects();
+  scanObjects(label?: string): void {
+    if (this.spatialScanAvailable) this.spatial.scanObjects(label);
   }
 
   get workbenchClearAvailable(): boolean {

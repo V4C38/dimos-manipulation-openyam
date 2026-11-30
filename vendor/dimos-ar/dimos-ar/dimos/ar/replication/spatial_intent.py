@@ -33,6 +33,8 @@ from dimos.utils.transform_utils import pose_to_matrix
 
 logger = logging.getLogger(__name__)
 
+PLACEMENT_PREPARATION_DELAY_S = 0.25
+
 
 def _short_spatial_reason(reason: str) -> str:
     first_line = reason.partition("\n")[0].strip()
@@ -55,6 +57,9 @@ class ARSpatialIntentSpec(Spec, Protocol):  # type: ignore[misc]
     def ar_spatial_stop(self, reason: str, actor_session: str | None = None) -> None: ...
     def ar_spatial_quiescent(self) -> bool: ...
     def ar_spatial_resolve_stopped_motion(self) -> None: ...
+    def ar_spatial_reconcile_reset_scan(
+        self, object_id: str, attachment_revision: int, objects: list[dict[str, Any]],
+    ) -> None: ...
     def ar_spatial_snapshot(self) -> dict[str, Any]: ...
     def ar_spatial_heartbeat(
         self, actor_session: str, control_epoch: str, deadline: float
@@ -62,7 +67,9 @@ class ARSpatialIntentSpec(Spec, Protocol):  # type: ignore[misc]
 
 
 class ARSpatialScanSpec(Spec, Protocol):  # type: ignore[misc]
-    def ar_scan_workbench(self, issued_at: float | None = None) -> int: ...
+    def ar_scan_workbench(
+        self, issued_at: float | None = None, label: str | None = None,
+    ) -> int: ...
     def ar_clear_workbench(self) -> None: ...
     def ar_live_workbench_depth(self, after_ts: float) -> dict[str, Any] | None: ...
 
@@ -166,8 +173,11 @@ class SpatialIntentBridge:
                         result = {"status": "completed"}
                     else:
                         count = await self._spatial_scan_worker.run_if_idle(
-                            lambda: scanner.ar_scan_workbench(issued_at)
+                            lambda: scanner.ar_scan_workbench(issued_at, request.label)
+                            if request.label is not None else scanner.ar_scan_workbench(issued_at)
                         )
+                        if count:
+                            await self._reconcile_spatial_scan_after_reset()
                         result = (
                             {"status": "failed", "reason": "A workbench scan is already running"}
                             if count is None
@@ -184,6 +194,23 @@ class SpatialIntentBridge:
             )
 
         self._loop.create_task(scan())
+
+    async def _reconcile_spatial_scan_after_reset(self) -> None:
+        intent = self._spatial_intent
+        if intent is None:
+            return
+        with self._spatial_scene_lock:
+            held = self._spatial_held_object
+            if held is None or held.get("state") != "uncertain":
+                return
+            objects = self._native_spatial_objects.copy()
+        try:
+            await asyncio.to_thread(
+                intent.ar_spatial_reconcile_reset_scan, held["object_id"],
+                held["attachment_revision"], objects,
+            )
+        except (AttributeError, RemoteError, RuntimeError, ValueError, OSError):
+            logger.warning("Could not reconcile payload from post-Reset scan", exc_info=True)
 
     def _set_workbench_depth_subscription(self, client_id: str, request: SpatialScanRequest) -> None:
         connection = self._ws_server._connection(client_id)
@@ -278,6 +305,11 @@ class SpatialIntentBridge:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         frames = self._localization.frames
         state = self._interaction_controller.state
+        with self._spatial_scene_lock:
+            unique_label_observation = sum(
+                obj["label"].casefold() == observed["label"].casefold()
+                for obj in self._spatial_objects.values()
+            ) == 1
         staged = {
             "object_id": request.object_id,
             "observation_revision": request.observation_revision,
@@ -294,6 +326,7 @@ class SpatialIntentBridge:
             "attempt_id": request.request_id if request.action == "preview_pickup" else request.attempt_id,
             "attachment_revision": request.attachment_revision,
             "label": observed["label"],
+            "unique_label_observation": unique_label_observation,
             "observed_box_pose": pose_to_matrix(
                 Pose(observed["position"], observed["orientation"])
             ).tolist(),
@@ -342,6 +375,8 @@ class SpatialIntentBridge:
 
         async def prepare() -> None:
             try:
+                # Leave immediate Place free of speculative Preview work.
+                await asyncio.sleep(PLACEMENT_PREPARATION_DELAY_S)
                 await self._placement_prepare_worker.run_if_idle(
                     partial(intent.ar_spatial_prepare_pickup_preview, object_id, revision),
                 )
@@ -516,6 +551,7 @@ class SpatialIntentBridge:
                         )
                         if result.get("status") == "accepted":
                             self._cancel_advisory_preview(client_id)
+                            self._invalidate_placement_preparation(client_id)
                             if isinstance(task_id := result.get("task_id"), str):
                                 self._remember_spatial_owner(task_id, client_id)
                     except (RemoteError, RuntimeError, ValueError, OSError):

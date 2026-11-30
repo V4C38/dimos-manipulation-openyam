@@ -29,6 +29,40 @@ from openyam_coordinator_agentic.gripper_geometry import GripperGeometry
 from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModule
 
 
+@pytest.mark.parametrize("collision_at,short_result", [
+    (.040, "palm_object_collision"), (.055, None), (None, None),
+])
+def test_shorter_sweep_reuses_only_exact_approach_samples(monkeypatch, collision_at, short_result):
+    geometry = object.__new__(GripperGeometry)
+    geometry.parts = []
+    monkeypatch.setattr(geometry, "support_clearance", lambda *args, **kwargs: 1.0)
+    checked = []
+
+    def at_position(position, *_):
+        distance = position[2]
+        checked.append(distance)
+        if collision_at is not None and np.isclose(distance, collision_at, atol=1e-12):
+            return "palm_object_collision"
+        return None
+
+    monkeypatch.setattr(geometry, "_obstruction_at_position", at_position)
+    points = np.empty((0, 3))
+    samples = {}
+
+    def sweep(distance):
+        return geometry.obstruction(
+            np.eye(4), points, None, points, support_z=-1, clearance=.003,
+            approach_distance=distance, sample_checks=samples,
+        )
+
+    assert sweep(.060) == ("palm_object_collision" if collision_at is not None else None)
+    checked.clear()
+    assert sweep(.040) == short_result
+    assert checked == []
+    sweep(.041)
+    assert checked
+
+
 def test_carried_apple_center_fits_visible_shell_and_rejects_flat_patch():
     expected = (.04, -.30, .06)
     center = np.array([.039, -.336, .058])

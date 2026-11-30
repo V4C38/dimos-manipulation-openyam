@@ -318,3 +318,433 @@ in pickup recovery. The live depth check can also report a moved object and
 end the task without automatically trying a fresh detection at the attained
 state. In the rolled-apple batch, the later runner rejections came from the
 configured workspace bounds. Those bounds are independent of association.
+
+### Five-iteration follow-up with radius-free reacquisition
+
+The first two iterations finished without a verified placement. The runner
+received SIGTERM during iteration 03, and the batch ended before 04 and 05.
+Peak sampled temperature was 39 °C. WebXR Reset completed before launcher
+shutdown, and CAN recorded disable commands for all seven motors.
+See the local [batch report](../../tests/recordings/run-id-20261130T181400Z-apple5-radius-free/summary.md).
+
+Three empty-close scans still had partial gripper occlusion after the
+40 mm clearance move. The next build targets 80 mm. Two lost-lift retries
+reacquired the apple with a clear view and failed later at pregrasp IK.
+Replay those retries from the attained joints and compare checked approach
+variants. Record the refreshed center to quantify roll within each retry.
+On reconnect after the interrupted lift, WebXR still published uncertain
+payload at Reset. The runner stopped at its pre-dispatch guard. Trace the
+interruption and reconcile the payload state using fresh evidence before
+retesting resumption.
+
+### Independent retries and automated launcher baseline
+
+The [five-run batch](../../tests/recordings/run-id-20261130T184452Z-apple5-per-step-reconnected/summary.md)
+scored 4/5. Its fifth placement ended at a completed native approach after
+the stationary check rejected a borderline joint-velocity report. The fix
+preserves the task for a checked retry and uses encoder position stability
+to corroborate a borderline velocity.
+
+The [ten-run batch](../../tests/recordings/run-id-20261130T185234Z-apple10-settling/summary.md)
+scored 9/10 at 75% arm speed. Trial 01 recovered a rejected contact and
+missed scan. Trial 02 recovered an empty close and retried placement while
+loaded. Both stayed in the original Place request. In trial 08 the
+gripper still obscured the apple after the first retraction. All three
+redetections failed before Reset. Automated startup cut backend-ready
+to WebXR connect from 16.4 s to 3.0 s. Teardown verified all seven CAN
+disable commands.
+
+The speed baseline is 37.3 s median and 448.5 s total for ten complete
+iteration windows, including retries. The clock starts at initial
+detection and ends at the thermal check after resting verification.
+Clean successful windows include about 15 s of commanded arm trajectory.
+The current 3× target is about 12.4 s per cycle at the same arm speed.
+
+The [first pace batch](../../tests/recordings/run-id-20261130T190308Z-apple5-pace/summary.md)
+scored 5/5. Its clean cycles took 33.1–35.7 s and three pickup recoveries
+raised the median to 53.3 s. Prewarming brought first detection from
+12.2 s to 2.6 s. The next iteration can reuse the same fresh, uniquely
+matched resting detection when it is still current in the scene.
+
+The [short-lift batch](../../tests/recordings/run-id-20261130T190946Z-apple5-short-lift/summary.md)
+scored 4/5 with a 33.7 s median and 29.6 s fastest cycle. Checked 60 mm
+lifts reduced an observed ascent from 2.76 s to 1.77 s without changing
+arm speed. Reset remained part of each cycle.
+
+The [joined-pickup batch](../../tests/recordings/run-id-20261130T191603Z-apple5-joined/summary.md)
+scored 2/5, with verified cycles of 29.9 s and 31.0 s. The first cycle
+used joined pregrasp and insertion. Both used fresh jaw samples from
+the lift to verify the grip without an extra stationary wait. After the
+empty close in trial 03, the workflow made two checked retractions and
+tried three detections before Reset. The prompt-free model subsequently
+classified the damaged apple as an otter. The same saved frame produced
+an apple at 0.549 confidence when explicitly prompted, below the normal
+0.6 threshold. The runner now retries immediately when a matched scan's
+complete fresh scene arrives without the requested target.
+
+Pickup recovery now tries a focused apple prompt on the same fresh RGB-D
+snapshot when the broad detector misses an already accepted apple. The
+saved post-failure frame reproduces the fallback detection at 0.549 with
+the recovery threshold of 0.50. Association still requires a unique lifted
+observation, followed by the usual grasp and native motion checks. General
+Detect continues to use its original threshold. The fallback has offline
+coverage and still needs a physical retry test.
+
+A fresh camera-only preflight still showed the damaged fruit in the same
+position. The broad detector labeled it as an otter, and the focused
+prompt did not return an apple at 0.50 on this new frame. The arm stayed
+unpowered during that check.
+
+The observed route required 11.53 s of commanded arm trajectory and
+about 3.61 s of serial clamp and release. The shortest route in the
+offline sensitivity replay required 9.71 s of modeled arm motion and
+13.32 s including those actuator intervals, before sensing and planning.
+Its shorter standoff and lift have yet to pass a physical clearance
+and grip repeatability test. These results bound the tested routes.
+
+The [payload-model replay](../../tests/recordings/run-id-20261130T191603Z-apple5-joined/replay-payload-overlay.log)
+isolated planner world reconstruction after the jaws close. The baked
+execution worker took 449 ms and the advisory overlay took 39 ms to produce
+the same 178-sample lift. Both paths agreed on 1,124 configuration probes,
+17 palm configurations, and 18 obstacle placements. The obstacle probes
+included carried-only collisions that cleared on removal and returned on
+remount. A second [replay through the opted-in execution worker](../../tests/recordings/run-id-20261130T191603Z-apple5-joined/replay-execution-payload-overlay.log)
+reproduced the match against a baked execution worker at 39 ms versus
+440 ms. OpenYAM opts in to the overlay. A partial edit fails that request
+and retires the worker. The next request supplies fresh inputs to a baked
+worker. The timings and sampled collision results are offline evidence.
+
+The joined batch's three recovery poses were followed by synchronized
+captures timestamped 155 ms, 177 ms, and 47 ms later. A fixed 500 ms wait
+before each scan left about 1.12 s between those capture times and the
+old scan start times. This is potential retry savings before delivery
+and processing time, separate from successful first-attempt cycle time.
+Pickup retries now proceed as soon as the first synchronized post-motion
+pair arrives, with the existing 500 ms fresh-frame timeout.
+
+A [loaded-transfer replay](../../tests/recordings/run-id-20261130T191603Z-apple5-joined/replay-joined-loaded-transfer.log)
+joined transfer and final descent on two archived successful cycles.
+It preserved both release joint targets and estimated savings of 1.00 s
+and 1.15 s. Live execution still pauses at the observation pose for
+fresh optical correction before descending.
+
+A [retreat and Reset replay](../../tests/recordings/run-id-20261130T191603Z-apple5-joined/replay-joined-retreat-reset.log)
+checked both archived successful routes. Every sampled retreat
+configuration passed scoped collision checking. The exact seam and
+every Reset sample passed the ordinary full-scene check. Estimated
+savings were 0.79 s and 0.73 s. This replay does not validate the
+measured seam on the physical arm, so execution still checks the
+attained retreat pose before handing off to Reset.
+
+The resting apple center fit now supplies an analytic Jacobian to the
+same bounded robust solver. Two offline visible-shell fixtures with
+1,084 and 2,112 points had fit medians of 9.0 and 11.4 ms, down from
+13.1 and 16.5 ms respectively, with effectively identical centers.
+These results measure the center solve alone.
+
+The two successful archived close sequences took 2.31 s and 1.99 s.
+Opening and registering the release took 1.29 s and 1.18 s. The jaw
+settle loop now consumes an already buffered first post-command reading
+immediately after using the prior position to establish travel. It keeps
+the configured poll interval for subsequent fresh samples and the same
+arrival, movement, and stability checks. This removes one 50 ms poll
+when the first fresh sample already shows travel. Lift recordings
+showed roughly 135–141 jaw acquisitions per second, so changing to
+three consecutive raw samples would materially shorten the existing
+stability window. The archive lacks raw closure and release samples
+for measuring the live savings.
+
+A [lower-threshold replay of the damaged-apple preflight](../../tests/recordings/run-id-20261130T191603Z-apple5-joined/continuation-detector-035.log)
+found one focused apple detection at 0.471, with a matching image box
+to the broad detector's otter label. The broad detector still missed
+the apple at 0.35. This supports evaluating an explicit requested-label
+scan with fresh depth and shape validation. Production thresholds and
+the initial scan behavior are unchanged.
+
+Known-apple pickup recovery now accepts focused detections down to
+0.45 with a fitted RGB-D apple shell required below 0.50. The normal
+scene scan and association rules are unchanged. The
+[saved RGB-D replay](../../tests/recordings/run-id-20261130T191603Z-apple5-joined/replay-weak-apple-depth.log)
+recovered the damaged fruit in 11 of 12 pairs, including one at 0.493
+whose reconstructed footprint was about 70 by 71 mm. One pair still
+missed. This validates depth lifting and eligibility for association
+on the archived frames. It does not measure physical pickup success.
+
+The bench runner can now request a literal scan label for initial
+acquisition and resting placement verification over WebXR. An explicit
+apple scan uses the focused detector directly and applies the same
+depth-shell check below 0.50. Unlabeled Detect retains the broad scan.
+The [labeled scan replay](../../tests/recordings/run-id-20261130T191603Z-apple5-joined/replay-labeled-workbench-scan.log)
+published apple observations for 11 of 12 archived RGB-D pairs through
+the normal catalog commit. Live WebXR use and cycle timing remain unverified.
+
+The [ten-iteration labeled batch](../../tests/recordings/run-id-20261130T194527Z-apple10-labeled/summary.md)
+acquired and staged the damaged apple in all ten physical iterations.
+All ten failed with `No clear grasp found`. The median failed cycle
+was 52.55 s. After a 5.73 s cold scan, warm acquisitions took a median
+of 0.87 s. The same WebXR client served all iterations at 75% arm speed.
+The hottest between-cycle sample was 43 °C. Final WebXR feedback at Reset
+and all seven CAN motor-disable commands were recorded.
+
+The first trial replay reproduced 137 insertion collisions at the left
+finger sweep. Removing near-bench points changed none of those results.
+Collision witnesses were typically one pixel beyond the apple mask and
+1.89 mm from its measured surface. Focused reannotation with an almost
+identical broad duplicate mask removed still left those edge collisions.
+The learned proposal fallback repeatedly returned zero survivors after
+whole-batch checks that took up to 14 s in trial 02.
+
+An [offline one-pixel ownership check](../../tests/recordings/run-id-20261130T194527Z-apple10-labeled/replay-trial01-focused-narrow.log)
+recovered three fitted contacts in trial 01. It required two same-depth
+neighbors from the known apple mask, proximity to the measured surface,
+and exclusion from every distinct detector mask. The
+[trial 09 replay](../../tests/recordings/run-id-20261130T194527Z-apple10-labeled/replay-trial09-focused-narrow.log)
+also recovered three contacts with the same rule. These are fitted
+candidates before native planning and measured contact validation.
+
+Live pickup now claims a one-pixel rim only when two existing apple
+pixels corroborate its depth, the point lies within 2 mm of the measured
+apple cloud, and no distinct detection claims it. If the broad detector
+misses the known apple, a focused mask can supply the fresh annotation
+after matching the existing source depth. An almost identical broad
+mask may be treated as a duplicate. The
+[production-path replay](../../tests/recordings/run-id-20261130T194527Z-apple10-labeled/validate-production-apple-ownership.log)
+ran through the scan, live snapshot, and grasp filtering. It recovered
+three fitted contacts on both archived trials. Physical pickup behavior
+with this change is unverified.
+
+The [native route replay](../../tests/recordings/run-id-20261130T194527Z-apple10-labeled/validate-native-recovered-apple-routes.log)
+accepted all six fitted candidates from the two archived trials, using
+the recorded home feedback, calibrated model, and a checked 60 mm lift.
+The joined approach trajectories ran 4.15–4.77 s in the planner.
+The replay verifies native planning and collision admission from the
+recorded states. It does not exercise measured jaw closure or placement.
+
+The [five-iteration physical edge-ownership batch](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/summary.md)
+verified three placements, with a 29.74 s median verified cycle. The
+first passed after a measured placement retry. The next two passed on
+their first Place. Trial 04 held the apple but missed release height by
+13.77–14.39 mm in three placement attempts. The existing correction
+changed XY while commanding the original Z. The arm returned to Reset
+with jaw opening near 0.386. The next trial found no apple in the work
+area across all three scans. The image and jaw feedback are consistent
+with retained payload at Reset. The camera did not confirm the apple's
+final location. The highest between-cycle motor temperature was 37 °C
+and all seven motor-disable commands were observed at shutdown.
+
+Release correction now commands up to 8 mm below the nominal target
+when fresh feedback shows the payload is still high. It uses the same
+loaded Cartesian collision validation and remeasures the attained pose
+before opening. In the
+[native release replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/replay-trial04-release-height.log),
+all three trial 04 attained states admitted the existing XY correction
+plus that descent. The modeled payload ended 9.77 mm above the bench.
+The same model rejected 10 mm of downward compensation. Physical tracking
+and release after the correction remain unverified.
+
+The [direct retreat replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/replay-trial02-direct-retreat.log)
+planned a single move to the existing extended retreat from trial 02's
+measured release pose. All 237 scoped trajectory samples passed, the
+endpoint passed the full-scene check, and Reset planned from there.
+The 2.36 s direct plan would save an estimated 1.23 s against the
+recorded two moves and intermediate wait. The nominal endpoint passed
+full-scene checking in the planner while the corresponding attained
+pose failed it, so predicted nominal clearance alone cannot choose the
+fast route. The runtime keeps its measured clearance handoff.
+
+Apple placement now prefers the direct extended retreat. If native
+planning returns no route, it tries the nominal retreat before any
+motion and preserves the usual measured extension from there. A
+selected direct retreat uses the existing 25 mm extension and leaves
+no second extension. The workflow verifies the selected endpoint and
+requires fresh full-scene clearance before Reset. The replay estimates
+1.23 s saved when the second move would have been needed and about
+0.62 s added when the nominal move would have cleared. Net physical
+timing remains unverified.
+
+The existing startup detector warmup now warms the focused apple model
+as well as the broad detector, without publishing an observation. It
+yields to an active scan between models and leaves foreground loading
+available if either warmup fails. The
+[saved-frame GPU benchmark](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/benchmark-focused-detector.log)
+measured 1.41 s to load and make the first focused prediction after
+broad warmup, and 30 ms median for seven warm predictions. It measures
+detector work alone. The bench's last cold scan took 6.10 s including
+other work, and the startup overlap needs a physical timing check.
+
+The learned-grasp fallback now reuses each candidate's pose and
+recentering geometry across contact-depth variants. It also delays
+normal projection until the existing capture checks pass. A
+[synthetic preparation benchmark](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/benchmark-grasp-variant-transforms.log)
+generated the same coordinates for 3,200 variants in 50 ms median,
+down from 157 ms. That benchmark isolates candidate construction and
+does not time collision checks. A separate
+[palm prefilter replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/benchmark-palm-prefilter.log)
+matched all decisions on three archived inputs but showed inconsistent
+timing, so the existing palm check remains in use.
+
+The shorter grasp approach now reuses collision results at exactly
+matching sampled positions when the pose, geometry, and clearance
+inputs match. Different sample positions and changed scene inputs
+are checked normally. The
+[paired sweep replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/benchmark-sweep-prefix.log)
+preserved all 455 paired 60 mm and 40 mm decisions across three
+archived scenes. Median paired check time changed from 252 to 132 ms,
+448 to 228 ms, and 225 to 117 ms. These are timings for paired rejected
+approaches, before retry planning and motion.
+
+All five verified lifts in the edge run used a contact correction, which
+previously prevented any grasp from entering the reuse history. The
+workflow now records the commanded correction after the attained contact
+checks and verified lift, and can try another stored seed if the nearest
+one fails its fresh geometry checks. All native motion checks still run.
+In the [history replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/replay-verified-apple-history.log),
+the prior corrected command passed the fresh geometry checks for trial
+02. The other three subsequent scenes still needed a full fit. Trial 02
+spent about 2.27 s on the full fit, which bounds the potential saving
+before the fresh seed and native planning costs.
+
+Automatic Preview geometry now waits 250 ms for an immediate Place and
+is canceled when Place is accepted. Explicit Preview retains its direct
+path. In the edge batch, Place followed the runner's staged receipt by
+59–67 ms. The background source prep still ran during Execute and took
+about 0.65–0.68 s. The amount of that work the live change avoids remains
+unmeasured.
+
+The [shell projection replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/benchmark-ellipsoid-projection.log)
+preserved full grasp-fit reports and candidate order over seven repeats
+per edge scene. It reused exact projections across translated candidates
+and reduced individual fit medians by 4–39 ms. All comparison assertions
+passed. Open3D reported one remaining allocation on interpreter teardown.
+
+The [authorized destination replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/replay-authorized-destination-routes.log)
+planned the existing 100 mm alternatives for edge trials 02 and 03 at
+75% speed, including pickup, loaded descent, retreat, and Reset. Moving
+in +Y gave the shortest modeled nominal routes, 12.36 s and 12.32 s.
+That saves 0.44 s and 0.15 s against the modeled directions used in the
+physical runs, mostly in Reset. Those times are commanded motion alone.
+Changing only the destination direction leaves too little time for jaw
+travel, sensing, and settling to meet a 12.45 s cycle. The configured
+destination policy remains the same.
+
+At this checkpoint all 399 repository Python tests and 21 runner tests
+passed. The [fresh bench image](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/route-preflight.jpg)
+still showed no apple in the work area. No powered run was started.
+
+The workflow can now reuse raw joint feedback from the matched native
+Reset operation's final hold. It requires the configured home position
+tolerance, stationary velocity, and at least three fresh samples covering
+200 ms. Missing or insufficient history falls back to the existing
+polling. The edge batch spent 0.32–0.49 s between native Reset arrival
+and task completion. Savings from reusing that feedback are unmeasured.
+The Reset history path now projects raw joint samples directly. It
+returns the same encoded samples as the pose history without computing
+forward kinematics for a joint-only check.
+
+The [loaded lift and transfer replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/replay-gated-loaded-lift-transfer.log)
+accepted a stationary join in four archived attempts. Only 0.19–0.28 s
+of the measured handoff remained after native settling. Actual lift
+seam joints differed from the planned seam by 0.021–0.027 rad. A live
+handoff would need the measured lift and grip check plus route
+revalidation before lateral motion. The live handoff stays in place.
+
+Native task arrival can now complete as soon as the existing 400 ms
+raw endpoint window proves stationary arrival and the native controller
+acknowledges completion. This path no longer waits for the separate
+500 ms near-pose timer. The timer-based fallback, fault and timeout
+behavior remain unchanged. The four successful edge Place commands
+spent between 0.50 and 0.68 s total beyond the minimum hold windows
+across their qualified arrivals. Those measurements are upper bounds
+on the potential saving. The archive has terminal hold summaries and
+lacks the earlier raw window for each arrival.
+
+After an exhausted placement motion failure, the active task can now
+attempt a checked setdown at the source where it picked up the still-held
+object. It uses the normal loaded approach and measured release, then
+retreats and returns to Reset. The original placement still counts as a
+failure. If the setdown cannot be completed, the existing Reset recovery
+continues. The
+[trial 04 native planning replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/replay-trial04-return-source-20mm.log)
+admitted a 1.69 s loaded route to the original source through its 20 mm
+observation pose. With the extended retreat and Reset, the modeled arm
+motion took 6.80 s. The replay used the reconstructed payload and scene.
+Measured setdown and availability for the next physical cycle are unverified.
+
+The source setdown now checks fresh jaw obstruction and samples the
+pickup footprint in current depth before attempting recovery. The
+sampled area includes the 10 mm lateral release allowance. Before opening,
+the measured payload must also be within that allowance and 10 mm
+vertically of the original source. On five
+[archived frames](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/replay-source-support.log)
+near the failure, the first three failed the footprint check and the
+last two passed. A task-level regression covers returning to a refreshed
+pickup pose, releasing, preserving the original failure, and returning
+to Reset once.
+
+A transient pickup depth failure before motion now has its own two
+retries. Failed redetections count toward the same budget. The retries
+keep the arm at its attained pose and leave the grasp-attempt budget
+available. A replaced or cleared source still invalidates the task's
+original observation.
+
+The [short route grid](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/replay-minimum-commanded-route.log)
+found an 11.58 s commanded route for edge trial 02 using a 25 mm
+standoff, 45 mm lift, and +Y placement through nominal retreat and Reset
+at 75%. It kept the separate contact correction. Trial 03's two adjacent
+archived frames rejected the tested approach geometries. Its exact
+acquisition was not archived. The fastest approved modeled route leaves
+0.87 s of the 12.45 s cycle target for all other work. The configured
+motion distances remain unchanged.
+
+The [release tracking replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/measure-release-hover-errors.log)
+showed that trial 04 was 1.15 mm low at the observation pose and 14.41 mm
+high after descent. The measured hover Z offset did not predict the
+release error, so the existing correction stays based on attained release
+feedback. A [fresh bench image](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/short-route-preflight.jpg)
+still showed no apple in the work area.
+
+The [partial-open finger replay](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/replay-partial-open-finger-sweep.log)
+tested the current 80% pre-contact opening along the approach. None
+of four archived fitted contacts cleared the modeled apple at that
+opening. With the profile's tracking perturbations, the minimum
+accepted openings were 96%, 85%, 88%, and 90%. The full pre-contact jaw
+stage therefore stays after the checked approach. The archive did not
+provide a fitted shell for trial 04's learned fallback.
+
+The [wider infrared preflight](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/wide-bench-preflight.jpg)
+also showed no apple on the work surface. Its final location remains
+unconfirmed and the arm stayed unpowered.
+
+Consecutive focused scans for the same label now wait for a synchronized
+pair newer than both timestamps from the previous scan, when a new pair
+is needed. The wait is limited to 500 ms. Logs retain both selected
+capture timestamps. The last three zero-detection scans in edge trial
+05 were about 300 ms apart, with the 6 Hz recorder receiving new frames
+between them. Frame reuse is unlikely to explain that missing apple.
+
+The [cycle timing audit](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/goal-timing-audit.json)
+recomputed the 37.3365 s reference median and the 29.7430 s verified
+median of the most recent physical batch at the same 75% arm speed.
+The benchmark counts each iteration's detection, retries, Reset,
+resting verification, and thermal check. The measured median improved
+by 1.26×. The complete-cycle target remains 12.4455 s and at least four
+of five verified placements. None of the tested motion routes plus
+observed jaw travel fit that time, even before sensing and settling.
+
+The current offline checkpoint passed 412 repository Python tests,
+77 focused native tests, 30 launcher startup tests, Core type checking
+and 679 Core tests, 427 WebXR unit tests, seven launcher browser tests,
+and 17 WebXR browser tests with artifact validation. The combined
+integration command stopped at OS dependency setup for lack of
+noninteractive sudo. The focused jobs used the installed dependencies.
+The [verification preflight](../../tests/recordings/run-id-20261130T200106Z-apple5-edge/goal-verification-preflight.jpg)
+again showed no apple in the work area. A new physical batch and
+verification of the latest recovery and timing changes remain blocked
+on having a test object in reach.
+
+After the apple was returned, the [resumed physical batch](../../tests/recordings/run-id-20261130T210910Z-apple5-resumed/summary.md)
+verified all five placements on the first attempt. The median complete
+cycle was 28.17 s at 75% arm speed, a 1.33× improvement against the
+37.34 s reference. It meets the success-count target and remains above
+the 12.45 s cycle target. The hottest between-cycle sample was 38 °C.
+Final Reset and all seven motor-disable commands were verified.

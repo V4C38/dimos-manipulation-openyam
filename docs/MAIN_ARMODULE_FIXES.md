@@ -9,10 +9,12 @@ Use this tracker for shared changes developed or diagnosed in the OpenYAM integr
 | Planning worker startup | Send the worker the base AR manipulation config and explicit planner specification when its subprocess has no need for application-side config subclasses. Check serialization, model identity, and trajectory equivalence. | OpenYAM preview replay produced identical samples and fell from 6.10 s to 3.46 s. Main repo verification is pending. |
 | Execute status and control | Keep Execute in Planning until dispatch and Executing between legs, even when presenting retained plans. Keep manual arm control and mini panels available in agent mode. | Live WebXR task trace and browser agent-mode regression. |
 | Reset after grip loss | Keep WebXR Reset available with a held or uncertain payload. Include attached geometry in the Reset plan and track unconfirmed motion separately from grip confidence. | Live native state showed Idle after Resume, while an uncertain apple attachment continued to reject Reset. |
+| Payload reconciliation after Reset | Allow a normal workbench scan to clear an interrupted attachment when fresh observations confirm the object on its support, separate from its modeled held position, and native jaw and joint feedback confirm the arm is stationary at Reset. | The field batch showed a resting apple and a stale uncertain attachment after WebXR Reset. Runtime and intent regressions cover accepted and rejected observations. |
 | Jaw feedback freshness | Supply acquisition timestamps with jaw positions. Count advancing source samples for close, reopen, hold and lost-payload reconciliation. | An offline reproduction let one cached sample confirm a hold or clear a payload when polling supplied the timestamps. The local OpenYAM path now uses its connection acquisition stamp. |
 | Emergency stop and thermal state | Keep the resume control available to explain the current state while allowing the controller to deny motion during true thermal protection. Treat a torque-enabled hold as an active load during hardware testing. | Joint 2 reached 65°C while holding after a thermal pause. The rest procedure belongs in the main repo hardware instructions if it maintains the same bench. |
 | WebXR landing and menu | Verify the opt-in autoconnect toggle, its persisted setting and disconnect behavior, and the movement-speed slider layout. | Landing connection unit and browser coverage. |
 | Launcher page lifecycle | Suspend the elapsed and connection clocks on pagehide and restore them from their existing time origins when the browser restores the page. | The full WebXR unit run exposed a timer callback against a retired launcher page. The local lifecycle regression exercises page-cache restoration. |
+| Launcher WebXR startup | Prepare the WebXR production assets while the paired blueprint starts. Start serving only when the matching backend is ready, and cancel preparation when that backend stops or fails. | In the serial flow the WebXR client connected 16.4 seconds after a running OpenYAM blueprint. Launcher tests cover concurrent build, readiness, and cancellation. |
 | Agent voice input | Verify that selecting the agent textbox starts capture after microphone permission is granted and that denial or capture failure is shown in the UI. | Browser permission coverage exists. Physical microphone capture still needs verification. |
 | Shared spatial UI | Verify the Realsense d435i mini panel, selected and hovered depth, detect and clear, object action placement and animation, and restoring a moved draft from the original box. | Workbench camera and spatial placement browser coverage. |
 | Workbench camera marker | Anchor the WebXR marker and frustum to the same RGB optical pose. Prefer the current live-depth pose over scan metadata. Keep the debug axes at the camera link and render depth points in robot coordinates. | The recorded bench calibration reconstructs the fiducial center to within 0.4 mm in arm coordinates. Renderer regression covers a live optical pose that differs from the scan pose. Headset verification is pending. |
@@ -21,6 +23,7 @@ Use this tracker for shared changes developed or diagnosed in the OpenYAM integr
 | Placement completion | Use the localization wizard's animated success glyph for the user and arm task notes. Keep terminal task outcomes separate from robot activity. | WebXR notification and arm presentation regression. |
 | Spatial Stop and Reset | Confirm native cancellation before retiring the spatial workflow. Make Reset available once the controller reports the stop resumable and send it after confirmed Resume. | Native cancellation and Core recovery sequencing regressions. |
 | Detection Clear | Publish only observed detections in the visible catalog. Keep held-object presentation and internal pickup retry geometry on their existing paths. | Catalog replay and Clear regressions include a retained apple snapshot. |
+| Focused workbench scan | Accept an optional literal label in a WebXR scan and preserve the original scan request correlation and clear fence. | Protocol, Core dispatch, and concurrent clear coverage. The per-label confidence and shape check belong to OpenYAM. |
 | Apple box height | Extend the displayed lower face when the measured apple surface supports a fit to the bench. Keep the placement center and collision proxy anchored to measured geometry. | Five RGB-D replays recover 12.8–23.2 mm of clipped height. Native RoboPlan reproduced bench contact with a full-height collision box. |
 | Spatial transport | Keep preview and execution identities bound to the correct bulk session, preserve replacement request ordering, and retain valid observations until updated or cleared. | Bulk transport and spatial intent regressions. |
 
@@ -56,8 +59,10 @@ Start comparisons in `dimos-ar/dimos/ar/manipulation/` and `dimos-ar/dimos/ar/re
   Native parity checks passed in this integration. Main ARModule verification
   is pending.
 - Execution can also retain its worker on attachment and release. Each
-  authoritative scene selects the exact baked carried model, and the
-  planning generation and dispatch fence still retire stale plans.
+  authoritative scene selects the exact carried geometry, and the planning
+  generation and dispatch fence still retire stale plans. OpenYAM opts in
+  to the RoboPlan overlay. A partial scene edit retires that worker and the
+  next request starts a clean baked worker with fresh inputs.
   The archived OpenYAM lift reproduced all 273 samples while reducing
   first-attachment planning from 5.49 s to 0.73 s. Main ARModule
   verification is pending.

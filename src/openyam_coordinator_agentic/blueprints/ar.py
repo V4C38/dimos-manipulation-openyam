@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import math
 import os
 import threading
@@ -36,6 +37,8 @@ from openyam_coordinator_agentic.workspace_module import (
     WorkspaceManipulationModule,
 )
 
+_JAW_HISTORY_LIMIT = 1024
+
 
 class ARCheckedManipulationConfig(ARManipulationModuleConfig, WorkspaceManipulationConfig):
     gripper_feedback_travel: tuple[float, float]
@@ -51,7 +54,7 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._jaw_feedback_lock = threading.Lock()
-        self._jaw_feedback: tuple[float, float | None] = (0.0, None)
+        self._jaw_feedback: deque[tuple[float, float | None]] = deque(maxlen=_JAW_HISTORY_LIMIT)
 
     @rpc
     def start(self) -> None:
@@ -73,15 +76,23 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
         closed, opened = self.config.gripper_feedback_travel
         opening = (position - closed) / (opened - closed)
         with self._jaw_feedback_lock:
-            if sample.ts > self._jaw_feedback[0]:
+            if not self._jaw_feedback or sample.ts > self._jaw_feedback[-1][0]:
                 valid_opening = opening if math.isfinite(opening) and 0 <= opening <= 1 else None
-                self._jaw_feedback = (sample.ts, valid_opening)
+                self._jaw_feedback.append((sample.ts, valid_opening))
 
     def _get_group_gripper_measurement(self, group: PlanningGroup) -> tuple[float, float | None]:
         if not self._group_gripper_task(group):
             return 0.0, None
         with self._jaw_feedback_lock:
-            return self._jaw_feedback
+            return self._jaw_feedback[-1] if self._jaw_feedback else (0.0, None)
+
+    def _get_group_gripper_measurements_since(
+        self, group: PlanningGroup, after_ts: float,
+    ) -> list[tuple[float, float | None]]:
+        if not self._group_gripper_task(group):
+            return []
+        with self._jaw_feedback_lock:
+            return [sample for sample in self._jaw_feedback if sample[0] > after_ts]
 
     def _initialize_execution(self) -> None:
         super()._initialize_execution()
@@ -104,28 +115,37 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
         if path.pregrasp is None or path.grasp is None or path.attachment_revision is not None:
             raise ValueError("Pickup transit requires an unladen grasp candidate")
 
+        offered_pickup_id = None
+        offered_joined = False
+
         def checked_transit():
             checked = None
 
-            def retain(plan, feedback, scene):
-                nonlocal checked
+            def retain(plan, feedback, scene, joined):
+                nonlocal checked, offered_pickup_id, offered_joined
                 checked = plan, feedback, scene
+                offered_pickup_id = plan.plan.plan_id
+                offered_joined = joined
 
             # An advisory plan uses the native module's default speed. Always
             # compare the resulting start and scene in the execution owner.
             preview_placement_path(
-                self._adapter, context.group_id, [path], retain_pregrasp=retain,
+                self._adapter, context.group_id, [path], retain_pickup=retain,
             )
             return checked
 
         def wire(pose):
             return {"position": pose.position.to_list(), "orientation": pose.orientation.to_list()}
 
-        return dict(self._runtime.task_command(
+        result = dict(self._runtime.task_command(
             context, "plan_grasp_transit",
             {"pregrasp": wire(path.pregrasp), "grasp": wire(path.grasp)},
             checked_transit=checked_transit,
         ))
+        reused = offered_pickup_id is not None and result.get("plan_id") == offered_pickup_id
+        result["_pickup_path_reused"] = reused
+        result["_pickup_contact_joined"] = reused and offered_joined
+        return result
 
 
 def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
@@ -133,6 +153,7 @@ def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
     worker = PlanningWorkerSpec(
         module_class="openyam_coordinator_agentic.checked_motion:CheckedPlanningModule",
         configuration=worker_configuration,
+        execution_payload_overlay=True,
     )
     asset_model = make_ar_openyam_model().model
     # The GLB stores link-local mesh geometry. Its existing signature identifies

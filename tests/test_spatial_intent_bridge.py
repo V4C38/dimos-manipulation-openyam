@@ -169,6 +169,32 @@ def test_reset_detaches_running_geometry_preparation_without_publishing_a_plan()
         app._placement_prepare_worker.close()
 
 
+def test_immediate_place_cancels_speculative_preview_geometry():
+    app, owner, sent, admitted, _ = bridge()
+    app._spatial_objects["cup"]["label"] = "apple"
+    request = stage(owner)
+    target = owner.target_for("object", "cup")
+
+    async def run():
+        app._loop = asyncio.get_running_loop()
+        app._spatial_intent.ar_spatial_prepare_pickup_preview = lambda *_: pytest.fail(
+            "Immediate Place already owns the pending work"
+        )
+        app._prepare_released_placement("a", target)
+        job = app._placement_preparation
+        await asyncio.sleep(0)
+        app._on_spatial_intent_request(request, "a")
+        await asyncio.gather(job, return_exceptions=True)
+        assert job.cancelled()
+        assert app._placement_preparation is None
+        assert len(admitted) == 1 and sent[-1][1]["status"] == "accepted"
+
+    try:
+        asyncio.run(run())
+    finally:
+        app._placement_prepare_worker.close()
+
+
 def test_place_uses_actor_and_freezes_full_pose_once():
     app, owner, sent, admitted, _ = bridge()
     request = stage(owner)

@@ -285,13 +285,13 @@ export class SpatialController {
     const keep = !!this.draftReference?.attachment_revision;
     if (!keep && this.draft) this.resetPlacement();
   }
-  scanObjects(): void {
+  scanObjects(label?: string): void {
     if (this.scanStatus.pending) return;
     const requestId = `scan-${++this.serial}`;
     this.pendingScan = { requestId, startedAt: this.port.now() };
     this.scanMessage = "";
     try {
-      this.port.send(encodeSpatialScan(requestId));
+      this.port.send(encodeSpatialScan(requestId, "scan", true, label));
     } catch {
       this.pendingScan = null;
       this.scanMessage = "Could not send object scan";

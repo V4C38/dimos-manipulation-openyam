@@ -143,6 +143,7 @@ class SpatialScanRequest:
     request_id: str
     action: Literal["scan", "clear", "depth"] = "scan"
     enabled: bool = True
+    label: str | None = None
 
     @classmethod
     def decode(cls, data: dict[str, Any]) -> SpatialScanRequest:
@@ -150,7 +151,13 @@ class SpatialScanRequest:
         enabled = data.get("enabled", True)
         if action not in {"scan", "clear", "depth"} or type(enabled) is not bool:
             raise ValueError("invalid workbench action")
-        return cls(required_identifier(data.get("request_id"), "request_id"), action, enabled)
+        label = data.get("label")
+        if label is not None:
+            if action != "scan" or not isinstance(label, str) or not 1 <= len(label) <= 64:
+                raise ValueError("invalid workbench scan label")
+            if label != label.strip() or not label.isprintable():
+                raise ValueError("invalid workbench scan label")
+        return cls(required_identifier(data.get("request_id"), "request_id"), action, enabled, label)
 
 
 def validate_objects(value: object) -> list[dict[str, Any]]:

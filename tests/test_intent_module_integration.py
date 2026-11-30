@@ -195,6 +195,46 @@ def test_resume_revisits_uncertain_payload_when_fresh_empty_feedback_arrives(int
     assert module._task_runtime.ar_reconcile_empty_payload.call_count == 2
 
 
+@pytest.mark.parametrize(
+    "mode", ["resting", "ambiguous", "initial_ambiguity", "missing", "airborne", "native_reject"]
+)
+def test_reset_scan_reconciles_only_corroborated_resting_payload(intent_module, mode):
+    module, _ = intent_module
+    staged, admission = _admission()
+    task_id = module.ar_spatial_admit(
+        {**staged, "label": "apple", "unique_label_observation": mode != "initial_ambiguity"},
+        admission,
+    )["task_id"]
+    module._gateways[task_id].retire()
+    module.ledger.finish(task_id, "cancelled", "Controlled stop")
+    intent = module.ledger.resolve(task_id)
+    module._held = replace(HeldObject.after_closure(intent, np.eye(4), 1), state="uncertain")
+    module._task_runtime.ar_reconcile_empty_payload.return_value = mode != "native_reject"
+    row = {
+        "object_id": "fresh-apple", "state": "observed", "frame_id": "world",
+        "label": "apple", "timestamp": time.time(), "size": intent.box_size,
+        "position": (0.30, 0.10, 0.0),
+    }
+    if mode == "missing":
+        del row["timestamp"]
+    elif mode == "airborne":
+        row["position"] = (0.30, 0.10, 0.15)
+    objects = [row] if mode != "ambiguous" else [row, {**row, "object_id": "other"}]
+
+    module.ar_spatial_reconcile_reset_scan(staged["object_id"], 1, objects)
+
+    assert (module._held is None) is (mode == "resting")
+    if mode in {"resting", "native_reject"}:
+        group, identifier, revision, evidence = (
+            module._task_runtime.ar_reconcile_empty_payload.call_args.args
+        )
+        assert (group, identifier, revision) == ("arm", staged["object_id"], 1)
+        assert evidence["position"] == (0.30, 0.10, 0.0)
+        assert evidence["timestamp"] == row["timestamp"]
+    else:
+        module._task_runtime.ar_reconcile_empty_payload.assert_not_called()
+
+
 def test_actual_failed_publication_releases_agent_and_native_but_does_not_reconsume(
     intent_module,
     monkeypatch,

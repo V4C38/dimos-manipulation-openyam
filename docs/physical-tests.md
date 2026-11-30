@@ -60,7 +60,8 @@ For each iteration:
 Retry a recoverable failed operation up to twice after its initial attempt,
 within the same iteration. A successful retry resumes at the next operation.
 If the gripper reports fully closed during pickup and reopens successfully,
-make a short checked upward move to clear the camera view. Capture a fresh
+make a checked upward move of up to 8 cm, capped by the configured lift
+distance, to clear the camera view. Capture a fresh
 synchronized RGB-D pair, run object detection again, and plan a new grasp
 while keeping the original placement destination. If the jaws close fully
 after the lift, reuse the attained clearance or lift only enough to reach it,
@@ -68,15 +69,25 @@ then rescan and retry in the same Place request. A dropped apple can roll.
 Reacquire a unique fresh detection of the requested object anywhere in the
 camera view, including well away from the old grasp. The next grasp and
 transport use normal workspace and collision checks from the new source.
-The pickup workflow allows two grasp attempts per Place request.
-The batch runner allows three tries per iteration, including
-the initial try, for recoverable failures.
+If the retry cannot plan a pregrasp from the attained clearance and has
+made no approach motion, it tries one checked retraction toward the base
+of up to 5 cm at that height. It rescans from the new pose before planning
+the remaining grasp attempt.
+The pickup workflow allows an initial grasp and two grasp retries per Place
+request. Pregrasp planning has its own two retries before each grasp attempt.
+If the first scan after a failed close or lost lift misses the object, try a
+short checked retraction at the attained height and capture fresh RGB-D again.
+Use up to two retries for each recoverable substep. Detection, staging,
+pregrasp, grasp, preplace, placement approach, release, and resting-position
+verification have separate budgets. A completed Place that misses the resting
+position criterion can use up to two corrections toward the original target.
+Exhaustion of a native substep ends the iteration.
 Manual WebXR Place uses the same pickup retry workflow. After a recoverable
-planning or contact failure, it rescans from checked Reset. After a failed
-close that safely reopens at the original support, it clears the camera view
-and rescans there. Both preserve the original placement target.
-Retry a detection miss at detection and an IK or missing grasp pose failure
-at Place. Refresh invalidated prerequisites and check the measured arm,
+planning failure, it rescans from the attained pose. After contact or a
+supported release, it clears the camera view before rescanning. These paths
+preserve the original placement target.
+Retry a detection miss at detection and a pregrasp IK or missing grasp pose
+failure at pregrasp. Refresh invalidated prerequisites and check the measured arm,
 object, and gripper state before retrying. If both retries fail, record one
 failed iteration, use WebXR **Reset** to return to supported home, verify home
 from fresh feedback, and start the next iteration. Apply this sequence to
@@ -88,10 +99,37 @@ and send WebXR **Reset** immediately. Prioritize recovery over logging and
 diagnosis. If the interruption disconnects the last client and triggers a
 controlled stop, reconnect to the same WebXR session. Use **Resume** when the controller
 allows it, then select **Reset** and wait for completion and fresh home
-feedback. Follow [Arm safety](safety.md#supported-shutdown) for recovery and
+feedback. The next Detect can reconcile a retained uncertain payload using
+the fresh bench observation and fresh jaw and joint feedback at Reset.
+Follow [Arm safety](safety.md#supported-shutdown) for recovery and
 shutdown.
 
 ## WebXR placement batch runner
+
+After camera calibration and workspace inspection, use the physical supervisor
+with an idle browser launcher configured for the run's workspace profile.
+
+```bash
+node tools/run-physical-bench.mjs "$CONFIG"
+```
+
+The supervisor uses the launcher controls for startup and shutdown. It starts
+the CAN observer and synchronized RGB-D recorder, then passes the launcher
+WebXR URL to the batch runner. It saves logs and captures beside the input
+configuration, including `resolved-config.json` and `supervisor.jsonl`.
+The default launcher is `http://127.0.0.1:8790/`. Pass a different local
+launcher URL as the second argument. Set `OPENYAM_BENCH_CAN_INTERFACE` if
+the bench uses an interface other than `can0`.
+
+The supervisor uses the batch client's final Reset feedback for routine
+shutdown. If that feedback is unavailable or stale, it attempts WebXR Reset
+before stopping the launcher. If recovery fails, the launcher and CAN
+observer remain available. A termination signal stops the batch and enters
+the same recovery procedure. For sessions that must outlive the invoking
+shell, start the supervisor in a separate session with `setsid`.
+
+Use the direct WebXR runner when you already have an active launcher-managed
+bench session and camera capture.
 
 The runner opens the WebXR app in Chromium with an emulated headset and live
 camera input. When a reset is needed, it uses WebXR **Reset**, waits for the
@@ -107,6 +145,7 @@ Prepare a local JSON configuration with the following fields.
 | `live_color_file`, `camera_pose_file` | Live camera JSON and calibrated pose JSON |
 | `group`, `home_joints` | Manipulator group and reset joint values by joint name in radians |
 | `attempts` | One entry per requested run with unique `id`, object-label regex `target`, and XYZ `shift_m` |
+| `attempts[].scan_label` | Optional literal detector label matching `target`, used for acquisition and resting verification |
 | `attempts[].initial_try` | Optional next try number when resuming an interrupted iteration after verifying it is safe to continue |
 | `attempts[].authorization` | `{"mode":"workspace","min_m":[...],"max_m":[...]}` for checked XYZ bounds |
 | `attempts[].alternatives` | Optional array of additional `shift_m` and `authorization` pairs with checked workspace bounds |
@@ -121,8 +160,19 @@ node tools/run-webxr-bench.mjs "$CONFIG"             # Advisory Preview only
 node tools/run-webxr-bench.mjs "$CONFIG" --execute   # Authorized physical batch
 ```
 
-The runner connects and localizes once. Its stdout and `batch.jsonl` record
-stage events. Its atomic `summary.json` records task IDs, outcomes, home
+The runner connects and localizes once. Each completed iteration records
+`cycle_s` from its first sensing step through resting verification and Reset,
+including any retries. Launcher startup and teardown are timed separately.
+Its stdout and `batch.jsonl` record
+stage events, process IDs, and the failed condition when dispatch is rejected.
+Run the client under a supervisor that will stay up for the full batch,
+including retries and cooldown. Avoid command timeouts that terminate the
+browser together with the runner. On interruption with a live client, the
+runner attempts WebXR Reset before closing the page. If the connection is
+lost, recover through the launcher-managed WebXR session immediately.
+The runner's `--reset` mode connects to that session and only sends WebXR
+Reset if needed. Give it a new evidence output directory.
+Its atomic `summary.json` records task IDs, outcomes, home
 feedback, and interruptions. Report completed iterations in the run summary
 and retain motion-bearing attempt counts as diagnostics.
 Workspace alternatives take the first configured 10 cm shift that keeps the

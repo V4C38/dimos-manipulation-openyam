@@ -46,6 +46,7 @@ class StagedTarget:
     attempt_id: str | None = None
     attachment_revision: int | None = None
     label: str = "Held object"
+    unique_label_observation: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "object_pose", rigid_matrix(self.object_pose))
@@ -79,6 +80,7 @@ class AcceptedIntent:
     attempt_id: str | None = None
     attachment_revision: int | None = None
     label: str = "Held object"
+    unique_label_observation: bool = False
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,7 @@ class IntentLedger:
                 attempt_id=staged.attempt_id,
                 attachment_revision=staged.attachment_revision,
                 label=staged.label,
+                unique_label_observation=staged.unique_label_observation,
             )
             try:
                 reserve(intent)

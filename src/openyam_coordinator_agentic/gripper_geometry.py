@@ -1,5 +1,6 @@
 """Collision geometry in TCP coordinates for grasp and insertion filtering."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -16,6 +17,42 @@ _SHELL_RADIUS = np.sqrt(1 - _SHELL_HEIGHT**2)
 _ELLIPSOID_SHELL = np.column_stack(
     (_SHELL_RADIUS * np.cos(_SHELL_AZIMUTH), _SHELL_RADIUS * np.sin(_SHELL_AZIMUTH), _SHELL_HEIGHT)
 )
+
+
+@dataclass(frozen=True)
+class _PadPlanes:
+    normals: np.ndarray
+    offsets: np.ndarray
+    rates: np.ndarray
+    advance_end: int
+    withdraw_end: int
+
+    @classmethod
+    def from_hull(cls, planes: np.ndarray, inward: int) -> "_PadPlanes":
+        rates = inward * planes[:, 1]
+        advance, withdraw = rates > 1e-8, rates < -1e-8
+        order = np.concatenate((
+            np.flatnonzero(advance), np.flatnonzero(withdraw), np.flatnonzero(~(advance | withdraw)),
+        ))
+        advance_end = int(advance.sum())
+        withdraw_end = advance_end + int(withdraw.sum())
+        return cls(
+            np.ascontiguousarray(planes[order, :3]), planes[order, 3], rates[order[:withdraw_end]],
+            advance_end, withdraw_end,
+        )
+
+    def contact_interval(
+        self, points: np.ndarray, jaw_travel: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        # Bounds of the feasible jaw travel are the intersection of every plane.
+        # Grouping by travel direction retains the same constraints while
+        # avoiding gathers of dense point-by-plane matrices for every candidate.
+        errors = points @ self.normals.T
+        errors += self.offsets
+        errors[:, :self.withdraw_end] /= self.rates
+        start = errors[:, :self.advance_end].max(axis=1, initial=0)
+        end = errors[:, self.advance_end:self.withdraw_end].min(axis=1, initial=jaw_travel)
+        return start, (start <= end) & np.all(errors[:, self.withdraw_end:] <= 0, axis=1)
 
 
 class GripperGeometry:
@@ -153,15 +190,18 @@ class GripperGeometry:
     @lru_cache(maxsize=4)
     def _finger_contact_hulls(
         self, approach_distance: float,
-    ) -> tuple[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray], ...]:
+    ) -> tuple[tuple[int, np.ndarray, _PadPlanes, _PadPlanes, np.ndarray, np.ndarray], ...]:
         parts = []
         for name, vertices in self._physical_fingers.items():
             distal = vertices[vertices[:, 2] < 0]
             swept = np.vstack((vertices, vertices + [0, 0, approach_distance]))
+            inward = 1 if name == "tip_left" else -1
+            pad = ConvexHull(distal).equations
             parts.append((
-                1 if name == "tip_left" else -1,
+                inward,
                 ConvexHull(swept).equations,
-                ConvexHull(distal).equations,
+                _PadPlanes.from_hull(pad[::max(1, len(pad) // 32)], inward),
+                _PadPlanes.from_hull(pad, inward),
                 distal.min(axis=0),
                 distal.max(axis=0),
             ))
@@ -176,20 +216,21 @@ class GripperGeometry:
         local_center = (center - position) @ axes
         local_radii = radii[:, None] * axes
         parts = self._finger_contact_hulls(approach_distance)
+        radii_key = local_radii.dtype.str, local_radii.tobytes()
+        support = self._ellipsoid_support(approach_distance, *radii_key)
         separation = []
-        for _, swept, _, _, _ in parts:
+        for (_, swept, _, _, _, _), supported in zip(parts, support, strict=True):
             normals = swept[:, :3]
             # A separating hull face proves clearance for the whole linear
             # open-finger approach, including all points of the fitted shell.
-            supported = np.linalg.norm(normals @ local_radii.T, axis=1)
             separation.append(float(np.max(normals @ local_center + swept[:, 3] - supported)))
         margin = min(separation)
         if margin < clearance:
             return None
 
-        shell = _ELLIPSOID_SHELL @ local_radii + local_center
+        shell = self._ellipsoid_shell(*radii_key) + local_center
         contacts = []
-        for inward, _, pad, minimum, maximum in parts:
+        for inward, _, broad, pad, minimum, maximum in parts:
             low, high = minimum.copy(), maximum.copy()
             if inward > 0:
                 high[1] += jaw_travel
@@ -200,29 +241,31 @@ class GripperGeometry:
                 return None
             # A subset of hull planes can only remove impossible contacts.
             # The complete hull still determines the actual travel.
-            broad = pad[::max(1, len(pad) // 32)]
-            _, possible = self._pad_contact_interval(points, broad, inward, jaw_travel)
+            _, possible = broad.contact_interval(points, jaw_travel)
             if not np.any(possible):
                 return None
-            start, touches = self._pad_contact_interval(
-                points[possible], pad, inward, jaw_travel
-            )
+            start, touches = pad.contact_interval(points[possible], jaw_travel)
             if not np.any(touches):
                 return None
             contacts.append(float(start[touches].min()))
         return margin, (contacts[0], contacts[1])
 
+    @lru_cache(maxsize=64)
+    def _ellipsoid_support(
+        self, approach_distance: float, dtype: str, radii: bytes,
+    ) -> tuple[np.ndarray, ...]:
+        """Reuse shell support for candidates that differ only by translation."""
+        local_radii = np.frombuffer(radii, dtype=dtype).reshape(3, 3)
+        return tuple(
+            np.linalg.norm(swept[:, :3] @ local_radii.T, axis=1)
+            for _, swept, _, _, _, _ in self._finger_contact_hulls(approach_distance)
+        )
+
     @staticmethod
-    def _pad_contact_interval(
-        points: np.ndarray, planes: np.ndarray, inward: int, jaw_travel: float,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        rates = inward * planes[:, 1]
-        advance, withdraw = rates > 1e-8, rates < -1e-8
-        fixed = ~(advance | withdraw)
-        errors = points @ planes[:, :3].T + planes[:, 3]
-        start = (errors[:, advance] / rates[advance]).max(axis=1, initial=0)
-        end = (errors[:, withdraw] / rates[withdraw]).min(axis=1, initial=jaw_travel)
-        return start, (start <= end) & np.all(errors[:, fixed] <= 0, axis=1)
+    @lru_cache(maxsize=64)
+    def _ellipsoid_shell(dtype: str, radii: bytes) -> np.ndarray:
+        local_radii = np.frombuffer(radii, dtype=dtype).reshape(3, 3)
+        return _ELLIPSOID_SHELL @ local_radii
 
     def obstruction(
         self,
@@ -236,7 +279,9 @@ class GripperGeometry:
         approach_distance: float,
         step: float = 0.005,
         stationary_close: bool = False,
+        sample_checks: dict[float, str | None] | None = None,
     ) -> str | None:
+        """Check the approach, with an optional memo for identical pose and scene inputs."""
         if stationary_close and approach_distance != 0:
             raise ValueError("Stationary jaw clearance requires zero approach distance")
         rotation = tcp_pose[:3, :3]
@@ -248,21 +293,35 @@ class GripperGeometry:
         for distance in np.linspace(
             0, approach_distance, int(np.ceil(approach_distance / step)) + 1
         ):
-            position = tcp_pose[:3, 3] + rotation[:, 2] * distance
-            for name, _, planes in parts:
-                center, radius, _, _ = self._bounds[name]
-                if scene_tree is not None:
-                    indices = scene_tree.query_ball_point(
-                        position + rotation @ center, radius + clearance
-                    )
-                    if indices:
-                        local = (scene[indices] - position) @ rotation
-                        if self._contains(name, planes, local, clearance):
-                            return "scene_insertion_collision"
-                # Sweeps cover closed as well as open fingers and cannot be
-                # used to forbid intended finger/object contact. The palm can.
-                if name == "gripper_cad":
-                    local = (object_points - position) @ rotation
+            if sample_checks is not None and distance in sample_checks:
+                reason = sample_checks[distance]
+            else:
+                position = tcp_pose[:3, 3] + rotation[:, 2] * distance
+                reason = self._obstruction_at_position(
+                    position, rotation, parts, scene, scene_tree, object_points, clearance,
+                )
+                if sample_checks is not None:
+                    sample_checks[distance] = reason
+            if reason is not None:
+                return reason
+        return None
+
+    def _obstruction_at_position(
+        self, position: np.ndarray, rotation: np.ndarray,
+        parts: list[tuple[str, np.ndarray, np.ndarray]], scene: np.ndarray,
+        scene_tree: cKDTree | None, object_points: np.ndarray, clearance: float,
+    ) -> str | None:
+        for name, _, planes in parts:
+            center, radius, _, _ = self._bounds[name]
+            if scene_tree is not None:
+                indices = scene_tree.query_ball_point(position + rotation @ center, radius + clearance)
+                if indices:
+                    local = (scene[indices] - position) @ rotation
                     if self._contains(name, planes, local, clearance):
-                        return "palm_object_collision"
+                        return "scene_insertion_collision"
+            # Only the palm can forbid contact with the grasped object.
+            if name == "gripper_cad":
+                local = (object_points - position) @ rotation
+                if self._contains(name, planes, local, clearance):
+                    return "palm_object_collision"
         return None

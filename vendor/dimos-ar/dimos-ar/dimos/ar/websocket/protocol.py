@@ -324,7 +324,7 @@ def decode_inbound(text: str) -> Inbound:
         return SpatialIntentRequest.decode(data)
 
     if msg_type == "spatial_scan_request":
-        # Catalog commands and transient live-depth subscriptions are read-only
+        # Optional literal scan labels and transient depth subscriptions are
         # workbench operations, handled independently of arm authority.
         return SpatialScanRequest.decode(data)
 

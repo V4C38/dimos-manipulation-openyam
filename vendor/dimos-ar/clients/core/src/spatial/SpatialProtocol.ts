@@ -147,8 +147,13 @@ export function decodeSpatial(r: Record<string, unknown>): SpatialOutbound {
   else throw new Error("Unknown spatial message");
   return r as unknown as SpatialOutbound;
 }
-export function encodeSpatialScan(requestId: string, action: "scan" | "clear" | "depth" = "scan", enabled = true): string {
-  return JSON.stringify({ type: "spatial_scan_request", request_id: str(requestId), action, enabled }) + "\n";
+export function encodeSpatialScan(
+  requestId: string, action: "scan" | "clear" | "depth" = "scan", enabled = true, label?: string,
+): string {
+  return JSON.stringify({
+    type: "spatial_scan_request", request_id: str(requestId), action, enabled,
+    label: label === undefined ? undefined : str(label),
+  }) + "\n";
 }
 export type SpatialPlacementAction = "execute" | "preview" | "reset" | "pickup" | "preview_pickup";
 export interface SpatialPlacementReference {

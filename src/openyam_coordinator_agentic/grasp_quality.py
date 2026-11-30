@@ -105,14 +105,38 @@ def apple_closing_center(cloud: PointCloud2, support_z: float) -> np.ndarray | N
     radius = float(np.clip((high[2] - support_z) / 2, 0.021, 0.059))
     lower_xy, upper_xy = center_xy - 0.025, center_xy + 0.025
 
-    def residual(values: np.ndarray) -> np.ndarray:
+    def normalized_surface(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         radii = np.broadcast_to(values[2:], (3,))
         center = np.array([*values[:2], support_z + radii[-1]])
-        return radii.min() * (np.linalg.norm((points - center) / radii, axis=1) - 1)
+        return (points - center) / radii, radii
+
+    def residual(values: np.ndarray) -> np.ndarray:
+        normalized, radii = normalized_surface(values)
+        return radii.min() * (np.linalg.norm(normalized, axis=1) - 1)
+
+    def jacobian(values: np.ndarray) -> np.ndarray:
+        normalized, radii = normalized_surface(values)
+        length = np.linalg.norm(normalized, axis=1)
+        # A point at the center contributes no directional derivative of
+        # the norm. Select the first minimum radius at a scale tie.
+        direction = np.divide(
+            normalized, length[:, None], out=np.zeros_like(normalized),
+            where=length[:, None] > 0,
+        )
+        scale = radii.min()
+        center_derivative = -scale * direction / radii
+        if len(values) == 3:
+            radius_derivative = -1 - direction[:, 2]
+            radius_derivative[length == 0] = -1
+            return np.column_stack((center_derivative[:, :2], radius_derivative))
+        radius_derivatives = center_derivative * normalized
+        radius_derivatives[:, 2] += center_derivative[:, 2]
+        radius_derivatives[:, np.argmin(radii)] += length - 1
+        return np.column_stack((center_derivative[:, :2], radius_derivatives))
 
     def fit(radii: list[float]) -> np.ndarray | None:
         result = least_squares(
-            residual, [*center_xy, *radii],
+            residual, [*center_xy, *radii], jac=jacobian,
             bounds=([*lower_xy, *([0.02] * len(radii))], [*upper_xy, *([0.06] * len(radii))]),
             loss="huber", f_scale=0.002, max_nfev=30,
         )
@@ -228,6 +252,7 @@ class GraspQualityFilter:
         self._sweep_geometry: tuple[
             np.ndarray, np.ndarray, GripperGeometry,
             dict[tuple[bytes, float, float, float, bool], str | None],
+            dict[tuple[bytes, float, float], dict[float, str | None]],
         ] | None = None
 
     def apple_bite(
@@ -236,6 +261,23 @@ class GraspQualityFilter:
         depth, pads = self._apple_bite_geometry(transform, shell)
         balance = None if pads is None else abs(pads[0] - pads[1])
         return depth <= 0.046 and balance is not None and balance <= 0.009, depth, balance
+
+    def fitted_apple_contact(
+        self, tcp_pose: np.ndarray, shell: AppleShell, approach_distance: float,
+    ) -> tuple[float, tuple[float, float]] | None:
+        center, radii, _, _ = shell
+        contact = self.geometry.ellipsoid_finger_contact(
+            tcp_pose, center, radii, approach_distance=approach_distance,
+            clearance=max(0.0035, self.config.clearance_m),
+            jaw_travel=float(self._open_extents[0] / 2),
+        )
+        if contact is None or abs(contact[1][0] - contact[1][1]) > 0.005:
+            return None
+        return contact
+
+    def fitted_apple_score(self, shell: AppleShell) -> float:
+        # Map the measured shell residual to the proposal score range.
+        return 1 - (shell[2] / 0.006) * (1 - self.config.min_raw_score)
 
     def _apple_bite_geometry(
         self, transform: np.ndarray, shell: AppleShell,
@@ -434,12 +476,11 @@ class GraspQualityFilter:
         if np.linalg.norm(visible_side) < 0.005:
             report["rejected"]["apple_view"] = 1
             return GraspCandidateArray(header, accepted), report
-        fit_limit = 0.006
         visible_x, visible_y = visible_side
         yaw = round((np.degrees(np.arctan2(visible_y, visible_x)) + 90) / 15) * 15
         # Convert shell residual to the proposal score range without claiming a
         # learned probability. The same final geometry checks still apply.
-        score = 1 - (shell_error / fit_limit) * (1 - self.config.min_raw_score)
+        score = self.fitted_apple_score(fit)
         report["fit"] = {
             "center_m": center.tolist(), "radii_m": radii.tolist(), "shell_error_m": shell_error,
         }
@@ -482,12 +523,8 @@ class GraspQualityFilter:
                     for offset in shifts:
                         tcp[:3, 3] = nominal
                         tcp[:2, 3] += offset
-                        contact = self.geometry.ellipsoid_finger_contact(
-                            tcp, center, radii, approach_distance=approach_distance,
-                            clearance=max(0.0035, self.config.clearance_m),
-                            jaw_travel=float(self._open_extents[0] / 2),
-                        )
-                        if contact is None or abs(contact[1][0] - contact[1][1]) > 0.005:
+                        contact = self.fitted_apple_contact(tcp, fit, approach_distance)
+                        if contact is None:
                             continue
                         margin, pads = contact
                         options.append((bite, margin, pads, rotation, tcp[:3, 3].copy()))
@@ -675,9 +712,9 @@ class GraspQualityFilter:
         if sweep_geometry is None or any(
             active is not previous for active, previous in zip(key_geometry, sweep_geometry[:3])
         ):
-            sweep_geometry = (*key_geometry, {})
+            sweep_geometry = (*key_geometry, {}, {})
             self._sweep_geometry = sweep_geometry
-        sweep_checks = sweep_geometry[3]
+        sweep_checks, path_samples = sweep_geometry[3:]
         physical_half_width = self._open_extents[0] / 2
         half_width = physical_half_width - cfg.jaw_margin_m
         interior_limits = np.concatenate(([half_width], self._open_extents[1:] / 2))
@@ -719,7 +756,6 @@ class GraspQualityFilter:
                 continue
             grasp = tcp @ self._grasp_from_tcp
             local = (points - grasp[:3, 3]) @ grasp[:3, :3] - self._open_offset
-            local_normals = normals @ grasp[:3, :3]
             # Evaluate fit in the Y/Z contact slab BEFORE clipping the closing axis.
             slab = np.all(np.abs(local[:, 1:]) <= self._open_extents[1:] / 2, axis=1)
             if np.count_nonzero(slab) < cfg.min_capture_points:
@@ -761,6 +797,7 @@ class GraspQualityFilter:
                 reject("insufficient_capture_fraction")
                 continue
             width = hi - lo
+            local_normals = normals @ grasp[:3, :3]
             left = (
                 capture
                 & (local[:, 0] <= lo + width * 0.25)
@@ -781,10 +818,18 @@ class GraspQualityFilter:
                 if capture_center > capture_center_limit:
                     reject("off_center_capture")
                     continue
-            sweep_key = (tcp.tobytes(), support_z, cfg.clearance_m, approach_distance, stationary_close)
+            pose_key = (tcp.tobytes(), support_z, cfg.clearance_m)
+            sweep_key = (*pose_key, approach_distance, stationary_close)
             try:
                 reason = sweep_checks[sweep_key]
             except KeyError:
+                # Only insertion checks reuse samples. Scope the memo to this
+                # exact pose, collision model, and immutable cloud snapshots.
+                samples = None
+                if approach_distance > 0 and not stationary_close:
+                    samples = path_samples.get(pose_key)
+                    if samples is None and len(path_samples) < 2048:
+                        samples = path_samples[pose_key] = {}
                 reason = self.geometry.obstruction(
                     tcp,
                     scene,
@@ -794,6 +839,7 @@ class GraspQualityFilter:
                     clearance=cfg.clearance_m,
                     approach_distance=approach_distance,
                     stationary_close=stationary_close,
+                    sample_checks=samples,
                 )
                 # Keep repeated fallback/retry checks for the current cloud
                 # bounded even when a scene is held for a long time.

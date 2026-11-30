@@ -151,6 +151,25 @@ def test_task_motion_prefers_native_completion_while_holding(task_motion):
     backend.cancel.assert_not_called()
 
 
+def test_fresh_stationary_window_can_finish_before_near_pose_timer(task_motion):
+    operation, backend, advance = task_motion
+
+    def history(group, after):
+        assert group == "arm"
+        return [
+            (
+                JointState(name=["joint"], position=[.032], velocity=[.001], ts=after + i / 100),
+                PoseStamped(frame_id="world", position=[.009, 0, 0]),
+            )
+            for i in range(1, 45)
+        ]
+
+    assert not advance(1.0, task_endpoint_samples=history)
+    assert advance(1.46, task_endpoint_samples=history)
+    assert operation.completed_id == "move"
+    backend.cancel.assert_called_once()
+
+
 @pytest.mark.parametrize(("case", "reason"), [
     ("stationary", None),
     ("offset_stationary", None),

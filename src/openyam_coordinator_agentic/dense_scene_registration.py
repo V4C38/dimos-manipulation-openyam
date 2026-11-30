@@ -44,7 +44,10 @@ ROBOT_BASE_HALF_WIDTH_M = 0.15
 WORKBENCH_MIN_OBJECT_HEIGHT_M = 0.015
 PICKUP_DEPTH_TOLERANCE_M = 0.012
 PICKUP_MIN_MATCH_FRACTION = 0.70
+APPLE_PICKUP_RETRY_CONFIDENCE = 0.50
+APPLE_PICKUP_SHAPE_CONFIDENCE = 0.45
 APPLE_FRAME_MARGIN_PX = 2
+FOCUSED_SCAN_FRESH_PAIR_TIMEOUT_S = 0.5
 
 
 @dataclass(kw_only=True)
@@ -154,6 +157,42 @@ def _display_bottom_extension(
         if support_z < lower[2] < center[2] and abs(upper[2] - crown) <= 0.012:
             return float(lower[2] - support_z)
     return 0.0
+
+
+def _claim_measured_apple_edge(
+    mask: np.ndarray, claimable: np.ndarray, cloud: PointCloud2, depth: Image, info: CameraInfo,
+    world_from_optical: Any, support_z: float,
+) -> None:
+    """Claim a single measured rim pixel adjacent to current apple ownership."""
+    import cv2
+
+    frame = depth.data
+    cross = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+    adjacent = cv2.dilate(mask.astype(np.uint8), cross).astype(bool)
+    rows, cols = np.nonzero(adjacent & ~mask & claimable & np.isfinite(frame) & (frame > 0))
+    count = np.zeros(len(rows), dtype=np.uint8)
+    z = frame[rows, cols].astype(float)
+    tolerance = 1.0 if frame.dtype == np.uint16 else 0.001
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == dx == 0:
+                continue
+            ny, nx = rows + dy, cols + dx
+            inside = (ny >= 0) & (ny < mask.shape[0]) & (nx >= 0) & (nx < mask.shape[1])
+            y, x = ny[inside], nx[inside]
+            count[inside] += mask[y, x] & (np.abs(frame[y, x].astype(float) - z[inside]) <= tolerance)
+    rows, cols = rows[count >= 2], cols[count >= 2]
+    if not len(rows):
+        return
+    measured = _measured_world_rays(depth, info, world_from_optical.to_matrix(), rows, cols)
+    distances, _ = cKDTree(cloud.points_f32()).query(measured, distance_upper_bound=0.002)
+    near = np.isfinite(distances) & (measured[:, 2] > support_z + 0.014)
+    if not np.any(near) or (shell := fit_apple_shell(cloud, support_z)) is None:
+        return
+    center, radii, _, _ = shell
+    residual = (np.linalg.norm((measured[near] - center) / radii, axis=1) - 1) * radii.min()
+    accepted = residual <= 0.006
+    mask[rows[near][accepted], cols[near][accepted]] = True
 
 
 def _measured_world_rays(
@@ -313,7 +352,8 @@ class DenseObjectSceneRegistrationModule(Module):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.registry = ObservationRegistry(self.config.distance_threshold)
-        self._frames_lock = threading.Lock()
+        self._frames_lock = threading.RLock()
+        self._frames_changed = threading.Condition(self._frames_lock)
         self._scan_lock = threading.Lock()
         self._scene_commit_lock = threading.RLock()
         self._cleared_at = -float("inf")
@@ -322,8 +362,11 @@ class DenseObjectSceneRegistrationModule(Module):
         self._recent_color: deque[Image] = deque(maxlen=4)
         self._recent_depth: deque[Image] = deque(maxlen=4)
         self._detectors: dict[bool, Any] = {}
+        self._detector_warmup_ready = threading.Event()
+        self._detector_warmup_cancelled = threading.Event()
         self._latest_scene_snapshot = None
         self._preview_pickup_scene: tuple[Observation, PointCloud2] | None = None
+        self._last_focused_scan: tuple[str, float] | None = None
 
     @rpc
     def start(self) -> None:
@@ -331,7 +374,7 @@ class DenseObjectSceneRegistrationModule(Module):
         # Subscribe before the first RGB-D snapshot so the optical and mount edges are buffered.
         _ = self.tfbuffer
         self.register_disposable(
-            Disposable(self.color_image.subscribe(lambda value: self._receive("_color", value)))
+            Disposable(self.color_image.subscribe(self._receive_color))
         )
         self.register_disposable(
             Disposable(self.depth_image.subscribe(lambda value: self._receive("_depth", value)))
@@ -339,9 +382,53 @@ class DenseObjectSceneRegistrationModule(Module):
         self.register_disposable(
             Disposable(self.camera_info.subscribe(lambda value: self._receive("_camera_info", value)))
         )
+        threading.Thread(
+            target=self._prewarm_detectors, name="openyam-detector-warmup", daemon=True,
+        ).start()
+
+    @rpc
+    def stop(self) -> None:
+        self._detector_warmup_cancelled.set()
+        self._detector_warmup_ready.set()
+        super().stop()
+
+    def _receive_color(self, value: Image) -> None:
+        self._receive("_color", value)
+        if not self._detector_warmup_ready.is_set() and np.isfinite(value.ts):
+            self._detector_warmup_ready.set()
+
+    def _prewarm_detectors(self) -> None:
+        """Overlap detector loading and first inference with startup."""
+        self._detector_warmup_ready.wait()
+        for prompt_free in (True, False):
+            if self._detector_warmup_cancelled.is_set() or not self._scan_lock.acquire(blocking=False):
+                return
+            try:
+                if prompt_free in self._detectors or self._detector_warmup_cancelled.is_set():
+                    continue
+                with self._frames_lock:
+                    color = self._recent_color[-1]
+                started = time.monotonic()
+                try:
+                    detector = self._scan_detector(prompt_free=prompt_free)
+                    if not prompt_free:
+                        detector.set_prompts(text=["apple"])
+                    detector.warmup(color)
+                except Exception as error:
+                    self._detectors.pop(prompt_free, None)
+                    logger.warning(
+                        "OpenYAM detector warmup failed", prompt_free=prompt_free, reason=str(error),
+                    )
+                else:
+                    logger.info(
+                        "OpenYAM detector warmed", prompt_free=prompt_free,
+                        elapsed_s=time.monotonic() - started,
+                    )
+            finally:
+                self._scan_lock.release()
 
     def _receive(self, name: str, value: Any) -> None:
-        with self._frames_lock:
+        with self._frames_changed:
             if name == "_camera_info":
                 self._camera_info = value
             elif np.isfinite(value.ts):
@@ -351,13 +438,21 @@ class DenseObjectSceneRegistrationModule(Module):
                     self._recent_depth.append(value)
                     if self._depth is None or value.ts >= self._depth.ts:
                         self._depth = value
+            else:
+                return
+            self._frames_changed.notify_all()
 
-    def _scan_frames(self) -> tuple[Image, Image, CameraInfo]:
+    def _scan_frames(self, after_ts: float | None = None) -> tuple[Image, Image, CameraInfo]:
         with self._frames_lock:
             colors, depths = tuple(self._recent_color), tuple(self._recent_depth)
             info = self._camera_info
         if not colors or not depths or info is None:
             raise RuntimeError("No RGB-D snapshot available")
+        if after_ts is not None:
+            now = time.time()
+            earliest = max(after_ts, now - self.config.max_frame_age_s)
+            colors = tuple(frame for frame in colors if earliest < frame.ts <= now + 0.1)
+            depths = tuple(frame for frame in depths if earliest < frame.ts <= now + 0.1)
         pairs = (
             (color, depth) for color in colors for depth in depths
             if abs(color.ts - depth.ts) <= self.config.max_rgb_depth_skew_s
@@ -370,6 +465,20 @@ class DenseObjectSceneRegistrationModule(Module):
             raise RuntimeError("Waiting for synchronized RGB-D frames")
         return pair[0], pair[1], info
 
+    def _wait_for_pickup_frames(
+        self, after_ts: float, timeout_s: float,
+    ) -> tuple[Image, Image, CameraInfo]:
+        deadline = time.monotonic() + timeout_s
+        with self._frames_changed:
+            while True:
+                try:
+                    return self._scan_frames(after_ts)
+                except RuntimeError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    self._frames_changed.wait(remaining)
+
     @rpc
     def scan(self, names: list[str], window_s: float = 0.0) -> list[dict[str, Any]]:
         """Scan the latest synchronized pair; window_s never enables history fusion."""
@@ -378,18 +487,27 @@ class DenseObjectSceneRegistrationModule(Module):
         return self._scan(names)
 
     @rpc
-    def scan_workbench(self, issued_at: float | None = None) -> list[dict[str, Any]]:
-        """Detect recognized objects across the prompt-free model vocabulary."""
-        return self._scan(None, issued_at)
+    def scan_workbench(
+        self, issued_at: float | None = None, label: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Scan for a requested label or detect across the model vocabulary."""
+        return self._scan([label] if label is not None else None, issued_at, workbench=True)
 
-    def _scan(self, names: list[str] | None, issued_at: float | None = None) -> list[dict[str, Any]]:
+    def _scan(
+        self, names: list[str] | None, issued_at: float | None = None, *, workbench: bool = False,
+    ) -> list[dict[str, Any]]:
         issued_at = time.monotonic() if issued_at is None else issued_at
         with self._scan_lock:
             prompt_free = names is None
             detector = self._scan_detector(prompt_free)
-            if names is not None:
-                detector.set_prompts(text=names)
-            color, depth, info = self._scan_frames()
+            focused_label = names[0] if workbench and names else None
+            previous = self._last_focused_scan if focused_label is not None else None
+            if previous is not None and previous[0] == focused_label:
+                color, depth, info = self._wait_for_pickup_frames(
+                    previous[1], FOCUSED_SCAN_FRESH_PAIR_TIMEOUT_S,
+                )
+            else:
+                color, depth, info = self._scan_frames()
             now = time.time()
             ages = [now - color.ts, now - depth.ts]
             if any(not np.isfinite(a) or a < -0.1 or a > self.config.max_frame_age_s for a in ages):
@@ -397,9 +515,22 @@ class DenseObjectSceneRegistrationModule(Module):
             transform = self.tfbuffer.get(info.frame_id, self.config.target_frame, color.ts)
             if transform is None:
                 raise RuntimeError("No optical/world transform for snapshot")
-            detections = detector.predict_image(color)
+            if focused_label is not None:
+                self._last_focused_scan = (focused_label, max(color.ts, depth.ts))
+                logger.info(
+                    "OpenYAM focused scan acquired", label=focused_label,
+                    color_ts=color.ts, depth_ts=depth.ts,
+                )
+            verify_weak_apple = workbench and names == ["apple"]
+            if verify_weak_apple:
+                detections = self._detect_focused_apple(detector, color, "apple")
+            else:
+                if names is not None:
+                    detector.set_prompts(text=names)
+                detections = detector.predict_image(color)
             candidates = self._lift_scan_candidates(
-                detections, color, depth, info, transform, prompt_free=prompt_free,
+                detections, color, depth, info, transform, prompt_free=prompt_free or workbench,
+                verify_weak_apple=verify_weak_apple,
             )
             with self._scene_commit_lock:
                 if issued_at <= self._cleared_at:
@@ -471,7 +602,7 @@ class DenseObjectSceneRegistrationModule(Module):
 
     def _lift_scan_candidates(
         self, detections: Any, color: Image, depth: Image, info: CameraInfo,
-        transform: Any, *, prompt_free: bool, only: Any = None,
+        transform: Any, *, prompt_free: bool, only: Any = None, verify_weak_apple: bool = False,
     ) -> list[tuple[str, tuple[float, ...], float, Object]]:
         import cv2
 
@@ -572,6 +703,16 @@ class DenseObjectSceneRegistrationModule(Module):
                     unclaimed=(pixel_owners == 0) if only is not None else None,
                     color_bgr=color.to_opencv() if only is not None else None,
                 )
+                if only is not None and apple_shell is not None:
+                    _claim_measured_apple_edge(
+                        owned_mask, pixel_owners == 0, cloud, depth, info, -transform,
+                        self.config.support_plane_z_m,
+                    )
+            if (
+                verify_weak_apple and det.name.casefold() == "apple"
+                and det.confidence < APPLE_PICKUP_RETRY_CONFIDENCE and apple_shell is None
+            ):
+                continue
             points = cloud.points_f32()
             lower, upper = points.min(axis=0), points.max(axis=0)
             center = (lower + upper) / 2
@@ -913,6 +1054,41 @@ class DenseObjectSceneRegistrationModule(Module):
         scene_depth[rows[above_support], cols[above_support]] = 0
         return self._project_scene_cloud((replace(depth, data=scene_depth), world_from_optical, info))
 
+    @rpc
+    def source_support_clear(
+        self, source: Any, size: tuple[float, float, float], lateral_margin_m: float,
+    ) -> bool:
+        """Check that the previously observed pickup footprint is still exposed."""
+        snapshot = self._live_depth_snapshot()
+        if snapshot is None:
+            return False
+        depth, world_from_optical, info = snapshot
+        pose = np.asarray(source)
+        half = np.abs(pose[:2, :3]) @ (np.asarray(size) / 2) + lateral_margin_m
+        offsets = np.linspace(-1, 1, 7)
+        x, y = np.meshgrid(offsets * half[0], offsets * half[1])
+        points = np.column_stack((
+            x.ravel() + pose[0, 3], y.ravel() + pose[1, 3],
+            np.full(x.size, self.config.support_plane_z_m),
+        ))
+        transform = world_from_optical.to_matrix()
+        optical = (points - transform[:3, 3]) @ transform[:3, :3]
+        if np.any(optical[:, 2] <= 0):
+            return False
+        rows = np.rint(info.K[4] * optical[:, 1] / optical[:, 2] + info.K[5]).astype(int)
+        cols = np.rint(info.K[0] * optical[:, 0] / optical[:, 2] + info.K[2]).astype(int)
+        if np.any((rows < 0) | (rows >= info.height) | (cols < 0) | (cols >= info.width)):
+            return False
+        readings = depth.data[rows, cols]
+        valid = np.isfinite(readings) & (readings > 0)
+        heights = _measured_world_rays(depth, info, transform, rows[valid], cols[valid])[:, 2]
+        residuals = heights - self.config.support_plane_z_m
+        band = PICKUP_DEPTH_TOLERANCE_M
+        return bool(
+            np.count_nonzero(np.abs(residuals) <= band) >= PICKUP_MIN_MATCH_FRACTION * len(points)
+            and not np.any(residuals > band)
+        )
+
     def _refresh_live_apple(
         self, verified: PointCloud2, snapshot: tuple[Any, Any, Any],
     ) -> tuple[PointCloud2, np.ndarray] | None:
@@ -935,7 +1111,14 @@ class DenseObjectSceneRegistrationModule(Module):
             detections = self._scan_detector(prompt_free=True).predict_image(color)
             selected = self._match_live_apple(detections, verified, snapshot)
             if selected is None:
-                return None
+                focused = self._detect_focused_apple(self._scan_detector(False), color, "apple")
+                selected = self._match_live_apple(focused, verified, snapshot)
+                if selected is None:
+                    return None
+                detections = type(detections)(image=color, detections=[
+                    *(row for row in detections if not self._same_detection_mask(row, selected)),
+                    selected,
+                ])
             mask = np.asarray(selected.mask, dtype=bool)
             # Detector masks can start one pixel inside the frame even when
             # the underlying RGB silhouette extends through the image edge.
@@ -947,7 +1130,7 @@ class DenseObjectSceneRegistrationModule(Module):
             if not clipped:
                 candidates = self._lift_scan_candidates(
                     detections, color, depth, info, -world_from_optical,
-                    prompt_free=True, only=selected,
+                    prompt_free=True, only=selected, verify_weak_apple=True,
                 )
         except (OSError, RuntimeError, TypeError, ValueError):
             # The live depth check stays authoritative if optional annotation fails.
@@ -971,6 +1154,19 @@ class DenseObjectSceneRegistrationModule(Module):
                 return None
         geometry.pointcloud.ts = depth.ts
         return geometry.pointcloud, geometry.mask
+
+    @staticmethod
+    def _same_detection_mask(first: Any, second: Any) -> bool:
+        if first.mask is None or second.mask is None or first.mask.shape != second.mask.shape:
+            return False
+        left, right = first.mask > 0, second.mask > 0
+        overlap = np.count_nonzero(left & right)
+        if not overlap:
+            return False
+        left_count, right_count = np.count_nonzero(left), np.count_nonzero(right)
+        return overlap >= 0.95 * max(left_count, right_count) and (
+            overlap >= 0.90 * (left_count + right_count - overlap)
+        )
 
     @staticmethod
     def _match_live_apple(
@@ -1039,40 +1235,78 @@ class DenseObjectSceneRegistrationModule(Module):
                 and observation.state == "observed"
             )
 
+    def _detect_pickup_retry(self, color: Image, label: str) -> Any:
+        detections = self._scan_detector(prompt_free=True).predict_image(color)
+        if label.casefold() != "apple" or any(
+            row.name.casefold() == label.casefold() for row in detections
+        ):
+            return detections
+        # A previously identified apple can be misclassified after it rolls.
+        return self._detect_focused_apple(self._scan_detector(prompt_free=False), color, label)
+
+    @staticmethod
+    def _detect_focused_apple(detector: Any, color: Image, label: str) -> Any:
+        # The scan lock also protects the shared prompted detector settings.
+        confidence = detector.conf
+        try:
+            detector.conf = min(confidence, APPLE_PICKUP_SHAPE_CONFIDENCE)
+            detector.set_prompts(text=[label])
+            return detector.predict_image(color)
+        finally:
+            detector.conf = confidence
+
     @rpc
     def redetect_pickup_source(
         self, object_id: str, observation_revision: int, catalog_revision: int | None,
-        after_ts: float,
+        after_ts: float, timeout_s: float = 0.0,
     ) -> dict[str, Any] | None:
         """Associate a new RGB-D detection after an empty close or lost lift."""
+        def miss(reason: str, **details: Any) -> None:
+            logger.info(
+                "OpenYAM pickup redetection missed", reason=reason, object_id=object_id,
+                observation_revision=observation_revision, **details,
+            )
+
         with self._scene_commit_lock:
             current_revision = self.registry.revision
             if catalog_revision is not None and current_revision != catalog_revision:
+                miss("catalog_changed", catalog_revision=current_revision)
                 return None
             previous = self.registry.resolve(object_id)
             expected_state = "observed" if catalog_revision is None else "held"
             if previous.revision != observation_revision or previous.state != expected_state:
+                miss("source_changed", actual_revision=previous.revision, state=previous.state)
                 return None
         with self._scan_lock:
-            color, depth, info = self._scan_frames()
-            now = time.time()
-            if not all(
-                max(after_ts, now - self.config.max_frame_age_s) < frame.ts <= now + 0.1
-                for frame in (color, depth)
-            ):
+            try:
+                color, depth, info = self._wait_for_pickup_frames(after_ts, timeout_s)
+            except RuntimeError:
+                miss("stale_rgbd", after_ts=after_ts)
                 return None
             transform = self.tfbuffer.get(info.frame_id, self.config.target_frame, color.ts)
             if transform is None:
+                miss("camera_transform_unavailable", frame_id=info.frame_id)
                 return None
-            detections = self._scan_detector(prompt_free=True).predict_image(color)
+            detections = self._detect_pickup_retry(color, previous.label)
             candidates = self._lift_scan_candidates(
-                detections, color, depth, info, transform, prompt_free=True,
+                detections, color, depth, info, transform, prompt_free=True, verify_weak_apple=True,
             )
             with self._scene_commit_lock:
                 observation = self.registry.refresh_pickup(
                     previous, current_revision, candidates, (depth, -transform, info),
                 )
         if observation is None:
+            label = previous.label.casefold()
+            detections_matching = sum(row.name.casefold() == label for row in detections)
+            candidates_matching = sum(row[0].casefold() == label for row in candidates)
+            if not detections_matching:
+                miss("target_not_detected")
+            elif not candidates_matching:
+                miss("target_depth_unavailable", detections=detections_matching)
+            elif candidates_matching != 1:
+                miss("ambiguous_target", candidates=candidates_matching)
+            else:
+                miss("catalog_changed_during_detection")
             return None
         return {
             "revision": observation.revision,

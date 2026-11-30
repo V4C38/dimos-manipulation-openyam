@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import json
 import logging
+import math
 import threading
 import time
 from typing import Any, Protocol
@@ -43,7 +44,9 @@ class TaskRuntimeSpec(Spec, Protocol):
     def ar_task_retire(self, context: Any) -> None: ...
     def ar_task_command(self, context: Any, action: str, body: dict[str, Any]) -> Any: ...
     def ar_task_read(self, context: Any, action: str, body: dict[str, Any]) -> Any: ...
-    def ar_reconcile_empty_payload(self, group: str, object_id: str, revision: int) -> bool: ...
+    def ar_reconcile_empty_payload(
+        self, group: str, object_id: str, revision: int, resting: dict[str, Any] | None = None,
+    ) -> bool: ...
 
 
 class SpatialPresenterSpec(Spec, Protocol):
@@ -381,6 +384,71 @@ class ManipulationIntentModule(Module):
             self._held = None
             self._held_revision += 1
         return True
+
+    @rpc
+    def ar_spatial_reconcile_reset_scan(
+        self, object_id: str, attachment_revision: int, objects: list[dict[str, Any]],
+    ) -> None:
+        """Reconcile an interrupted bench pickup from a normal workbench scan."""
+        with self._reconcile_lock:
+            with self._lock:
+                held = self._held
+                if (
+                    held is None or held.state != "uncertain"
+                    or (held.object_id, held.attachment_revision) != (object_id, attachment_revision)
+                    or not self.ar_spatial_quiescent()
+                ):
+                    return
+                intents = (self.ledger.resolve(task.task_id) for task in reversed(self.ledger.snapshot()))
+                intent = next((item for item in intents if item.object_id == object_id), None)
+                if intent is None or not intent.unique_label_observation:
+                    return
+            matches = [
+                item for item in objects
+                if item.get("state") == "observed"
+                and str(item.get("label", "")).casefold() == held.label.casefold()
+            ]
+            if len(matches) != 1:
+                return
+            observation = matches[0]
+            if observation.get("frame_id") != "world":
+                return
+            try:
+                timestamp = float(observation["timestamp"])
+                size = tuple(float(value) for value in observation["size"])
+                center = tuple(float(value) for value in observation["position"])
+            except (KeyError, TypeError, ValueError):
+                return
+            if (
+                len(size) != 3 or len(center) != 3
+                or not all(math.isfinite(value) for value in (*size, *center, timestamp))
+                or not all(0.5 * expected <= measured <= 1.5 * expected
+                           for expected, measured in zip(held.box_size, size, strict=True))
+            ):
+                return
+            # The OpenYAM bench and fixed arm base share the world origin.
+            # Compare support heights, independent of how far the object rolled.
+            previous_bottom = intent.frozen_box_pose[2][3] - held.box_size[2] / 2
+            if abs(center[2] - size[2] / 2 - previous_bottom) > 0.025:
+                return
+            resting = {
+                "timestamp": timestamp, "position": center, "observed_size": size,
+                "offset": tuple(row[3] for row in held.tcp_from_object[:3]),
+                "attached_size": held.box_size,
+            }
+            with self._lock:
+                # Keep admission and attachment identity fixed while native verifies and detaches.
+                if self._held is not held or not self.ar_spatial_quiescent():
+                    return
+                if not self._task_runtime.ar_reconcile_empty_payload(
+                    intent.group_id, object_id, attachment_revision, resting,
+                ):
+                    return
+                self._held = None
+                self._held_revision += 1
+                self._resume_confirmed = False
+            self._emit_snapshot()
+            logger.info("OpenYAM reconciled resting payload %s after Reset", object_id)
 
     @rpc
     def ar_spatial_snapshot(self) -> dict[str, Any]:

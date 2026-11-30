@@ -1883,7 +1883,10 @@ When a workbench scanner is connected, `hello.server_features` includes
 `spatial_scan`. A client declaring `spatial_objects` can send
 `spatial_scan_request` with a `request_id` in Manual or Agent mode. The server scans
 a fresh RGB-D snapshot and publishes boxes and display points using
-`spatial_scene`. `spatial_scan_result` echoes the `request_id` and returns
+`spatial_scene`. A scan may include a literal `label` of 1–64 printable
+characters with no surrounding whitespace. A labeled scan updates that
+label's observations. Omitting `label` scans the workbench vocabulary.
+`spatial_scan_result` echoes the `request_id` and returns
 `status: "completed"` with an object `count` or `status: "failed"` with a
 `reason`. Scanning does not require arm feedback or grant control authority.
 When configured, the hello includes `workbench_camera` with `position` and a

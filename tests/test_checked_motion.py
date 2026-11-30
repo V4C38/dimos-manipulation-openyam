@@ -68,7 +68,10 @@ def test_measured_history_preserves_exact_native_fk_and_joint_samples(monkeypatc
 
     calculate = Mock(wraps=world.get_group_ee_pose)
     monkeypatch.setattr(world, "get_group_ee_pose", calculate)
+    raw = CheckedManipulationModule.measured_group_joints(module, group.name, samples[0].ts)
+    calculate.assert_not_called()
     observed = CheckedManipulationModule.measured_group_samples(module, group.name, samples[0].ts)
+    assert [sample.lcm_encode() for sample in raw] == [sample.lcm_encode() for sample, _ in observed]
     assert calculate.call_count == len({tuple(sample.position) for sample in requested})
     repeated = CheckedManipulationModule.measured_group_samples(module, group.name, samples[0].ts)
     assert calculate.call_count == 16

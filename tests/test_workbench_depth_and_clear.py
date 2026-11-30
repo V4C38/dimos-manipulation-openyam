@@ -20,6 +20,155 @@ from openyam_coordinator_agentic.dense_scene_registration import DenseObjectScen
 from openyam_coordinator_agentic.observation_registry import ObservationRegistry
 
 
+@pytest.mark.parametrize("data", [
+    {"label": ""}, {"label": " apple"}, {"label": "apple\n"},
+    {"label": 3}, {"action": "clear", "label": "apple"},
+    {"action": "depth", "label": "apple"},
+])
+def test_scan_request_rejects_invalid_labels(data):
+    with pytest.raises(ValueError, match="scan label"):
+        SpatialScanRequest.decode({"request_id": "scan-1", **data})
+
+
+def test_scan_request_decodes_an_optional_literal_label():
+    assert SpatialScanRequest.decode({"request_id": "scan-1"}).label is None
+    assert SpatialScanRequest.decode({"request_id": "scan-1", "label": "apple"}).label == "apple"
+
+
+@pytest.mark.parametrize("names", [[], ["otter"], ["apple", "apple"]])
+def test_pickup_retry_prompts_only_when_the_known_apple_is_missing(monkeypatch, names):
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    color = object()
+    broad = [SimpleNamespace(name=name) for name in names]
+    focused = [SimpleNamespace(name="apple", confidence=.549)]
+    prompted = Mock(conf=.6)
+
+    def infer(frame):
+        assert frame is color and prompted.conf == .45
+        return focused
+
+    prompted.predict_image.side_effect = infer
+    wide = Mock()
+    wide.predict_image.return_value = broad
+    monkeypatch.setattr(module, "_scan_detector", lambda prompt_free: wide if prompt_free else prompted)
+
+    result = module._detect_pickup_retry(color, "apple")
+
+    assert prompted.conf == .6
+    if "apple" in names:
+        assert result is broad
+        prompted.set_prompts.assert_not_called()
+    else:
+        assert result is focused
+        prompted.set_prompts.assert_called_once_with(text=["apple"])
+
+
+def test_pickup_retry_restores_prompted_confidence_on_failure(monkeypatch):
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    wide = Mock()
+    wide.predict_image.return_value = []
+    prompted = Mock(conf=.6)
+    prompted.predict_image.side_effect = RuntimeError("detector unavailable")
+    monkeypatch.setattr(module, "_scan_detector", lambda prompt_free: wide if prompt_free else prompted)
+
+    with pytest.raises(RuntimeError, match="detector unavailable"):
+        module._detect_pickup_retry(object(), "apple")
+
+    assert prompted.conf == .6
+
+
+@pytest.mark.parametrize("confidence,valid_shell,expected", [
+    (.47, False, False), (.47, True, True), (.55, False, True),
+])
+def test_weak_apple_redetection_requires_a_depth_shell(monkeypatch, confidence, valid_shell, expected):
+    class Detections:
+        def __init__(self, image, detections):
+            self.image = image
+            self.detections = detections
+
+        def __iter__(self):
+            return iter(self.detections)
+
+    from dataclasses import dataclass
+
+    @dataclass
+    class Detection:
+        mask: np.ndarray
+        name: str = "apple"
+        track_id: None = None
+        bbox: tuple = (1, 1, 9, 9)
+
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    color = SimpleNamespace(ts=time.time())
+    depth = SimpleNamespace(data=np.ones((10, 10)))
+    raw = Detection(np.ones((10, 10)))
+    points = np.column_stack((np.linspace(.20, .25, 30), np.zeros(30), np.full(30, .04)))
+    cloud = PointCloud2.from_numpy(points, "world", timestamp=color.ts)
+    lifted = SimpleNamespace(
+        name=raw.name, track_id=raw.track_id, bbox=raw.bbox, pointcloud=cloud,
+        confidence=confidence, class_id=1,
+    )
+    shell = (np.array([.22, 0, .04]), np.full(3, .04), .001, np.zeros(2))
+    monkeypatch.setattr(scene, "fit_apple_shell", lambda *args: shell if valid_shell else None)
+    monkeypatch.setattr(scene, "_restore_apple_mask_boundary", lambda cloud, mask, *a, **kw: (cloud, mask))
+    monkeypatch.setattr(scene.SnapshotImageDetections3DPC, "from_depth", lambda *a, **kw: [lifted])
+    monkeypatch.delenv("OPENYAM_SCAN_EVIDENCE_DIR", raising=False)
+
+    candidates = module._lift_scan_candidates(
+        Detections(color, [raw]), color, depth, None, Transform(),
+        prompt_free=True, verify_weak_apple=True,
+    )
+
+    assert bool(candidates) is expected
+
+
+@pytest.mark.parametrize("mode", ["warm", "broad_failed", "focused_failed", "foreground", "shutdown"])
+def test_detector_warmup_uses_color_without_publishing(monkeypatch, mode):
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    broad, focused = Mock(), Mock()
+    detectors = {True: broad, False: focused}
+    color = SimpleNamespace(ts=time.time())
+    if mode in {"broad_failed", "focused_failed"}:
+        detectors[mode == "broad_failed"].warmup.side_effect = RuntimeError("unavailable")
+
+    def load(*, prompt_free):
+        detector = detectors[prompt_free]
+        module._detectors[prompt_free] = detector
+        return detector
+
+    load_detector = Mock(side_effect=load)
+    monkeypatch.setattr(module, "_scan_detector", load_detector)
+    module._receive_color(SimpleNamespace(ts=float("nan")))
+    assert not module._detector_warmup_ready.is_set()
+    if mode == "shutdown":
+        module._detector_warmup_cancelled.set()
+        module._detector_warmup_ready.set()
+    else:
+        module._receive_color(color)
+    if mode == "foreground":
+        module._scan_lock.acquire()
+    try:
+        module._prewarm_detectors()
+    finally:
+        if mode == "foreground":
+            module._scan_lock.release()
+    if mode not in {"foreground", "shutdown"}:
+        broad.warmup.assert_called_once_with(color)
+        focused.warmup.assert_called_once_with(color)
+        broad.set_prompts.assert_not_called()
+        focused.set_prompts.assert_called_once_with(text=["apple"])
+        assert load_detector.call_count == 2
+        expected = detectors.copy()
+        if mode != "warm":
+            del expected[mode == "broad_failed"]
+    else:
+        load_detector.assert_not_called()
+        expected = {}
+    assert module._detectors == expected
+    assert module.registry.snapshot() == ()
+    assert module._latest_scene_snapshot is None
+
+
 def test_catalog_and_clear_omit_retained_pickup_geometry():
     registry = ObservationRegistry()
     camera_geometry = SimpleNamespace(
@@ -123,7 +272,8 @@ def test_live_depth_is_sampled_and_paced_for_the_subscriber_only():
     asyncio.run(verify())
 
 
-def test_clear_invalidates_a_scan_during_detector_inference(monkeypatch):
+@pytest.mark.parametrize("label", [None, "apple"])
+def test_clear_invalidates_a_scan_during_detector_inference(monkeypatch, label):
     # Finish the scan's lazy imports before timestamping its RGB-D frames and
     # starting the thread synchronization window.
     import_module("cv2")
@@ -151,7 +301,11 @@ def test_clear_invalidates_a_scan_during_detector_inference(monkeypatch):
         _scan_lock=threading.Lock(), _frames_lock=threading.Lock(),
         _scene_commit_lock=threading.RLock(), _cleared_at=0, _clear_revision=None,
         _latest_scene_snapshot=point_cloud_snapshot, registry=ObservationRegistry(),
-        _detectors={True: SimpleNamespace(predict_image=infer)},
+        _last_focused_scan=None,
+        _detectors={
+            True: SimpleNamespace(predict_image=infer),
+            False: SimpleNamespace(predict_image=infer, set_prompts=Mock(), conf=.6),
+        },
         _scan_frames=lambda: (image, image, image), tfbuffer=Mock(), config=SimpleNamespace(
             max_frame_age_s=5, max_rgb_depth_skew_s=.03, target_frame="world",
             object_outlier_neighbors=3, object_outlier_std_ratio=1.,
@@ -161,12 +315,14 @@ def test_clear_invalidates_a_scan_during_detector_inference(monkeypatch):
     )
     owner._scan_detector = DenseObjectSceneRegistrationModule._scan_detector.__get__(owner)
     owner._lift_scan_candidates = DenseObjectSceneRegistrationModule._lift_scan_candidates.__get__(owner)
+    owner._scan = DenseObjectSceneRegistrationModule._scan.__get__(owner)
+    owner._detect_focused_apple = DenseObjectSceneRegistrationModule._detect_focused_apple
     monkeypatch.setattr(scene.SnapshotImageDetections3DPC, "from_depth", lambda *a, **kw: [])
     failures = []
 
     def scan():
         try:
-            DenseObjectSceneRegistrationModule._scan(owner, None, time.monotonic())
+            DenseObjectSceneRegistrationModule.scan_workbench(owner, time.monotonic(), label)
         except Exception as exc:
             failures.append(exc)
 
@@ -182,6 +338,8 @@ def test_clear_invalidates_a_scan_during_detector_inference(monkeypatch):
     assert [str(exc) for exc in failures] == ["Scan was cleared"]
     assert owner.objects.publish.call_count == 1
     assert owner._latest_scene_snapshot is point_cloud_snapshot
+    if label is not None:
+        owner._detectors[False].set_prompts.assert_called_once_with(text=[label])
 
 
 def test_scan_excludes_robot_base_flat_surfaces_and_scene_labels(monkeypatch):
@@ -246,6 +404,8 @@ def test_scan_uses_the_newest_complete_pair_while_the_next_depth_frame_is_in_fli
         config=SimpleNamespace(max_rgb_depth_skew_s=0.03),
     )
 
+    owner._frames_changed = threading.Condition(owner._frames_lock)
+
     def frame(ts):
         return SimpleNamespace(ts=ts, shape=(10, 12), frame_id="optical")
 
@@ -258,6 +418,66 @@ def test_scan_uses_the_newest_complete_pair_while_the_next_depth_frame_is_in_fli
 
     DenseObjectSceneRegistrationModule._receive(owner, "_depth", next_depth)
     assert DenseObjectSceneRegistrationModule._scan_frames(owner)[:2] == (next_color, next_depth)
+
+
+def test_focused_scan_retry_waits_for_a_different_synchronized_pair(monkeypatch):
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    now = time.time()
+    first = SimpleNamespace(ts=now - .02, frame_id="optical")
+    first_depth = SimpleNamespace(ts=now - .01, frame_id="optical")
+    latest = SimpleNamespace(ts=now, frame_id="optical")
+    detector = Mock(conf=.6)
+    detector.predict_image.return_value = []
+    wait = Mock(return_value=(latest, latest, latest))
+    owner = SimpleNamespace(
+        _scan_lock=threading.Lock(), _scene_commit_lock=threading.RLock(), _cleared_at=0,
+        _last_focused_scan=None, _scan_detector=Mock(return_value=detector),
+        _scan_frames=Mock(return_value=(first, first_depth, first)),
+        _wait_for_pickup_frames=wait, _detect_focused_apple=module._detect_focused_apple,
+        _lift_scan_candidates=Mock(return_value=[]), registry=ObservationRegistry(),
+        tfbuffer=Mock(get=lambda *_: Transform()),
+        config=module.config, objects=Mock(), detections_3d=Mock(), pointcloud=Mock(),
+    )
+    monkeypatch.setattr(scene, "to_detection3d_array", Mock())
+    for _ in range(2):
+        assert module._scan.__func__(owner, ["apple"], workbench=True) == []
+    owner._scan_frames.assert_called_once_with()
+    wait.assert_called_once_with(first_depth.ts, .5)
+    assert [call.args[0] for call in detector.predict_image.call_args_list] == [first, latest]
+
+
+def test_pickup_wait_uses_the_first_synchronized_pair_after_motion():
+    lock = threading.RLock()
+    owner = SimpleNamespace(
+        _frames_lock=lock, _frames_changed=threading.Condition(lock),
+        _recent_color=deque(maxlen=4), _recent_depth=deque(maxlen=4), _depth=None,
+        _camera_info=SimpleNamespace(height=10, width=12, frame_id="optical"),
+        config=SimpleNamespace(max_rgb_depth_skew_s=0.03, max_frame_age_s=2),
+    )
+    module = DenseObjectSceneRegistrationModule
+    owner._scan_frames = module._scan_frames.__get__(owner)
+    cutoff = time.time() - .05
+
+    def frame(ts):
+        return SimpleNamespace(ts=ts, shape=(10, 12), frame_id="optical")
+
+    color, depth = frame(cutoff + .01), frame(cutoff + .02)
+    module._receive(owner, "_color", frame(cutoff - .02))
+    module._receive(owner, "_depth", frame(cutoff - .01))
+    module._receive(owner, "_color", color)
+    with pytest.raises(RuntimeError, match="Waiting for synchronized"):
+        module._wait_for_pickup_frames(owner, cutoff, 0)
+
+    def receive_depth(remaining):
+        assert 0 < remaining <= .5
+        module._receive(owner, "_depth", depth)
+
+    owner._frames_changed.wait = Mock(side_effect=receive_depth)
+    assert module._wait_for_pickup_frames(owner, cutoff, .5)[:2] == (color, depth)
+    owner._frames_changed.wait.assert_called_once()
+    owner._frames_changed.wait.reset_mock()
+    assert module._wait_for_pickup_frames(owner, cutoff, .5)[:2] == (color, depth)
+    owner._frames_changed.wait.assert_not_called()
 
 
 def test_live_depth_uses_intrinsics_from_the_same_optical_frame():

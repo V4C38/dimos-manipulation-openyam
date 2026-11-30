@@ -38,7 +38,7 @@ def test_apple_correction_rechecks_measured_contact_after_one_motion():
         historical_fallback=True, original_failure=unstable,
     )
 
-    assert result == (actual, unstable)
+    assert result == (actual, unstable, engine._servo.call_args.args[1])
     engine._servo.assert_called_once()
     assert engine._servo.call_args.args[1].y == pytest.approx(.009)
     engine._validate_attained_contact.assert_called_once()
@@ -61,7 +61,7 @@ def test_apple_correction_cannot_move_a_replaced_observation():
         "apple", actual, actual, "arm", object(), object(),
         (np.zeros(3), np.ones(3), .004, np.zeros(2)), raw_score=.8,
         historical_fallback=True, original_failure=replaced,
-    ) == (actual, replaced)
+    ) == (actual, replaced, None)
     engine._servo.assert_not_called()
 
 
@@ -81,7 +81,7 @@ def test_optional_apple_correction_keeps_verified_contact_if_planner_rejects_mov
         "apple", actual, actual, "arm", object(), object(),
         (np.zeros(3), np.ones(3), .004, np.zeros(2)), raw_score=.8,
         historical_fallback=True, original_failure=None,
-    ) == (actual, None)
+    ) == (actual, None, None)
     engine._servo.assert_called_once()
     engine._validate_attained_contact.assert_not_called()
 
@@ -161,11 +161,12 @@ def test_one_sided_apple_fit_failure_requests_correction_without_authorizing_clo
     assert failure.metadata["apple_closing_fit_shift_m"] == pytest.approx(.00455)
     assert "apple_recoverable_imbalance_m" not in failure.metadata
 
-    _, rechecked = engine._correct_apple_contact(
+    _, rechecked, correction_target = engine._correct_apple_contact(
         "apple", attained, pose, "arm", cloud, cloud, shell,
         raw_score=.75, historical_fallback=True, original_failure=failure,
     )
     assert rechecked is not None and rechecked.error_code == "CONTACT_NOT_SUPPORTED"
+    assert correction_target is engine._servo.call_args.args[1]
     assert quality.apple_contact_corrections.call_args.kwargs["closing_fit_shift_m"] == .00455
     engine._servo.assert_called_once()
     assert quality.filter.call_count == 3
@@ -253,6 +254,7 @@ def _settle(
     monkeypatch, positions: list[float], reply_delays: list[float] | None = None,
     *, elapsed: float = 0.0, motion_started: float | None = None,
     position_error_m: float = 0.0, position_tolerance_m: float | None = None,
+    velocity: float = 0.0,
 ) -> tuple[object, MeasuredArm]:
     clock = Clock()
     monkeypatch.setattr(pick_module, "time", clock)
@@ -263,7 +265,7 @@ def _settle(
                 ts=100.0 + index * 0.01,
                 name=["joint"],
                 position=[position],
-                velocity=[0.0],
+                velocity=[velocity],
                 effort=[0.0],
             ),
             PoseStamped(frame_id="world", position=[position_error_m, 0.0, 0.0]),
@@ -318,7 +320,35 @@ def test_completed_motion_reuses_its_fresh_stationary_feedback(monkeypatch):
 def test_feedback_before_motion_cannot_certify_its_endpoint(monkeypatch):
     failure, arm = _settle(monkeypatch, [0.0] * 20, elapsed=.20, motion_started=100.18)
     assert failure is not None
-    assert arm.cancelled
+    assert not arm.cancelled
+    assert arm.reported
+
+
+def test_completed_motion_reports_a_stationary_miss_before_full_timeout(monkeypatch):
+    failure, arm = _settle(
+        monkeypatch, [0.0] * 30, motion_started=100.0,
+        position_error_m=.011, position_tolerance_m=.01,
+    )
+    assert failure is not None and failure.message.startswith("Arm missed target")
+    assert arm.clock.now < 100.20
+    assert not arm.cancelled
+
+
+@pytest.mark.parametrize(("positions", "velocity", "settled"), [
+    ([0.0] * 30, 0.0415140415, True),
+    ([0.0007 * index for index in range(30)], 0.0415140415, False),
+    ([0.0] * 30, 0.10, False),
+])
+def test_completed_motion_requires_encoder_agreement_at_borderline_velocity(
+    monkeypatch, positions, velocity, settled,
+):
+    failure, arm = _settle(
+        monkeypatch, positions, motion_started=100.0, velocity=velocity,
+        position_error_m=0.006,
+    )
+    assert (failure is None) is settled
+    assert not arm.cancelled
+    assert arm.reported is not settled
 
 
 @pytest.mark.parametrize(("error", "velocity", "age", "settled"), [
@@ -478,6 +508,61 @@ def test_lift_requalifies_one_obstructed_excursion(monkeypatch, tail, expected_p
     assert polls == expected_polls
     if result is not None:
         assert result.error_code == "HOLD_VERIFICATION_FAILED"
+
+
+@pytest.mark.parametrize(("mode", "expected_error"), [
+    ("covered", None),
+    ("gap", None),
+    ("no_history", None),
+    ("no_arrival_sample", "HOLD_VERIFICATION_FAILED"),
+    ("loss_in_motion", "HOLD_VERIFICATION_FAILED"),
+    ("loss_at_arrival", "HOLD_VERIFICATION_FAILED"),
+    ("retired", "CANCELLED"),
+])
+def test_lift_hold_reuses_history_only_with_endpoint_confirmation(monkeypatch, mode, expected_error):
+    clock = Clock()
+    monkeypatch.setattr(pick_module, "time", clock)
+    endpoint = clock.now
+    before_lift = endpoint - 2
+    baseline = .61
+    # The last recorded sample precedes the measured endpoint. Fresh
+    # confirmation at the achieved pose must come from the live feedback.
+    history = [(endpoint - .05 - .1 * index, baseline) for index in reversed(range(19))]
+    if mode == "gap":
+        history = [sample for sample in history if not endpoint - .6 < sample[0] < endpoint - .3]
+    elif mode == "no_history":
+        history = []
+    elif mode == "loss_in_motion":
+        history[0] = (history[0][0], .002)
+
+    def feedback(_group):
+        if mode == "no_arrival_sample":
+            return history[-1]
+        return clock.now, .002 if mode == "loss_at_arrival" else baseline
+
+    def jaw_history(group, since):
+        assert group == "manipulator"
+        assert since == before_lift
+        return history
+
+    current = iter([True, mode != "retired"])
+    module = SimpleNamespace(
+        config=SimpleNamespace(
+            grasp_verification=SimpleNamespace(held_low=.1, held_high=.95),
+            hold_verification_s=1., max_joint_state_age_s=.5, max_hold_aperture_change=.05,
+        ),
+        _hold_feedback=feedback,
+        _lift_jaw_history=jaw_history,
+        _task_current=lambda: next(current, True),
+    )
+    result = pick_module.OpenYamPickAndPlaceModule._verify_lift(
+        module, "manipulator", baseline, lift_started=before_lift, attained_at=endpoint,
+    )
+    assert (result.error_code if result is not None else None) == expected_error
+    if mode in {"gap", "no_history", "no_arrival_sample"}:
+        assert clock.now - endpoint >= 1
+    else:
+        assert clock.now == endpoint
 
 
 @pytest.mark.parametrize(("target", "first", "stopped", "mode", "settled"), [

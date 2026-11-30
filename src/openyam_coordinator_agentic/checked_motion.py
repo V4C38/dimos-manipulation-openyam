@@ -37,6 +37,17 @@ _ik_attempt_cap: ContextVar[int | None] = ContextVar("openyam_ik_attempt_cap", d
 _MEASURED_HISTORY_LIMIT = 600
 
 
+def _project_joint_state(sample: JointState, names: Sequence[str], indices: list[int]) -> JointState:
+    return JointState(
+        ts=sample.ts,
+        frame_id=sample.frame_id,
+        name=list(names),
+        position=[sample.position[index] for index in indices],
+        velocity=[sample.velocity[index] for index in indices] if sample.velocity else [],
+        effort=[sample.effort[index] for index in indices] if sample.effort else [],
+    )
+
+
 def pose_error(actual: PoseStamped, target: PoseStamped) -> tuple[float, float]:
     if actual.frame_id != target.frame_id:
         return float("inf"), float("inf")
@@ -198,19 +209,22 @@ class CheckedManipulationModule(ManipulationModule):
             pose = cached.get((planning_group, tuple(sample.position)))
             if pose is None:
                 continue
-            group_sample = JointState(
-                ts=sample.ts,
-                frame_id=sample.frame_id,
-                name=list(group.joint_names),
-                position=[sample.position[index] for index in indices],
-                velocity=[sample.velocity[index] for index in indices] if sample.velocity else [],
-                effort=[sample.effort[index] for index in indices] if sample.effort else [],
-            )
+            group_sample = _project_joint_state(sample, group.joint_names, indices)
             result.append((group_sample, PoseStamped(
                 ts=sample.ts, frame_id=pose.frame_id,
                 position=pose.position, orientation=pose.orientation,
             )))
         return result
+
+    def measured_group_joints(self, planning_group: str, after_ts: float) -> list[JointState]:
+        """Return the raw joint window for checks that only need encoder data."""
+        group = next((item for item in self.list_planning_groups() if item.id == planning_group), None)
+        if group is None:
+            return []
+        indices = [self.config.model.joint_names.index(name) for name in group.joint_names]
+        with self._contact_trace_lock:
+            samples = [sample for sample in self._measured_feedback if sample.ts > after_ts]
+        return [_project_joint_state(sample, group.joint_names, indices) for sample in samples]
 
     @rpc
     def report_tracking_failure(self, reason: str) -> None:

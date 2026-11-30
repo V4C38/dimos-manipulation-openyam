@@ -181,8 +181,11 @@ class ARManipulationModule(ManipulationModule):  # type: ignore[misc]
         return self._runtime.task_command(context, action, body)
 
     @rpc
-    def ar_reconcile_empty_payload(self, group: str, object_id: str, revision: int) -> bool:
-        return self._runtime.reconcile_empty_payload(group, object_id, revision)
+    def ar_reconcile_empty_payload(
+        self, group: str, object_id: str, revision: int,
+        resting: dict[str, Any] | None = None,
+    ) -> bool:
+        return self._runtime.reconcile_empty_payload(group, object_id, revision, resting)
 
     @rpc
     def ar_manipulation_command(self, client_id: str, request: dict[str, Any]) -> dict[str, Any]:

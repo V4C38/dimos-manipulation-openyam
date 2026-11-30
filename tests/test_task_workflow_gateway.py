@@ -16,6 +16,66 @@ from dimos.msgs.sensor_msgs.JointState import JointState
 from openyam_coordinator_agentic.task_workflow import WorkflowGateway
 
 
+def test_settle_consumes_buffered_post_command_sample_without_sleep(monkeypatch):
+    from dimos.manipulation.grasp_verification import GraspVerificationConfig
+    from openyam_coordinator_agentic import task_workflow
+
+    elapsed = 0.0
+    sleeps = []
+
+    def sleep(delay):
+        nonlocal elapsed
+        sleeps.append(delay)
+        elapsed += delay
+
+    monkeypatch.setattr(task_workflow, "time", SimpleNamespace(
+        time=lambda: 100 + elapsed, monotonic=lambda: elapsed, sleep=sleep,
+    ))
+    engine = object.__new__(task_workflow.TaskBoundPickAndPlaceModule)
+    engine.config = SimpleNamespace(
+        grasp_verification=GraspVerificationConfig(), max_joint_state_age_s=0.5,
+    )
+    engine._manipulation = SimpleNamespace(
+        set_gripper_position=Mock(return_value=SimpleNamespace(succeeded=True)),
+    )
+    # First read shows the travel. A repeated acquisition may not count
+    # toward the three distinct stationary samples.
+    engine._hold_feedback = Mock(side_effect=[
+        (100.001, 0.6), (100.001, 0.6), (100.099, 0.6), (100.149, 0.6),
+    ])
+
+    result = engine._settle_acquired_gripper(0.6, "manipulator", None, (99.99, 1.0))
+
+    assert result.settled and result.moved
+    assert sleeps == [0.05, 0.05, 0.05]
+
+
+@pytest.mark.parametrize("offset,velocity,sample_span,reused", [
+    (.025, .02, .24, True),
+    (.045, .02, .24, False),
+    (.025, .04, .24, False),
+    (.025, .02, .15, False),
+])
+def test_reset_reuses_fresh_native_endpoint_window(monkeypatch, offset, velocity, sample_span, reused):
+    from openyam_coordinator_agentic import task_workflow
+
+    now = time.time()
+    samples = [JointState(
+        ts=now - .02 - sample_span * (1 - index / 4),
+        name=["joint"], position=[offset], velocity=[velocity],
+    ) for index in range(5)]
+    engine = object.__new__(task_workflow.TaskBoundPickAndPlaceModule)
+    engine.config = SimpleNamespace(max_joint_state_age_s=.5, home_joint_tolerance_rad=.04)
+    engine._task_current = lambda: True
+    engine._manipulation = SimpleNamespace(completed_endpoint_samples=lambda _group: samples)
+    fallback = Mock(return_value=None)
+    monkeypatch.setattr(task_workflow.OpenYamPickAndPlaceModule, "_await_home", fallback)
+    target = JointState(name=["joint"], position=[0.0])
+
+    assert engine._await_home(target, "manipulator") is None
+    assert fallback.called is not reused
+
+
 class NativeRuntime:
     def __init__(self):
         self.context = TaskContext(
@@ -163,14 +223,21 @@ def test_checked_grasp_transit_is_retained_without_planning_it_a_second_time():
     assert len(presentation.presented) == 1
 
 
-@pytest.mark.parametrize("start_changes", [False, True])
-def test_prechecked_transit_presents_exact_plan_and_replans_once_on_start_change(start_changes):
+@pytest.mark.parametrize(("reused", "joined", "start_changes"), [
+    (True, True, False), (True, True, True), (True, False, False), (False, False, False),
+])
+def test_prechecked_transit_presents_exact_plan_and_replans_once_on_start_change(
+    reused, joined, start_changes,
+):
     from openyam_coordinator_agentic.placement_preview import PlacementPath
 
     port, runtime, presentation = gateway()
     pose = PoseStamped(frame_id="world")
     path = PlacementPath(pose, pose, pose, None, None, "apple", (.05,) * 3, np.eye(4))
-    prepared = {"plan_id": "checked", "trajectory": [{"time": 0, "positions": [0]}]}
+    prepared = {
+        "plan_id": "checked", "trajectory": [{"time": 0, "positions": [0]}],
+        "_pickup_path_reused": reused, "_pickup_contact_joined": joined,
+    }
     planner = SimpleNamespace(ar_prepare_pick_transit=Mock(return_value=prepared))
     native_command = runtime.ar_task_command
 
@@ -182,12 +249,84 @@ def test_prechecked_transit_presents_exact_plan_and_replans_once_on_start_change
     runtime.ar_task_command = command
     result = port.prepare_pick_transit(planner, path)
     planner.ar_prepare_pick_transit.assert_called_once_with(runtime.context, path)
-    assert port.execute_grasp_transit(result.metadata["plan_id"], "manipulator").success
+    executed = port.execute_grasp_transit(result.metadata["plan_id"], "manipulator")
+    assert executed.success
     expected_id = "1" if start_changes else "checked"
-    assert port.pickup_transit_prechecked is not start_changes
+    assert port.pickup_transit_prechecked is (reused and not start_changes)
+    assert port.pickup_contact_pose is (pose if reused and joined and not start_changes else None)
     assert runtime.effects == [("execute_retained_plan", {"plan_id": expected_id})]
     assert [plan["plan_id"] for _, _, plan in presentation.presented] == [expected_id]
     assert len(runtime.planning_actions) == int(start_changes)
+    assert all(not key.startswith("_") for _, _, plan in presentation.presented for key in plan)
+
+
+@pytest.mark.parametrize("break_seam", [None, "position", "velocity", "joint_names"])
+def test_join_checked_pickup_preserves_original_leg_timing_and_stationary_seam(break_seam):
+    from dimos.manipulation.manipulation_spec import PlanResult, PlanStatus
+    from dimos.manipulation.planning.spec.models import GeneratedPlan
+    from dimos.msgs.trajectory_msgs.JointTrajectory import JointTrajectory
+    from dimos.msgs.trajectory_msgs.TrajectoryPoint import TrajectoryPoint
+    from openyam_coordinator_agentic.placement_preview import join_checked_pickup
+
+    def checked(points, name):
+        return PlanResult(
+            PlanStatus.SUCCEEDED, "",
+            GeneratedPlan(("arm",), JointTrajectory(points=points, joint_names=[name])),
+        )
+
+    transit = checked([
+        TrajectoryPoint(0.0, [.0], [.0]), TrajectoryPoint(.6, [.5], [1.0]),
+        TrajectoryPoint(1.0, [1.0], [.0]),
+    ], "joint")
+    insertion = checked([
+        TrajectoryPoint(0.0, [1.01 if break_seam == "position" else 1.0],
+                        [.01 if break_seam == "velocity" else .0]),
+        TrajectoryPoint(.2, [.8], [-.5]), TrajectoryPoint(.5, [.7], [.0]),
+    ], "other" if break_seam == "joint_names" else "joint")
+    result = join_checked_pickup(transit, insertion)
+    if break_seam is not None:
+        assert result is None
+    else:
+        assert result is not None
+        assert result.plan.plan_id not in {transit.plan.plan_id, insertion.plan.plan_id}
+        assert result.plan.trajectory.duration == 1.5
+        assert [
+            (p.time_from_start, p.positions[0], p.velocities[0]) for p in result.plan.trajectory.points
+        ] == [(.0, .0, .0), (.6, .5, 1.0), (1.0, 1.0, .0), (1.2, .8, -.5), (1.5, .7, .0)]
+        assert insertion.plan.trajectory.points[-1].time_from_start == .5
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_pickup_route_always_settles_and_revalidates_contact_geometry(joined):
+    from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+    from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModule
+
+    engine = object.__new__(TaskBoundPickAndPlaceModule)
+    engine.config = SimpleNamespace(transit_position_tolerance_m=.025)
+    grasp = PoseStamped(frame_id="world")
+    pregrasp = PoseStamped(frame_id="world", position=[0, 0, .04])
+    engine._manipulation = SimpleNamespace(
+        execute_grasp_transit=Mock(return_value=WorkflowOutcome.ok("Arm reached target")),
+        pickup_contact_pose=grasp if joined else None,
+        move_to_contact=Mock(return_value=WorkflowOutcome.ok("Arm reached contact")),
+    )
+    engine._await_pose = Mock(return_value=None)
+    engine._log_reached_pose = Mock()
+    geometry_failure = WorkflowOutcome.fail("CONTACT_NOT_SUPPORTED", "No balanced contact")
+    engine._validate_attained_contact = Mock(return_value=(grasp, geometry_failure))
+
+    assert engine._move_checked_pregrasp(pregrasp, "arm", "pickup") is None
+    assert engine._approach_supported_contact(
+        pregrasp, grasp, "arm", None, None, raw_score=.8,
+    ) == (grasp, geometry_failure)
+    assert engine._manipulation.move_to_contact.call_count == int(not joined)
+    assert [call.args[0] for call in engine._await_pose.call_args_list] == (
+        [grasp] if joined else [pregrasp, grasp]
+    )
+    assert engine._await_pose.call_args.kwargs["position_tolerance_m"] == float("inf")
+    engine._validate_attained_contact.assert_called_once_with(
+        grasp, "arm", None, None, .8, historical_fallback=False, stage="preclose", apple_shell=None,
+    )
 
 
 def test_successful_pickup_keeps_the_lifted_payload_without_resetting():
@@ -278,6 +417,8 @@ def test_full_pose_placement_uses_frozen_object_transform_then_resets(
     def read_with_home(context, action, body):
         if action == "gripper_measurement":
             return time.time(), 0.4
+        if action == "full_scene_clear_at_feedback":
+            return len(reached) > 2 + correction
         reply = read(context, action, body)
         if action == "get_state":
             reply.groups["manipulator"].joint_presets = {"home": home}
@@ -329,6 +470,7 @@ def test_full_pose_placement_uses_frozen_object_transform_then_resets(
                 assert np.allclose(pose_matrix(start), pose_matrix(measured_tcp))
                 correction_target = target.copy()
                 correction_target[0, 3] -= .009
+                correction_target[2, 3] -= .008
                 assert np.allclose(pose_matrix(end) @ tcp_object, correction_target)
         reached.append(end)
 
@@ -375,6 +517,132 @@ def test_full_pose_placement_uses_frozen_object_transform_then_resets(
         assert [action for action, _ in runtime.effects] == ["release_payload"]
 
 
+@pytest.mark.parametrize("redetection_misses", [0, 1, 2])
+def test_pickup_perception_uses_its_own_two_retry_budget(redetection_misses):
+    from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+    from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModule
+
+    engine = object.__new__(TaskBoundPickAndPlaceModule)
+    engine.config = SimpleNamespace(max_pick_attempts=3)
+    engine._held_context = None
+    engine._task_current = lambda: True
+    engine._manipulation = SimpleNamespace(effect_uncertain=False)
+    engine._scene = SimpleNamespace(confirm_pickup_source=Mock(return_value=True))
+    intent = SimpleNamespace(task_id="task", object_id="apple", group_id="arm", observation_revision=1)
+    miss = WorkflowOutcome.fail("PERCEPTION_FAILED", "Live depth unavailable")
+    engine._pick_once = Mock(return_value=miss)
+    engine._refresh_pickup_intent = Mock(side_effect=[*[None] * redetection_misses, intent, intent])
+    engine._clear_view_for_pickup_retry = Mock(side_effect=AssertionError("No motion to clear"))
+
+    result = engine._pick_accepted_source(intent)
+
+    assert result is miss and result.metadata["grasp_attempts"] == 0
+    assert engine._refresh_pickup_intent.call_count == 2
+    assert engine._pick_once.call_count == 3 - redetection_misses
+    engine._clear_view_for_pickup_retry.assert_not_called()
+
+
+def test_failed_placement_setdown_keeps_original_failure_and_resets():
+    from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+    from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModule
+
+    engine = object.__new__(TaskBoundPickAndPlaceModule)
+    source = ((1., 0., 0., -.12), (0., 1., 0., -.3), (0., 0., 1., .03), (0., 0., 0., 1.))
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Intent:
+        frozen_box_pose: tuple
+        native_destination: tuple
+        group_id: str = "arm"
+        box_size: tuple = (.06, .06, .06)
+
+    intent = Intent(source, tuple(map(tuple, np.eye(4))))
+    outcome = WorkflowOutcome.fail("EXECUTION_FAILED", "Arm moved outside the placement tolerance")
+    place, attained, measured = object(), object(), np.asarray(source)
+    engine.config = SimpleNamespace(
+        max_joint_state_age_s=.5, contact_position_tolerance_m=.025,
+        grasp_verification=SimpleNamespace(held_low=.1, held_high=.8),
+    )
+    engine._hold_feedback = lambda _: (time.time(), .4)
+    engine._scene = SimpleNamespace(source_support_clear=Mock(return_value=True))
+    engine._position_payload_for_release = Mock(return_value=(place, attained, measured, None))
+    engine._release_and_reset = Mock(return_value=None)
+
+    engine._recover_failed_placement(intent, outcome)
+
+    recovered_intent = replace(intent, native_destination=source)
+    engine._position_payload_for_release.assert_called_once_with(recovered_intent, attempts=1)
+    engine._release_and_reset.assert_called_once_with(recovered_intent, place, attained, measured)
+    assert not outcome.success and outcome.error_code == "EXECUTION_FAILED"
+    assert outcome.metadata == {"released_at_source_support": True, "reset_completed": True}
+
+
+def test_native_placement_failure_sets_down_at_reacquired_pickup_then_resets_once():
+    from openyam_coordinator_agentic.manipulation_intent import (
+        AcceptedIntent,
+        HeldObject,
+        rigid_matrix,
+    )
+    from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+    from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModule
+
+    identity = rigid_matrix(np.eye(4))
+    relocated = np.eye(4)
+    relocated[:3, 3] = [.03, -.34, .02]
+    source = rigid_matrix(relocated)
+    bounds = (.05, .06, .06)
+    intent = AcceptedIntent(
+        "task", 3, "actor", "manipulator", "control", "apple", 1, 2,
+        "map", "odom", identity, identity, bounds,
+    )
+    refreshed = replace(intent, observation_revision=2, frozen_box_pose=source)
+    held = HeldObject("apple", 2, identity, bounds, 1, jaw_position=.4, label="apple")
+    engine = object.__new__(TaskBoundPickAndPlaceModule)
+    engine.config = SimpleNamespace(
+        planning_frame="world", pregrasp_offset=.06,
+        max_joint_state_age_s=.5, contact_position_tolerance_m=.025,
+        grasp_verification=SimpleNamespace(held_low=.1, held_high=.8),
+    )
+    engine._hold_feedback = lambda _: (time.time(), .4)
+    engine._task_runtime = NativeRuntime()
+    engine._task_presentation = SimpleNamespace(ar_record_held_object=Mock())
+    engine._scene = SimpleNamespace(
+        retire_released_object=Mock(), source_support_clear=Mock(return_value=True),
+    )
+    engine._scene_presentation = SimpleNamespace(ar_publish_observed_scene=Mock())
+    engine._return_home = Mock()
+    engine._return_home_after_release = Mock(return_value=None)
+    engine._release_at_placement = Mock(return_value=None)
+
+    def pick(accepted):
+        assert accepted is intent
+        engine._accepted_intent = refreshed
+        engine._held_context = held
+        engine._holding_object = True
+        return WorkflowOutcome.ok("Picked")
+
+    engine._pick_accepted_source = pick
+    failure = WorkflowOutcome.fail("EXECUTION_FAILED", "Arm moved outside the placement tolerance")
+    recovered = PoseStamped(frame_id="world", position=relocated[:3, 3].tolist())
+    engine._position_payload_for_release = Mock(side_effect=[
+        (None, None, None, failure),
+        (recovered, recovered, relocated, None),
+    ])
+
+    outcome, remaining = engine.run_accepted_intent(intent, engine._task_runtime.context, None)
+
+    assert remaining is None
+    assert outcome is failure and outcome.metadata["reset_completed"]
+    assert engine._position_payload_for_release.call_args.args[0].native_destination == source
+    assert engine._position_payload_for_release.call_args.kwargs == {"attempts": 1}
+    engine._return_home_after_release.assert_called_once()
+    engine._return_home.assert_not_called()
+    assert [action for action, _ in engine._task_runtime.effects] == [
+        "release_payload", "clear_retreat_obstacle",
+    ]
+
+
 def test_release_correction_proceeds_with_uncertain_attachment():
     from openyam_coordinator_agentic.grasp_quality import pose_matrix
     from openyam_coordinator_agentic.manipulation_intent import HeldObject, rigid_matrix
@@ -387,7 +655,7 @@ def test_release_correction_proceeds_with_uncertain_attachment():
         contact_position_tolerance_m=.025, contact_orientation_tolerance_deg=8.0,
     )
     target = PoseStamped(frame_id="world", position=[.1, -.3, .06])
-    error = PoseStamped(frame_id="world", position=[.11, -.3, .06])
+    error = PoseStamped(frame_id="world", position=[.112, -.3, .06])
     engine._fresh_group_pose = Mock(side_effect=[error, target])
     engine._hold_feedback = Mock(side_effect=AssertionError("Correction needs fresh pose only"))
     engine._servo = Mock(return_value=None)
@@ -399,14 +667,15 @@ def test_release_correction_proceeds_with_uncertain_attachment():
     engine._servo.assert_called_once()
 
 
-@pytest.mark.parametrize(("offset", "corrects"), [
-    ((.000, -.0057, .0036), True),
-    ((.0015, -.0075, .0035), True),
-    ((.0042, -.0129, .0196), True),
-    ((.0042, -.0129, -.0196), False),
-    ((.0042, -.0129, .0260), False),
+@pytest.mark.parametrize(("offset", "outcome"), [
+    ((.000, -.0057, .0036), "accepted"),
+    ((.0015, -.0075, .0035), "accepted"),
+    ((.0007, -.0075, .0144), "corrected"),
+    ((.0042, -.0129, .0196), "corrected"),
+    ((.0042, -.0129, -.0196), "rejected"),
+    ((.0042, -.0129, .0260), "rejected"),
 ])
-def test_release_correction_replays_settled_tcp_errors(offset, corrects):
+def test_release_correction_replays_settled_tcp_errors(offset, outcome):
     from openyam_coordinator_agentic.manipulation_intent import HeldObject, rigid_matrix
     from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModule
 
@@ -424,7 +693,7 @@ def test_release_correction_replays_settled_tcp_errors(offset, corrects):
 
     reached, released, failure = engine._measure_release_pose(target, "arm", held)
 
-    if corrects:
+    if outcome == "corrected":
         assert failure is None and reached is target
         np.testing.assert_allclose(released[:3, 3], [.1, -.3, .06])
         engine._servo.assert_called_once()
@@ -432,8 +701,12 @@ def test_release_correction_replays_settled_tcp_errors(offset, corrects):
         assert start is initial and group == "arm"
         xy = np.array(offset[:2])
         expected = np.array([.1, -.3]) - xy * min(1, .010 / np.linalg.norm(xy))
-        np.testing.assert_allclose(goal.position.to_list(), [*expected, .06])
+        np.testing.assert_allclose(goal.position.to_list(), [*expected, .052])
         assert goal.orientation == target.orientation
+    elif outcome == "accepted":
+        assert failure is None and reached is initial
+        np.testing.assert_allclose(released[:3, 3], np.array([.1, -.3, .06]) + offset)
+        engine._servo.assert_not_called()
     else:
         assert reached is released is None and failure.error_code == "EXECUTION_FAILED"
         engine._servo.assert_not_called()
@@ -477,19 +750,88 @@ def test_carried_apple_correction_uses_measured_payload_and_checked_servo(plan_r
         assert engine._servo.call_args.args == (observation_pose, target, "arm")
 
 
-@pytest.mark.parametrize(("clearance", "expected_legs", "failure_code"), [
-    ([True], 1, None),
-    ([False, True], 2, None),
-    ([False, False], 2, "RESET_FAILED"),
+@pytest.mark.parametrize("transfer", ["direct", "planning_fallback", "execution_retry"])
+def test_loaded_apple_can_move_directly_to_observation_pose(transfer):
+    from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+
+    engine, _, _ = preview_reproposal_fixture(None)
+    engine.config.pregrasp_offset = .06
+    engine.config.planning_frame = "world"
+    engine._task_current = lambda: True
+    engine._manipulation = SimpleNamespace(effect_uncertain=False)
+    engine._held_context = SimpleNamespace(label="apple", placement_tcp=lambda _: np.eye(4))
+    expected_moves = [.02]
+    outcome = [None]
+    if transfer == "planning_fallback":
+        outcome.insert(0, WorkflowOutcome.fail("PLANNING_FAILED", "Blocked direct transfer"))
+        expected_moves.append(.06)
+    elif transfer == "execution_retry":
+        outcome.insert(0, WorkflowOutcome.fail("EXECUTION_FAILED", "Missed direct transfer"))
+        expected_moves.append(.02)
+    engine._move = Mock(side_effect=outcome)
+    engine._servo = Mock(return_value=None)
+    engine._place_observed_apple = Mock(side_effect=lambda target, *_args: (target, None))
+    release = PoseStamped(frame_id="world")
+    engine._fresh_group_pose = Mock(return_value=release)
+    engine._measure_release_pose = Mock(return_value=(release, np.eye(4), None))
+
+    _, reached, _, failure = engine._position_payload_for_release(
+        SimpleNamespace(task_id="task", group_id="arm"),
+    )
+
+    assert reached is release and failure is None
+    assert [entry.args[0].position.z for entry in engine._move.call_args_list] == expected_moves
+    assert engine._servo.call_count == (transfer == "planning_fallback")
+    if transfer == "planning_fallback":
+        start, destination, group = engine._servo.call_args.args
+        assert (start.position.z, destination.position.z, group) == (.06, .02, "arm")
+    engine._place_observed_apple.assert_called_once()
+    assert engine._place_observed_apple.call_args.args[1].position.z == .02
+    engine._measure_release_pose.assert_called_once()
+
+
+@pytest.mark.parametrize(("clear", "blocked"), [(True, False), (False, False), (False, True)])
+def test_home_after_release_requires_full_clearance_or_scoped_retreat(clear, blocked):
+    from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+
+    engine, _, _ = preview_reproposal_fixture(None)
+    engine._manipulation = SimpleNamespace(read=Mock(return_value=clear))
+    pose = PoseStamped(frame_id="world")
+    retreat = PoseStamped(frame_id="world", position=[0, 0, .06])
+    failure = WorkflowOutcome.fail("PLANNING_FAILED", "Retreat blocked") if blocked else None
+    engine._retreat_after_release = Mock(return_value=failure)
+    engine._return_home = Mock(return_value=None)
+
+    assert engine._return_home_after_release(pose, retreat, "arm", "placed:apple") is failure
+    engine._manipulation.read.assert_called_once_with("full_scene_clear_at_feedback")
+    if clear:
+        engine._retreat_after_release.assert_not_called()
+    else:
+        engine._retreat_after_release.assert_called_once_with(pose, retreat, "arm", "placed:apple")
+    if blocked:
+        engine._return_home.assert_not_called()
+    else:
+        engine._return_home.assert_called_once_with("arm", settle_for_scan=True)
+
+
+@pytest.mark.parametrize(("clearance", "direct", "expected_legs", "failure_code"), [
+    ([True], False, 1, None),
+    ([False, True], False, 2, None),
+    ([False, False], False, 2, "RESET_FAILED"),
+    ([True], True, 1, None),
+    ([False], True, 1, "RESET_FAILED"),
 ])
 def test_release_retreat_rechecks_full_scene_from_attained_pose(
-    clearance, expected_legs, failure_code,
+    clearance, direct, expected_legs, failure_code,
 ):
     from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModule
 
     engine = object.__new__(TaskBoundPickAndPlaceModule)
     engine.config = SimpleNamespace(transit_position_tolerance_m=.025)
-    engine._manipulation = SimpleNamespace(read=Mock(side_effect=clearance))
+    engine._accepted_intent = SimpleNamespace(label="apple" if direct else "cup")
+    engine._manipulation = SimpleNamespace(
+        read=Mock(side_effect=clearance), retreat_used_extension=direct,
+    )
     engine._servo = Mock(return_value=None)
     released = PoseStamped(frame_id="world", position=[.104, -.42, .055])
     target = PoseStamped(frame_id="world", position=[.104, -.42, .112])
@@ -502,6 +844,7 @@ def test_release_retreat_rechecks_full_scene_from_attained_pose(
     assert engine._servo.call_count == engine._manipulation.read.call_count == expected_legs
     engine._servo.assert_any_call(
         released, target, "arm", position_tolerance_m=.025, retreat_obstacle="placed:apple",
+        **({"prefer_extended_retreat": True} if direct else {}),
     )
     if expected_legs > 1:
         start, goal, group = engine._servo.call_args.args
@@ -1019,6 +1362,53 @@ def test_contact_continuation_reuses_nominal_plan_or_checks_measured_pose(
         assert result is None
 
 
+@pytest.mark.parametrize(
+    ("nominal_rejection", "attained_rejection", "expected_nominal", "expected_attained", "selected"),
+    [
+        (None, None, [.06], [.06], .06),
+        (2, None, [.06, .10], [.10], .10),
+        (None, 3, [.06], [.06, .10], .10),
+        (1, None, [.06], [], .10),
+    ],
+)
+def test_pickup_route_uses_same_checked_lift_for_contact_and_execution(
+    nominal_rejection, attained_rejection, expected_nominal, expected_attained, selected,
+):
+    from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+    from openyam_coordinator_agentic.placement_preview import PreviewCandidatesExhausted
+
+    engine, _, _ = preview_reproposal_fixture(None)
+    engine._accepted_intent = SimpleNamespace(
+        object_id="apple", box_size=(.08, .08, .06), frozen_box_pose=np.eye(4),
+        native_destination=np.eye(4), attempt_id=None, task_id="task",
+    )
+    nominal = Mock(side_effect=[
+        PreviewCandidatesExhausted("Route infeasible", nominal_rejection)
+        if nominal_rejection is not None else WorkflowOutcome.ok("short"),
+        WorkflowOutcome.ok("full"),
+    ])
+    attained = Mock(side_effect=[
+        PreviewCandidatesExhausted("Attained route infeasible", attained_rejection)
+        if attained_rejection is not None else None,
+        None,
+    ])
+    engine._task_current = lambda: True
+    engine._manipulation = SimpleNamespace(prepare_pick_transit=nominal)
+    engine._placement_preview = SimpleNamespace(ar_check_pick_from_contact=attained)
+    grasp = PoseStamped(frame_id="world")
+    pregrasp = PoseStamped(frame_id="world", position=[0, 0, .04])
+    reached = PoseStamped(frame_id="world", position=[.01, 0, 0])
+
+    route = engine._check_pick_candidate(pregrasp, grasp, "arm")
+    if route.success:
+        assert engine._check_attained_pick_path(grasp, reached, "arm") is None
+    else:
+        assert route.metadata["completed_pick_legs"] == nominal_rejection
+    assert [call.args[1].lift.position.z for call in nominal.call_args_list] == expected_nominal
+    assert [call.args[1].lift.position.z for call in attained.call_args_list] == expected_attained
+    assert engine._pickup_lift_distance_m() == selected
+
+
 def test_attained_path_timeout_is_set_on_the_wired_preview_rpc_transport():
     engine, _, _ = preview_reproposal_fixture(None)
     rpc = SimpleNamespace(rpc_timeouts={"other_call": 10.0})
@@ -1124,6 +1514,70 @@ def test_pickup_reuses_the_exact_preview_candidate_only_after_live_geometry_chec
 
     engine._grasp_quality.filter = blocked
     assert engine._preferred_grasp_batch("apple", "arm", live_cloud, live_scene, []) is None
+
+
+@pytest.mark.parametrize("mode", ["checked", "sweep_blocked", "scene_blocked", "older_clear", "retry"])
+def test_verified_apple_seed_rechecks_translated_grasp_against_fresh_geometry(mode):
+    engine, _, _ = preview_reproposal_fixture(None)
+    engine._accepted_intent = SimpleNamespace(
+        object_id="new-apple", observation_revision=7, group_id="arm", frozen_box_pose=np.eye(4),
+        target_revision=0, box_size=(.06, .06, .06),
+    )
+    engine._minimum_observation_ts = 100.0 if mode == "retry" else 0.0
+    engine._verified_apple_grasps = {}
+    old_center = np.array([-.05, -.30, .02])
+    new_center = np.array([-.06, -.305, .021])
+    prior = PoseStamped(frame_id="world", position=[-.052, -.29, .057])
+    radii = np.array([.032, .034, .030])
+    visible = np.array([.05, .02])
+    engine._remember_verified_apple_grasp("arm", (old_center, radii, 0.0, visible), prior, .04)
+    engine._remember_verified_apple_grasp(
+        "arm", (np.array([.07, -.30, .02]), radii, 0.0, visible),
+        PoseStamped(frame_id="world", position=[.08, -.30, .05]), .06,
+    )
+    cloud = SimpleNamespace(ts=103.0, frame_id="world")
+    scene = object()
+    shell = (new_center, radii, 0.0, visible)
+
+    def filter_seed(proposals, filtered_cloud, filtered_scene, **checks):
+        assert (filtered_cloud, filtered_scene) == (cloud, scene)
+        distance = checks["approach_distance"]
+        assert checks == {
+            "support_z": 0, "approach_distance": distance,
+            "failed_grasps": [], "historical_fallback": True,
+        }
+        assert proposals.candidates[0].pose.position.to_list() == pytest.approx(
+            [-.062, -.295, .058] if distance == .04 else [-.050, -.305, .051],
+        )
+        assert proposals.candidates[0].score == pytest.approx(.83)
+        if mode == "scene_blocked" or (mode == "older_clear" and distance == .04):
+            return type(proposals)(proposals.header, []), {"rejected": {"scene_insertion_collision": 1}}
+        return proposals, {"rejected": {}, "retained": [{}]}
+
+    checker = engine._grasp_quality = SimpleNamespace(
+        fitted_apple_contact=Mock(return_value=None if mode == "sweep_blocked" else (.004, (.02, .02))),
+        fitted_apple_score=Mock(return_value=.83),
+        filter=Mock(side_effect=filter_seed),
+    )
+
+    preferred = engine._preferred_grasp_batch("new-apple", "arm", cloud, scene, [], apple_shell=shell)
+
+    assert (preferred is not None) == (mode in {"checked", "older_clear"})
+    if mode == "retry":
+        checker.fitted_apple_contact.assert_not_called()
+    else:
+        transform, checked_shell, standoff = checker.fitted_apple_contact.call_args_list[0].args
+        assert transform[:3, 3].tolist() == pytest.approx([-.062, -.295, .058])
+        assert checked_shell is shell and standoff == .04
+    assert checker.filter.call_count == {
+        "checked": 1, "sweep_blocked": 0, "scene_blocked": 2, "older_clear": 2, "retry": 0,
+    }[mode]
+    if preferred:
+        _, quality, options = preferred
+        _, _, pose, standoff, variant = next(options)
+        assert pose.ts == cloud.ts and standoff == (.06 if mode == "older_clear" else .04)
+        assert variant == "verified_apple"
+        assert quality["retained"][0]["historical_fallback"] is True
 
 
 def test_clipped_live_apple_is_a_perception_failure_before_motion():
@@ -1311,12 +1765,9 @@ def test_pickup_retracts_open_jaws_before_retrying_unsupported_contact(retreat_c
     )
     result = engine._pick_once("apple", "arm")
     assert result is (unsupported if retreat_clear else blocked)
-    assert steps == (
-        [("approach", .30), ("retreat", .30), ("approach", .32), ("retreat", .32)]
-        if retreat_clear else [("approach", .30), ("retreat", .30)]
-    )
-    assert len(proposals) == (2 if retreat_clear else 1)
-    assert checked == ([(.30, .06), (.32, .06)] if retreat_clear else [(.30, .06)])
+    assert steps == [("approach", .30), ("retreat", .30)]
+    assert len(proposals) == 1
+    assert checked == [(.30, .06)]
 
 
 @pytest.mark.parametrize("mode", [
@@ -1395,7 +1846,7 @@ def test_pickup_revalidates_geometry_after_final_settle_before_closing(mode, mon
         engine._grasp_quality.apple_bite = lambda pose, _: (pose[0, 3] == .30, .043, .01432)
         engine._correct_apple_contact = Mock(
             side_effect=lambda _obj, attained, *_args, **kwargs: (
-                attained, kwargs["original_failure"]
+                attained, kwargs["original_failure"], None
             ),
         )
 
@@ -1416,17 +1867,17 @@ def test_pickup_revalidates_geometry_after_final_settle_before_closing(mode, mon
     assert not engine._holding_object
     if mode == "drift":
         assert result.error_code == "CONTACT_NOT_SUPPORTED"
-        assert settled == [.30, .32]
-        assert checks == [.306, .326]
-        assert retreats == [.306, .326]
-        assert len(proposals) == 2
-    elif mode == "loaded_lift":
-        assert result.error_code == "CANCELLED"
-        assert engine._check_attained_pick_path.call_count == 2
-        assert settled == [.30, .32]
-        assert closed == [.326]
+        assert settled == [.30]
+        assert checks == [.306]
         assert retreats == [.306]
-        engine._return_home.assert_called_once_with("arm", settle_for_scan=True)
+        assert len(proposals) == 1
+    elif mode == "loaded_lift":
+        assert result.error_code == "PLANNING_FAILED"
+        assert engine._check_attained_pick_path.call_count == 1
+        assert settled == [.30]
+        assert not closed
+        assert retreats == [.306]
+        engine._return_home.assert_not_called()
     elif mode in {"usable_drift", "empty", "padded_fit"}:
         assert result.error_code == (
             "GRASP_VERIFICATION_FAILED" if mode == "empty" else "CANCELLED"
@@ -1508,25 +1959,24 @@ def test_accepted_pickup_redetects_after_clearing_view(monkeypatch, mode, error_
 
     def retreat(start, target, group):
         assert (start, group) == (grasp, "arm")
-        assert target.position.to_list() == pytest.approx([.3, 0, .04])
+        assert target.position.to_list() == pytest.approx([.3, 0, .08])
         events.append("retreat")
         if mode == "blocked_retreat":
             return WorkflowOutcome.fail("PLANNING_FAILED", "Retreat blocked")
 
-    def wait(duration):
-        events.append("wait")
-        clock.now += duration
-
     clock.time = lambda: clock.now
-    clock.sleep = wait
+    clock.sleep = lambda _: pytest.fail("Retry must not sleep before requesting a frame")
     monkeypatch.setattr(pick_and_place_module, "time", clock)
     monkeypatch.setattr(task_workflow, "time", clock)
     engine._task_current = lambda: mode != "retired" or clock.now == 100.
     engine._scene.get_live_pickup_snapshot = read_snapshot
+    engine._scene.confirm_pickup_source = lambda *_: mode != "revision_changed" or snapshot_attempt == 1
     engine._pick_once = pick
     engine._servo = retreat
     engine._fresh_group_pose = lambda _: grasp
-    def detect(object_id, revision, catalog_revision, after_ts):
+    def detect(object_id, revision, catalog_revision, after_ts, timeout_s):
+        assert timeout_s == .5
+        clock.now += .1
         assert object_id == "apple" and catalog_revision is None
         assert after_ts < clock.now
         events.append(("detect", revision))
@@ -1545,17 +1995,17 @@ def test_accepted_pickup_redetects_after_clearing_view(monkeypatch, mode, error_
         assert events == [*first_pick, "retreat"]
     elif mode == "budget":
         assert events == [
-            *first_pick, "retreat", "wait", ("detect", 4),
-            ("depth", "apple", 5), ("pick", "apple", "arm"), "retreat", "wait", ("detect", 5),
+            *first_pick, "retreat", ("detect", 4),
+            ("depth", "apple", 5), ("pick", "apple", "arm"), "retreat", ("detect", 5),
             ("depth", "apple", 6), ("pick", "apple", "arm"),
         ]
     else:
-        assert events[:4] == [*first_pick, "retreat", "wait"]
-        assert events[4:] == {
+        assert events[:3] == [*first_pick, "retreat"]
+        assert events[3:] == {
             "unchanged": [("detect", 4), ("depth", "apple", 5), ("pick", "apple", "arm")],
             "revision_changed": [("detect", 4), ("depth", "apple", 5)],
             "cached_depth": [("detect", 4), ("depth", "apple", 5)],
-            "retired": [],
+            "retired": [("detect", 4)],
         }[mode]
 
 
@@ -1594,12 +2044,18 @@ def test_accepted_pickup_does_not_retreat_or_retry_an_ambiguous_close(mode):
         ("moved", None, 2),
         ("empty", None, 2),
         ("missing", "HOLD_LOST", 1),
-        ("budget", "HOLD_LOST", 2),
+        ("miss_then_refresh", None, 2),
+        ("third_scan_refresh", None, 2),
+        ("budget", "HOLD_LOST", 3),
         ("uncertain", "HOLD_VERIFICATION_FAILED", 1),
         ("retired", "CANCELLED", 1),
         ("no_pose", "RETRY_BACKOFF_FAILED", 1),
         ("short_lift", None, 2),
-        ("planning", None, 2),
+        ("reposition", None, 2),
+        ("blocked_reposition", "PLANNING_FAILED", 1),
+        ("planning", None, 1),
+        ("planning_exhausted", "PLANNING_FAILED", 0),
+        ("planning_then_empty", None, 2),
         ("released_close", None, 2),
         ("recovered_lift", None, 2),
     ],
@@ -1610,6 +2066,7 @@ def test_lost_lift_redetects_the_source_after_empty_feedback(monkeypatch, mode, 
     from openyam_coordinator_agentic import task_workflow
     from openyam_coordinator_agentic.manipulation_intent import AcceptedIntent, rigid_matrix
     from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+    from openyam_coordinator_agentic.pick_and_place_module import GraspExecutionConfig
 
     engine, _, _ = preview_reproposal_fixture(None)
     destination = rigid_matrix(np.eye(4))
@@ -1619,12 +2076,12 @@ def test_lost_lift_redetects_the_source_after_empty_feedback(monkeypatch, mode, 
     )
     engine._accepted_intent = intent
     new_center = (.025, 0, 0) if mode == "moved" else (0, 0, 0)
-    engine.config.max_pick_attempts = 2
+    engine.config.max_pick_attempts = GraspExecutionConfig.model_fields["max_pick_attempts"].default
     engine.config.retry_frame_settle_s = .5
     engine.config.lift_distance_m = .10
     clock = SimpleNamespace(now=100.0)
     clock.time = lambda: clock.now
-    clock.sleep = lambda duration: setattr(clock, "now", clock.now + duration)
+    clock.sleep = lambda _: pytest.fail("Retry must not sleep before requesting a frame")
     monkeypatch.setattr(task_workflow, "time", clock)
     engine._task_current = lambda: mode != "retired" or clock.now == 100
     engine._manipulation = SimpleNamespace(effect_uncertain=False)
@@ -1633,36 +2090,62 @@ def test_lost_lift_redetects_the_source_after_empty_feedback(monkeypatch, mode, 
     engine._return_home.return_value = None
     engine._release_failed_close_at_contact = Mock(return_value=None)
     engine._recover_unverified_lift = Mock(return_value=None)
-    engine._scene = SimpleNamespace(
-        redetect_pickup_source=Mock(return_value=(
-            None if mode == "missing" else {"revision": 8, "center": new_center, "size": (.07,) * 3}
-        )),
-    )
+    def detect(_id, revision, _catalog, after_ts, timeout_s):
+        assert timeout_s == .5
+        clock.now += .5
+        if (
+            mode == "missing" or (mode == "miss_then_refresh" and after_ts == 100.0)
+            or (mode == "third_scan_refresh" and after_ts < 101.0)
+        ):
+            return None
+        return {"revision": revision + 1, "center": new_center, "size": (.07,) * 3}
+
+    engine._scene = SimpleNamespace(redetect_pickup_source=Mock(side_effect=detect))
     engine._scene_presentation = SimpleNamespace(ar_publish_observed_scene=Mock())
     failed = WorkflowOutcome.fail("HOLD_VERIFICATION_FAILED", "Lift hold failed")
     engine._held_context = None
     contact = PoseStamped(frame_id="world")
     engine._servo = Mock(return_value=None)
     lifted = PoseStamped(frame_id="world", position=[0, 0, .02 if mode == "short_lift" else .08])
+    if mode in {
+        "reposition", "blocked_reposition", "missing", "miss_then_refresh", "third_scan_refresh",
+    }:
+        lifted = PoseStamped(frame_id="world", position=[.3, 0, .08])
+    if mode == "blocked_reposition":
+        engine._servo.return_value = WorkflowOutcome.fail("PLANNING_FAILED", "Retraction blocked")
     engine._fresh_group_pose = Mock(return_value=(
         None if mode == "no_pose" else contact if mode in {"empty", "released_close"} else lifted
     ))
+    if mode in {"missing", "third_scan_refresh"}:
+        engine._fresh_group_pose.side_effect = [
+            lifted, lifted, PoseStamped(frame_id="world", position=[.25, 0, .08]),
+        ]
     if mode == "empty":
         failed = WorkflowOutcome.fail("GRASP_VERIFICATION_FAILED", "Empty close")
         failed.metadata["verified_empty_close"] = True
     elif mode == "released_close":
         failed = WorkflowOutcome.fail("GRASP_VERIFICATION_FAILED", "Closure did not settle")
-    elif mode == "planning":
+    elif mode in {"planning", "planning_then_empty", "planning_exhausted"}:
         failed = WorkflowOutcome.fail("PLANNING_FAILED", "No reachable loaded path")
 
     def pick(object_id, group):
         assert (object_id, group) == ("apple", "arm")
         engine._pickup_catalog_revision = 11
-        if mode in {"budget", "uncertain"} or engine._pick_once.call_count == 1:
-            engine._last_grasp_leg = (contact, contact, group)
+        if mode in {"budget", "uncertain", "planning_exhausted"} or engine._pick_once.call_count == 1:
+            if mode not in {"planning", "planning_then_empty", "planning_exhausted"}:
+                engine._last_grasp_leg = (contact, contact, group)
             if mode == "recovered_lift":
                 engine._held_context = object()
             return failed
+        if mode in {"reposition", "blocked_reposition"} and engine._pick_once.call_count == 2:
+            missed = WorkflowOutcome.fail("PLANNING_FAILED", "No reachable approach path")
+            missed.metadata.update(completed_pick_legs=0, planning=[{"success": False}])
+            return missed
+        if mode == "planning_then_empty" and engine._pick_once.call_count == 2:
+            engine._last_grasp_leg = (contact, contact, group)
+            empty = WorkflowOutcome.fail("GRASP_VERIFICATION_FAILED", "Empty close")
+            empty.metadata["verified_empty_close"] = True
+            return empty
         return WorkflowOutcome.ok("Lift verified")
 
     engine._pick_once = Mock(side_effect=pick)
@@ -1674,30 +2157,66 @@ def test_lost_lift_redetects_the_source_after_empty_feedback(monkeypatch, mode, 
 
     assert result.error_code == expected
     assert result.metadata["grasp_attempts"] == attempts
-    assert engine._pick_once.call_count == attempts
+    extra_planning_calls = (
+        3 if mode == "planning_exhausted" else
+        mode in {"reposition", "blocked_reposition", "planning", "planning_then_empty"}
+    )
+    assert engine._pick_once.call_count == attempts + extra_planning_calls
     engine._back_off_after_failed_grasp.assert_not_called()
-    if mode == "planning":
-        engine._return_home.assert_called_once_with("arm", settle_for_scan=True)
-    else:
-        engine._return_home.assert_not_called()
-    if mode in {"retired", "uncertain", "no_pose"}:
+    engine._return_home.assert_not_called()
+    if mode in {"uncertain", "no_pose"}:
         engine._scene.redetect_pickup_source.assert_not_called()
+    elif mode == "reposition":
+        assert engine._scene.redetect_pickup_source.call_args_list == [
+            (("apple", 7, 11, 100.0, .5), {}), (("apple", 8, None, 100.5, .5), {}),
+        ]
+    elif mode in {"missing", "third_scan_refresh"}:
+        assert engine._scene.redetect_pickup_source.call_args_list == [
+            (("apple", 7, 11, 100.0, .5), {}), (("apple", 7, 11, 100.5, .5), {}),
+            (("apple", 7, 11, 101.0, .5), {}),
+        ]
+    elif mode in {"miss_then_refresh", "planning_then_empty", "planning_exhausted"}:
+        assert engine._scene.redetect_pickup_source.call_args_list == (
+            [(("apple", 7, None, 100.0, .5), {}), (("apple", 8, None, 100.5, .5), {})]
+            if mode in {"planning_then_empty", "planning_exhausted"} else
+            [(("apple", 7, 11, 100.0, .5), {}), (("apple", 7, 11, 100.5, .5), {})]
+        )
+    elif mode == "budget":
+        assert engine._scene.redetect_pickup_source.call_args_list == [
+            (("apple", 7, 11, 100.0, .5), {}), (("apple", 8, 11, 100.5, .5), {}),
+        ]
     else:
         engine._scene.redetect_pickup_source.assert_called_once_with(
-            "apple", 7, None if mode in {"empty", "planning", "released_close"} else 11, 100.0,
+            "apple", 7, None if mode in {"empty", "planning", "released_close"} else 11, 100.0, .5,
         )
     assert engine._scene_presentation.ar_publish_observed_scene.call_count == (
-        1 if attempts == 2 else 0
+        2 if mode in {"reposition", "planning_then_empty", "budget", "planning_exhausted"} else
+        1 if attempts == 2 or mode in {"planning", "blocked_reposition"} else 0
     )
-    if mode in {"empty", "short_lift", "released_close"}:
+    if mode in {"empty", "short_lift", "released_close", "planning_then_empty"}:
         engine._servo.assert_called_once()
         start, end, group = engine._servo.call_args.args
-        assert start is (lifted if mode == "short_lift" else contact) and group == "arm"
-        assert end.position.z == pytest.approx(.04)
+        assert start is (lifted if mode in {"short_lift", "planning_then_empty"} else contact)
+        assert group == "arm"
+        assert end.position.z == pytest.approx(.16 if mode == "planning_then_empty" else .08)
+    elif mode in {"missing", "third_scan_refresh"}:
+        assert engine._servo.call_count == 2
+        for call, start_x, goal_x in zip(engine._servo.call_args_list, (.3, .25), (.25, .20)):
+            start, end, group = call.args
+            assert group == "arm"
+            assert start.position.to_list() == pytest.approx([start_x, 0, .08])
+            assert end.position.to_list() == pytest.approx([goal_x, 0, .08])
+    elif mode in {"reposition", "blocked_reposition", "miss_then_refresh"}:
+        engine._servo.assert_called_once()
+        start, end, group = engine._servo.call_args.args
+        assert start is lifted and group == "arm"
+        assert end.position.to_list() == pytest.approx([.25, 0, .08])
     else:
         engine._servo.assert_not_called()
-    if attempts == 2:
-        assert engine._accepted_intent.observation_revision == 8
+    if engine._scene_presentation.ar_publish_observed_scene.call_count:
+        assert engine._accepted_intent.observation_revision == (
+            8 + (mode in {"reposition", "planning_then_empty", "budget", "planning_exhausted"})
+        )
         assert tuple(row[3] for row in engine._accepted_intent.frozen_box_pose[:3]) == new_center
         assert engine._accepted_intent.native_destination == destination
 
@@ -1822,6 +2341,7 @@ def test_execute_checks_loaded_destination_before_dispatch(case):
     engine._clear_selection = lambda: None
     retired = False
     stopped = WorkflowOutcome.fail("CANCELLED", "Task retired")
+    engine._task_current = lambda: not retired
     engine._observation_failure = lambda _: stopped if retired else None
     engine._gripper_group = lambda group: group
     engine._open_gripper = lambda *_: None
@@ -1830,9 +2350,8 @@ def test_execute_checks_loaded_destination_before_dispatch(case):
 
     def check(_planner, path):
         nonlocal retired
-        assert path.lift.z == pytest.approx(.1)
         assert path.place.x == pytest.approx(path.grasp.x + .05)
-        checked.append(path.grasp.x)
+        checked.append((path.grasp.x, path.lift.z))
         if case == "retired":
             retired = True
             return stopped
@@ -1870,11 +2389,11 @@ def test_execute_checks_loaded_destination_before_dispatch(case):
         return
     assert result is stopped
     if case == "retired":
-        assert checked == [.30]
+        assert checked == [(.30, .06)]
         assert not planned and not dispatched
         return
     assert len(proposals) == 2
-    assert checked == [.30, .32]
+    assert checked == [(.30, .06), (.30, .10), (.32, .06)]
     assert not planned
     assert dispatched == [.32]
 
@@ -1979,7 +2498,7 @@ def test_unverified_lift_only_opens_after_checked_lowering(lowering_blocked):
     engine.config.contact_orientation_tolerance_deg = 8
     engine.config.max_joint_state_age_s = .5
     engine.config.grasp_verification = SimpleNamespace(held_low=.1, held_high=.95)
-    pregrasp = PoseStamped(frame_id="world", position=[.3, 0, .10])
+    pregrasp = PoseStamped(frame_id="world", position=[.3, 0, .13])
     contact = PoseStamped(frame_id="world", position=[.3, 0, .04])
     lifted = PoseStamped(frame_id="world", position=[.3, 0, .14])
     engine._last_grasp_leg = (pregrasp, contact, "arm")
@@ -1990,7 +2509,8 @@ def test_unverified_lift_only_opens_after_checked_lowering(lowering_blocked):
     engine._holding_object = True
     engine._accepted_intent = SimpleNamespace(task_id="task")
     engine._hold_feedback = Mock(return_value=(time.time(), .469))
-    engine._fresh_group_pose = Mock(side_effect=[lifted, contact])
+    engine.config.lift_distance_m = .10
+    engine._fresh_group_pose = Mock(side_effect=[lifted, contact, pregrasp])
     motion_failure = WorkflowOutcome.fail("PLANNING_FAILED", "Obstruction") if lowering_blocked else None
     engine._servo = Mock(return_value=motion_failure)
     engine._open_gripper = Mock(return_value=None)
@@ -2010,5 +2530,47 @@ def test_unverified_lift_only_opens_after_checked_lowering(lowering_blocked):
     else:
         engine._open_gripper.assert_called_once_with("arm", "at the original supported contact")
         engine._retreat_after_release.assert_called_once_with(contact, pregrasp, "arm", "placed:apple")
-        engine._return_home.assert_called_once_with("arm", settle_for_scan=True)
+        engine._return_home.assert_not_called()
         assert engine._held_context is None
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_placement_and_release_each_get_two_retries(interrupted):
+    from unittest.mock import Mock
+
+    from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+
+    engine, _, _ = preview_reproposal_fixture(None)
+    engine.config.planning_frame = "world"
+    engine.config.pregrasp_offset = .06
+    engine._held_context = SimpleNamespace(label="block", placement_tcp=lambda _: np.eye(4))
+    engine._task_current = lambda: True
+    engine._manipulation = SimpleNamespace(effect_uncertain=interrupted)
+    pose = PoseStamped(frame_id="world")
+    planning_failure = WorkflowOutcome.fail("PLANNING_FAILED", "Approach unavailable")
+    placement_failure = WorkflowOutcome.fail("EXECUTION_FAILED", "Missed release height")
+    opening_failure = WorkflowOutcome.fail("GRIPPER_OPEN_FAILED", "Jaw did not reach open")
+    engine._move = Mock(side_effect=[planning_failure, planning_failure, None])
+    engine._servo = Mock(side_effect=[planning_failure, None, None])
+    engine._fresh_group_pose = Mock(return_value=pose)
+    engine._measure_release_pose = Mock(side_effect=[
+        (None, None, placement_failure), (pose, np.eye(4), None),
+    ])
+    engine._open_gripper = Mock(side_effect=[opening_failure, opening_failure, None])
+    intent = SimpleNamespace(group_id="arm", task_id="task")
+
+    _, reached, _, failure = engine._position_payload_for_release(intent)
+
+    if interrupted:
+        assert failure is planning_failure
+        assert engine._move.call_count == 1
+        assert engine._release_at_placement("arm") is opening_failure
+        assert engine._open_gripper.call_count == 1
+    else:
+        assert failure is None and reached is pose
+        assert engine._move.call_count == 3
+        assert engine._servo.call_count == 3
+        assert engine._servo.call_args.args[0] is pose
+        assert engine._measure_release_pose.call_count == 2
+        assert engine._release_at_placement("arm") is None
+        assert engine._open_gripper.call_count == 3

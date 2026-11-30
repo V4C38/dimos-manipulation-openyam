@@ -370,6 +370,41 @@ def test_live_apple_match_uses_unique_projected_depth_pixels():
     assert match([apple, SimpleNamespace(name="apple", mask=mask.copy())], cloud, snapshot) is None
 
 
+@pytest.mark.parametrize("surface,expected", [(1000, True), (1040, False), (0, False)])
+def test_source_setdown_requires_visible_clear_support(monkeypatch, surface, expected):
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        DenseObjectSceneRegistrationModule,
+    )
+
+    _, (depth, transform, info), _ = _live_identity_fixture()
+    depth.data.fill(surface)
+    owner = DenseObjectSceneRegistrationModule(support_plane_z_m=1.0)
+    monkeypatch.setattr(owner, "_live_depth_snapshot", lambda: (depth, transform, info))
+    source = np.eye(4)
+    source[:3, 3] = [.004, .004, 1.002]
+
+    assert owner.source_support_clear(source, (.006, .006, .004), .001) is expected
+
+
+def test_measured_apple_edge_claims_one_pixel_and_preserves_competing_depth(monkeypatch):
+    from openyam_coordinator_agentic import dense_scene_registration as scene
+
+    cloud, (depth, transform, info), mask = _live_identity_fixture()
+    claimable = np.ones_like(mask)
+    claimable[4, 7] = False
+    depth.data[5, 7] = 1004
+    monkeypatch.setattr(scene, "fit_apple_shell", lambda *_: (
+        np.array([.004, .004, .96]), np.full(3, .04), .001, np.zeros(2),
+    ))
+
+    scene._claim_measured_apple_edge(mask, claimable, cloud, depth, info, transform, .9)
+
+    assert mask[3, 7]
+    assert not mask[4, 7]  # Competing instance.
+    assert not mask[5, 7]  # Discontinuous depth.
+    assert not mask[3, 8]  # No growth from newly claimed pixels.
+
+
 def test_live_apple_annotation_reuses_shared_lift_and_rejects_drift():
     from threading import Lock
     from unittest.mock import Mock
@@ -399,7 +434,7 @@ def test_live_apple_annotation_reuses_shared_lift_and_rejects_drift():
     detector.predict_image.assert_called_once_with(color)
     # The shared lifter must see the whole batch for competing-pixel ownership.
     lift.assert_called_once_with(detections, color, snapshot[0], snapshot[2], -snapshot[1],
-                                 prompt_free=True, only=apple)
+                                 prompt_free=True, only=apple, verify_weak_apple=True)
     assert updated_cloud is fresh and updated_cloud.ts == snapshot[0].ts
     assert updated_mask is mask
     geometry.pointcloud = PointCloud2.from_numpy(cloud.points_f32() + [.1, 0, 0], "world", 3)
@@ -409,6 +444,47 @@ def test_live_apple_annotation_reuses_shared_lift_and_rejects_drift():
     with pytest.raises(ValueError, match="clipped by the RGB-D frame"):
         refresh(owner, cloud, snapshot)
     lift.assert_not_called()
+
+
+def test_focused_live_apple_preserves_distinct_competing_mask():
+    from dataclasses import dataclass
+    from threading import Lock
+    from unittest.mock import Mock
+
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        DenseObjectSceneRegistrationModule as Registration,
+    )
+
+    @dataclass
+    class Detections:
+        image: object
+        detections: list
+
+        def __iter__(self):
+            return iter(self.detections)
+
+    cloud, snapshot, mask = _live_identity_fixture()
+    color = SimpleNamespace(ts=2.99, frame_id="optical", shape=(9, 9, 3))
+    apple = SimpleNamespace(name="apple", mask=mask)
+    duplicate = SimpleNamespace(name="bird", mask=mask.copy())
+    distinct = SimpleNamespace(name="cup", mask=np.roll(mask, 2, axis=1))
+    broad = SimpleNamespace(predict_image=Mock(return_value=Detections(color, [duplicate, distinct])))
+    prompted = SimpleNamespace(conf=.6, predict_image=Mock(return_value=[apple]), set_prompts=Mock())
+    geometry = SimpleNamespace(pointcloud=cloud, mask=mask)
+    owner = SimpleNamespace(
+        config=SimpleNamespace(max_rgb_depth_skew_s=.03),
+        _frames_lock=Lock(), _scan_lock=Lock(), _recent_color=[color],
+        _scan_detector=lambda prompt_free: broad if prompt_free else prompted,
+        _match_live_apple=Registration._match_live_apple,
+        _same_detection_mask=Registration._same_detection_mask,
+        _detect_focused_apple=Registration._detect_focused_apple,
+        _lift_scan_candidates=Mock(return_value=[("apple", (0., 0., 1.), color.ts, geometry)]),
+    )
+
+    assert Registration._refresh_live_apple(owner, cloud, snapshot) is not None
+    assert owner._lift_scan_candidates.call_args.args[0].detections == [distinct, apple]
+    assert owner._lift_scan_candidates.call_args.kwargs["only"] is apple
+    assert prompted.conf == .6
 
 
 def test_live_pickup_annotates_only_after_existing_depth_and_preserves_registry(monkeypatch):

@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import copy
 from dataclasses import replace
 import hashlib
+import math
 import threading
 import time
 from typing import Any, cast
@@ -41,6 +42,7 @@ from dimos.manipulation.manipulation_spec import ManipulationSnapshot, PlanningG
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.utils.logging_config import setup_logger
+from dimos.utils.transform_utils import pose_to_matrix
 
 logger = setup_logger()
 
@@ -55,6 +57,7 @@ class ManipulationRuntime:
         self.planning = threading.Lock()
         self.evaluation_planning = threading.Lock()
         self.zero = JointZeroOperation(self)
+        self._last_reset: tuple[str, float, dict[str, float]] | None = None
         self.descriptor: dict[str, Any] | None = None
         self.started = False
         self.tasks = TaskFence()
@@ -79,6 +82,7 @@ class ManipulationRuntime:
             if self.operation.id is not None or self._pending_native is not None:
                 raise ManipulationError("busy", "native operation pending")
             self.tasks.reserve(context)
+            self._last_reset = None
         try:
             self.adapter.module._control_coordinator.task_reserve(context)
         except BaseException:
@@ -135,10 +139,46 @@ class ManipulationRuntime:
             return self.plan_context()
         if action == "operation_status":
             return self.snapshot()
+        if action == "completed_endpoint_samples":
+            with self.lock:
+                outcome = self.operation.outcome
+                generation = self.session.generation
+                if (
+                    outcome is None or outcome.id != body.get("operation_id")
+                    or outcome.status != "completed" or outcome.phase != "motion"
+                    or (outcome.task_id, outcome.task_generation, outcome.group) != (
+                        context.task_id, context.task_generation, context.group_id,
+                    )
+                    or outcome.endpoint_hold_wall_since is None or self.session.stopped
+                ):
+                    return []
+            now = time.time()
+            after = max(outcome.endpoint_hold_wall_since, now - self.config.feedback_max_age_s)
+            measured = getattr(self.adapter.module, "measured_group_joints", None)
+            samples = measured(context.group_id, after) if callable(measured) else [
+                joints for joints, _ in self.adapter.module.measured_group_samples(context.group_id, after)
+            ]
+            with self.lock:
+                self.tasks.require(context)
+                if (
+                    self.operation.outcome is not outcome or generation != self.session.generation
+                    or self.session.stopped
+                ):
+                    return []
+            return samples
         if action == "get_state":
             return self.adapter.get_state()
         if action == "gripper_measurement":
             return self.fresh_gripper(context.group_id)
+        if action == "gripper_measurements_since":
+            history = getattr(self.adapter.module, "_get_group_gripper_measurements_since", None)
+            if not callable(history):
+                return []
+            self.fresh(context.group_id)
+            group = self.adapter.module._resolve_gripper_group(context.group_id)
+            samples = history(group, body["after_ts"])
+            self.tasks.require(context)
+            return samples
         if action == "full_scene_clear_at_feedback":
             feedback = self.fresh(context.group_id).joints
             scene = self.adapter.scene_snapshot()
@@ -237,6 +277,8 @@ class ManipulationRuntime:
             }:
                 options = {}
                 continuation = None
+                prefer_extended = False
+                used_extension = False
                 if action == "plan_retreat_after_release":
                     permit = self._retreat_contact
                     if permit is None or (permit[0].identity, permit[1]) != (context.identity, body.get("obstacle")):
@@ -247,17 +289,21 @@ class ManipulationRuntime:
                     if previous_goal is None:
                         retreat_target = self.pose(body)
                         continuation = (*permit[:3], retreat_target)
+                        prefer_extended = body.get("prefer_extended_retreat") is True
                     else:
                         retreat_target = extend_released_retreat(previous_goal)
                     options["retreat_contact"] = permit[1:3]
-                    self._retreat_contact = None
                 self.fresh(context.group_id)
                 with self.lock:
                     self.require_owner(context.actor_session, context.group_id)
                     if self.operation.id is not None or self._pending_native is not None:
                         raise ManipulationError("busy", "native operation pending")
+                    if action == "plan_retreat_after_release" and self._retreat_contact is not permit:
+                        raise ManipulationError("retired", "Released object contact permit changed")
                     if not self.planning.acquire(blocking=False):
                         raise ManipulationError("busy", "planning pending")
+                    if action == "plan_retreat_after_release":
+                        self._retreat_contact = None
                     self.session.generation += 1
                     generation = self.session.generation
                     self.operation.clear()
@@ -286,22 +332,43 @@ class ManipulationRuntime:
                             **options,
                         )
                     else:
+                        target = retreat_target if action == "plan_retreat_after_release" else self.pose(body)
+                        retreat_scene = self.adapter.scene_snapshot() if prefer_extended else None
                         result_plan = self.adapter._plan(
                             "plan_absolute_cartesian",
-                            retreat_target if action == "plan_retreat_after_release" else self.pose(body),
+                            extend_released_retreat(target) if prefer_extended else target,
                             planning_group=context.group_id,
                             **options,
                         )
+                        if prefer_extended:
+                            used_extension = result_plan.succeeded
+                            if not used_extension:
+                                context = self.task_read(context, "task_context", {})
+                                self.fresh(context.group_id)
+                                with self.lock:
+                                    if (
+                                        generation != self.session.generation
+                                        or retreat_scene != self.adapter.scene_snapshot()
+                                    ):
+                                        raise ManipulationError("retired", "Task planning retired")
+                                    self.require_owner(context.actor_session, context.group_id)
+                                result_plan = self.adapter._plan(
+                                    "plan_absolute_cartesian", target,
+                                    planning_group=context.group_id, **options,
+                                )
                     # Planning is side-effect-free and may take longer than one
                     # lease interval when loading a new payload model. Revalidate
                     # the same reservation against its latest heartbeat.
                     context = self.task_read(context, "task_context", {})
                     result = self.plan_preview(context.group_id, result_plan, None)
+                    if used_extension:
+                        result["used_retreat_extension"] = True
                     with self.lock:
+                        self.tasks.require(context)
                         if generation != self.session.generation:
                             raise ManipulationError("retired", "task planning retired")
                         self.operation.plan = cast("PlanPreview", result)
-                        if continuation is not None:
+                        if continuation is not None and not used_extension:
                             self._retreat_contact = continuation
                 finally:
                     self.planning.release()
@@ -480,9 +547,13 @@ class ManipulationRuntime:
             return None
         return measurement
 
-    def reconcile_empty_payload(self, group: str, object_id: str, revision: int) -> bool:
-        """Detach an uncertain payload without motion after confirmed empty feedback."""
+    def reconcile_empty_payload(
+        self, group: str, object_id: str, revision: int,
+        resting: dict[str, Any] | None = None,
+    ) -> bool:
+        """Detach after empty jaws or a post-Reset observation of the object on its support."""
         previous = 0.0
+        previous_position: float | None = None
         samples = 0
         deadline = time.monotonic() + 0.6
         while time.monotonic() < deadline:
@@ -498,6 +569,8 @@ class ManipulationRuntime:
                     return False
                 try:
                     feedback = self.fresh_gripper(group)
+                    if resting is not None and not self._resting_payload_at_reset(group, resting):
+                        return False
                 except ValueError:
                     return False
                 if feedback is None:
@@ -505,7 +578,14 @@ class ManipulationRuntime:
                 ts, value = feedback
                 if ts > previous:
                     previous = ts
-                    samples = samples + 1 if value is not None and 0 <= value <= .005 else 0
+                    if resting is None:
+                        valid = value is not None and 0 <= value <= .005
+                    else:
+                        valid = value is not None and 0 <= value <= 1 and (
+                            previous_position is None or abs(value - previous_position) <= .005
+                        )
+                    previous_position = value
+                    samples = samples + 1 if valid else 0
                 if samples == 3:
                     if payload is not None:
                         self.adapter.replace_payload(None)
@@ -514,6 +594,32 @@ class ManipulationRuntime:
         else:
             return False
         return True
+
+    def record_reset(self, generation: int, group: str, joints: dict[str, float]) -> None:
+        with self.lock:
+            self.require_zero_current(generation)
+            self._last_reset = (group, time.time(), joints.copy())
+
+    def _resting_payload_at_reset(self, group: str, evidence: dict[str, Any]) -> bool:
+        if self._last_reset is None:
+            return False
+        reset_group, reset_at, expected = self._last_reset
+        timestamp = evidence["timestamp"]
+        if reset_group != group or not reset_at < timestamp or not -0.1 <= time.time() - timestamp <= 5.0:
+            return False
+        observed = self.fresh(group)
+        tcp = observed.end_effector_pose
+        if tcp is None or observed.joints is None:
+            return False
+        measured = dict(zip(observed.joints.name, observed.joints.position, strict=True))
+        error = max(abs(measured.get(joint, math.inf) - goal) for joint, goal in expected.items())
+        if not error <= self.config.joint_arrival_tolerance_rad:
+            return False
+        # The caller supplies points in the native planning frame.
+        attached_center = (pose_to_matrix(tcp) @ [*evidence["offset"], 1.0])[:3]
+        separation = (math.hypot(*evidence["attached_size"])
+                      + math.hypot(*evidence["observed_size"])) / 2
+        return math.dist(attached_center, evidence["position"]) > separation
 
     def target_retired(self, admission: ManipulationAdmission | None) -> bool:
         retirement = self._target_retirement
@@ -624,6 +730,7 @@ class ManipulationRuntime:
                     raise ManipulationError("busy", "execution active or outcome uncertain")
             if not self.planning.acquire(blocking=False):
                 raise ManipulationError("busy", "Planning is pending; retry reset")
+            self._last_reset = None
             self.retire()
             self.session.claim(client_id, group)
             self.operation.begin(uuid4().hex, "parking" if shutdown else "resetting")

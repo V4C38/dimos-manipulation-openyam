@@ -14,7 +14,9 @@ from openyam_coordinator_agentic.outcomes import WorkflowOutcome
 
 class ObservedSceneSpec(Spec, Protocol):
     def scan(self, names: list[str]) -> list[dict[str, Any]]: ...
-    def scan_workbench(self, issued_at: float | None = None) -> list[dict[str, Any]]: ...
+    def scan_workbench(
+        self, issued_at: float | None = None, label: str | None = None,
+    ) -> list[dict[str, Any]]: ...
     def get_versioned_spatial_scene(self) -> tuple[
         list[dict[str, Any]], list[dict[str, Any]], int, int | None
     ]: ...
@@ -40,10 +42,16 @@ class SpatialScanModule(Module):
         objects, points, revision, cleared = self._observed_scene.get_versioned_spatial_scene()
         self._scene_presenter.ar_publish_spatial_scene(objects, points, revision, cleared)
 
-    def _scan(self, names: list[str] | None = None, *, issued_at: float | None = None) -> list[dict[str, Any]]:
-        objects = (
-            self._observed_scene.scan(names) if names else self._observed_scene.scan_workbench(issued_at)
-        )
+    def _scan(
+        self, names: list[str] | None = None, *, issued_at: float | None = None,
+        label: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if names:
+            objects = self._observed_scene.scan(names)
+        elif label is None:
+            objects = self._observed_scene.scan_workbench(issued_at)
+        else:
+            objects = self._observed_scene.scan_workbench(issued_at, label)
         self.ar_publish_observed_scene()
         camera_view = self._observed_scene.get_workbench_camera_view()
         if camera_view is not None:
@@ -51,8 +59,10 @@ class SpatialScanModule(Module):
         return objects
 
     @rpc
-    def ar_scan_workbench(self, issued_at: float | None = None) -> int:
-        return len(self._scan(issued_at=issued_at))
+    def ar_scan_workbench(
+        self, issued_at: float | None = None, label: str | None = None,
+    ) -> int:
+        return len(self._scan(issued_at=issued_at, label=label))
 
     @rpc
     def ar_clear_workbench(self) -> None:

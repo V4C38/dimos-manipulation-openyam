@@ -103,6 +103,10 @@ class OperationOutcome:
     status: Literal["completed", "failed"]
     phase: str
     message: str | None = None
+    endpoint_hold_wall_since: float | None = None
+    task_id: str | None = None
+    task_generation: int | None = None
+    group: str | None = None
 
 
 class TrajectorySample(TypedDict):
@@ -183,6 +187,7 @@ class ActiveOperation:
     last_measurement_ts: float | None = None
     last_diagnostic_at: float = 0.0
     endpoint_hold_since: float | None = None
+    endpoint_hold_wall_since: float | None = None
     last_endpoint_observed_at: float | None = None
     stationary_failure: str = "no eligible endpoint check"
     stationary_read_ms: float | None = None
@@ -271,7 +276,13 @@ class ManipulationOperation:
 
     def finish(self, status: Literal["completed", "failed"], message: str | None = None) -> bool:
         assert self.active is not None
-        outcome = OperationOutcome(self.active.id, status, self.active.phase, message)
+        outcome = OperationOutcome(
+            self.active.id, status, self.active.phase, message,
+            self.active.endpoint_hold_wall_since,
+            self.plan.get("task_id") if self.plan else None,
+            self.plan.get("task_generation") if self.plan else None,
+            self.active.group,
+        )
         self.clear()
         self.outcome = outcome
         logger.info(
@@ -323,9 +334,11 @@ class ManipulationOperation:
                 last_endpoint = operation.last_endpoint_observed_at
                 if last_endpoint is None or endpoint_observed_at - last_endpoint > feedback_max_age_s:
                     operation.endpoint_hold_since = endpoint_observed_at
+                    operation.endpoint_hold_wall_since = time.time() - (now - endpoint_observed_at)
                 operation.last_endpoint_observed_at = endpoint_observed_at
             else:
                 operation.endpoint_hold_since = None
+                operation.endpoint_hold_wall_since = None
                 operation.last_endpoint_observed_at = None
         observed = state.groups.get(operation.group) if operation.group else None
         pose = observed.end_effector_pose if observed else None
@@ -429,7 +442,9 @@ class ManipulationOperation:
                         and angle is not None and angle <= _TASK_STATIONARY_ENDPOINT_ANGLE_RAD
                     )
                     if (
-                        not stopped and not near_pose_fallback and pose_settled
+                        # The raw endpoint window proves stationary arrival
+                        # independently of the legacy near-pose timer.
+                        eligible and new_measurement and not near_pose_fallback
                         and hold_age is not None and hold_age >= _TASK_ENDPOINT_SAMPLE_INTERVAL_S
                         and operation.group is not None and target is not None
                         and within_endpoint_range
@@ -831,6 +846,8 @@ class JointZeroOperation:
                             runtime.confirm_zero_reset(epoch, ready)
                             if shutdown:
                                 runtime.quiesce_zero(epoch)
+                            else:
+                                runtime.record_reset(epoch, group, expected)
                             return {
                                 "status": "completed",
                                 "message": "Zero pose confirmed",

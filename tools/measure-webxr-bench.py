@@ -1,4 +1,4 @@
-"""Measure matched WebXR attempts without charging commanded arm trajectory time."""
+"""Report whole pick-and-place cycles and separate commanded arm trajectory time."""
 
 import argparse
 from datetime import datetime
@@ -57,6 +57,50 @@ def measure(attempt):
     }
 
 
+def measure_cycles(batch):
+    checkpoint = batch / "summary.json"
+    if not checkpoint.is_file():
+        return None
+    results = json.loads(checkpoint.read_text()).get("results", [])
+    by_id = {}
+    events = batch / "batch.jsonl"
+    if events.is_file():
+        for event in read(events):
+            if attempt_id := event.get("attempt_id"):
+                by_id.setdefault(attempt_id, []).append(event)
+    cycles = []
+    for result in results:
+        if result["outcome"] not in {"completed", "failed", "rejected", "previewed"}:
+            continue
+        duration = result.get("cycle_s")
+        if duration is None:
+            # Archived physical runs predate the explicit cycle receipt.
+            records = by_id.get(result["id"], [])
+            start = next((record["at"] for record in records if record["type"] == "bench-test"), None)
+            end = next((
+                record["at"] for record in reversed(records) if record["type"] == "thermal-check"
+            ), None)
+            if start is None or end is None:
+                continue
+            duration = (end - start) / 1000
+        cycles.append({
+            "id": result["id"],
+            "cycle_s": duration,
+            "verified": bool((result.get("placement") or {}).get("verified")),
+        })
+    if not cycles:
+        return None
+    verified = [cycle["cycle_s"] for cycle in cycles if cycle["verified"]]
+    return {
+        "batch": str(batch),
+        "count": len(cycles),
+        "verified_count": len(verified),
+        "median_cycle_s": median(cycle["cycle_s"] for cycle in cycles),
+        "median_verified_cycle_s": median(verified) if verified else None,
+        "cycles": cycles,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="+", type=Path, help="Formatted batch or attempt directories")
@@ -75,7 +119,10 @@ def main():
         for field in ("preview_compute_s", "execute_to_first_motion_s", "execute_wait_s"):
             values = [row[field] for row in rows if row[field] is not None]
             by_outcome[outcome][field] = median(values) if values else None
-    print(json.dumps({"attempts": attempts, "medians_by_outcome": by_outcome}, indent=2))
+    cycles = [cycle for path in args.paths if (cycle := measure_cycles(path))]
+    print(json.dumps({
+        "attempts": attempts, "medians_by_outcome": by_outcome, "batches": cycles,
+    }, indent=2))
 
 
 if __name__ == "__main__":

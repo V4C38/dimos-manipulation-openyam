@@ -1,0 +1,46 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { canShutdownEvidence, resetProof } from "./run-physical-bench.mjs";
+
+function logFixture(t, lines) {
+  const directory = fs.mkdtempSync(join(tmpdir(), "openyam-supervisor-"));
+  t.after(() => fs.rmSync(directory, { recursive: true }));
+  const path = join(directory, "events.jsonl");
+  fs.writeFileSync(path, lines.map(line => JSON.stringify(line)).join("\n"));
+  return path;
+}
+
+test("only fresh explicit WebXR Reset proof authorizes launcher stop", t => {
+  const recovered = {
+    ts: 100, feedback_age_s: .1, error_rad: .02, execution: "idle",
+    protection: { state: "normal" },
+  };
+  const log = logFixture(t, [
+    { type: "verified-home", at: 99000 },
+    { type: "shutdown-ready", recovered },
+    { type: "runner-exited" },
+  ]);
+  assert.deepEqual(resetProof(log, 100000), recovered);
+  assert.equal(resetProof(log, 102901), null);
+  assert.equal(resetProof(log, 99899), null);
+  assert.equal(resetProof(logFixture(t, [{ type: "verified-home", recovered }]), 100000), null);
+  assert.equal(resetProof(logFixture(t, [{ type: "recovery-reset" }]), 100000), null);
+  const stopped = { ...recovered, protection: { state: "paused", reason: "Motor temperature" } };
+  assert.equal(resetProof(logFixture(t, [{ type: "recovery-reset", recovered: stopped }]), 100000), null);
+});
+
+test("CAN shutdown evidence lists missing motor IDs", t => {
+  const monitoring = { event: "monitoring", expected_motor_ids: [1, 2, 8] };
+  const disabled = (motor_id, at = 2) => ({ event: "disable_command", motor_id, at });
+  const partial = logFixture(t, [monitoring, disabled(8, 1), disabled(2), disabled(2), disabled(1)]);
+  assert.deepEqual(canShutdownEvidence(partial, 1.5), {
+    observed: [1, 2], missing: [8], verified: false,
+  });
+  const verified = logFixture(t, [monitoring, disabled(1), disabled(8), disabled(2)]);
+  assert.deepEqual(canShutdownEvidence(verified), {
+    observed: [1, 2, 8], missing: [], verified: true,
+  });
+});

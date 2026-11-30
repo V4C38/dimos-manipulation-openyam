@@ -48,9 +48,14 @@ export function validateConfig(input, base) {
     attemptIds.add(attempt.id);
     if (typeof attempt.target !== "string" || !attempt.target)
       throw Error(`Set a target regex for ${attempt.id}`);
+    if (attempt.scan_label !== undefined && (typeof attempt.scan_label !== "string" ||
+        !/^[\p{L}\p{N}][\p{L}\p{N} _-]{0,63}$/u.test(attempt.scan_label) ||
+        attempt.scan_label !== attempt.scan_label.trim() ||
+        !new RegExp(attempt.target, "i").test(attempt.scan_label)))
+      throw Error(`Set a literal scan_label matching target for ${attempt.id}`);
     if (attempt.initial_try !== undefined && (!Number.isInteger(attempt.initial_try) ||
-        attempt.initial_try < 1 || attempt.initial_try > MAX_TRIES))
-      throw Error(`Set initial_try between 1 and ${MAX_TRIES} for ${attempt.id}`);
+        attempt.initial_try < 1 || attempt.initial_try > MAX_STEP_TRIES))
+      throw Error(`Set initial_try between 1 and ${MAX_STEP_TRIES} for ${attempt.id}`);
     if (attempt.preferred_destination_m !== undefined &&
         (!vector(attempt.preferred_destination_m) || attempt.authorization?.mode !== "workspace"))
       throw Error(`Set a workspace preferred_destination_m for ${attempt.id}`);
@@ -303,12 +308,7 @@ export class ExecutionTrace {
   }
 }
 
-export const MAX_TRIES = 3;
-
-export function retryBenchTry(attempt, tryNumber) {
-  return tryNumber < MAX_TRIES && attempt.home_verified &&
-    ["failed", "rejected", "interrupted"].includes(attempt.outcome);
-}
+export const MAX_STEP_TRIES = 3;
 
 export function placementForObservation(attempt, observed, lockedPlacement) {
   if (lockedPlacement) {
@@ -338,6 +338,17 @@ export function placementVerification(destination, resting) {
   };
 }
 
+export function reusableRestingObservation(resting, objects, pattern, now) {
+  if (!resting) return null;
+  const age = now - resting.timestamp;
+  if (!(age >= 0 && age <= 1.5)) return null;
+  const label = new RegExp(pattern, "i");
+  const matches = objects.filter(box => box.state === "observed" && label.test(box.label));
+  const current = matches[0];
+  return matches.length === 1 && current.object_id === resting.object_id &&
+    current.observation_revision === resting.observation_revision ? current : null;
+}
+
 export function canCorrectRestingPlacement(placement, destination, policy) {
   if (placement?.verified !== false || policy.mode !== "workspace" ||
       !vector(placement.resting_m)) return false;
@@ -349,7 +360,27 @@ export function canCorrectRestingPlacement(placement, destination, policy) {
   }
 }
 
-class BenchPreflightMiss extends Error {}
+export function retryMeasuredPlacement(attempt, tryNumber, lockedPlacement) {
+  return attempt.controller_outcome === "completed" && attempt.home_verified &&
+    !attempt.uncertain && tryNumber < MAX_STEP_TRIES && canCorrectRestingPlacement(
+      attempt.placement, lockedPlacement.target.position, lockedPlacement.choice.authorization,
+    );
+}
+
+export class BenchPreflightMiss extends Error {}
+
+export async function retryPreflight(action, reportRetry, signal) {
+  for (let attempt = 1; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      return await action(attempt);
+    } catch (error) {
+      if (!(error instanceof BenchPreflightMiss) || attempt === MAX_STEP_TRIES) throw error;
+      signal.throwIfAborted();
+      await reportRetry({ next_try: attempt + 1, reason: error.message });
+    }
+  }
+}
 
 export class ScanReceipt {
   requestId;
@@ -371,7 +402,21 @@ export class ScanReceipt {
   }
 }
 
-async function run(config, execute) {
+export function selectFreshScanTarget(prior, received, count, pattern) {
+  if (!(received.revision > prior.revision) || !Number.isInteger(count) || count < 1)
+    return null;
+  const fresh = received.objects.filter(box => box.state === "observed" &&
+    box.observation_revision > (prior.objects[box.object_id] ?? 0));
+  // The scene arrives over the bulk channel, independently of the scan result.
+  if (fresh.length !== count) return null;
+  const label = new RegExp(pattern, "i");
+  const matches = fresh.filter(box => label.test(box.label));
+  if (matches.length > 1) throw new BenchPreflightMiss("Object scan matched multiple fresh targets");
+  if (!matches.length) throw new BenchPreflightMiss("Fresh scan did not detect the requested target");
+  return matches[0];
+}
+
+async function run(config, execute, resetOnly) {
   const { chromium } = await import("../vendor/dimos-ar/clients/webxr/node_modules/playwright/index.mjs");
   fs.mkdirSync(dirname(config.output), { recursive: true });
   fs.mkdirSync(config.output);
@@ -379,7 +424,8 @@ async function run(config, execute) {
   const attempts = config.attempts.map(({ id }) => ({ id, tries: [] }));
   let active;
   let batchError;
-  const stop = new AbortController();
+  let stop = new AbortController();
+  let interruptReset;
   const interrupt = reason => stop.abort(Error(reason));
   const interrupts = new Map(["SIGINT", "SIGTERM"].map(signal => [
     signal, () => interrupt(`Runner received ${signal}`),
@@ -425,7 +471,7 @@ async function run(config, execute) {
   }, 1000);
   checkpoint();
   try {
-    report({ type: "runner-started" });
+    report({ type: "runner-started", pid: process.pid, parent_pid: process.ppid });
     browser = await chromium.launch({
       headless: true, handleSIGINT: false, handleSIGTERM: false,
       args: ["--ignore-certificate-errors", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
@@ -437,10 +483,10 @@ async function run(config, execute) {
     });
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await context.newPage();
-    const get = action => interruptible(() => page.evaluate(fn => {
+    const get = (action, arg = null) => interruptible(() => page.evaluate(({ fn, arg }) => {
       const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
-      return (0, eval)(fn)(c);
-    }, action.toString()), stop.signal);
+      return (0, eval)(fn)(c, arg);
+    }, { fn: action.toString(), arg }), stop.signal);
 
     let controlCount = 0;
     let execution;
@@ -543,23 +589,25 @@ async function run(config, execute) {
     if (new URL(page.url()).origin !== url.origin) throw Error("WebXR left the bench origin");
     await page.selectOption("#hmd", "quest3");
     await page.getByRole("button", { name: "Connect", exact: true }).click();
-    const fixedCamera = readJson(config.camera_pose_file);
+    const fixedCamera = resetOnly ? null : readJson(config.camera_pose_file);
     await page.evaluate(fixed => {
       // Fixed RealSense optical pose and gravity-aligned bench camera reference.
       const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
       const camera = c.camera;
       camera.samplePose = () => {};
       camera.cameraOptical = () => fixed;
-      camera.trackingPosition = () => fixed.position;
+      camera.trackingPosition = () => fixed?.position ?? null;
       camera.availabilityError = () => null;
       camera.start = async () => {};
       camera.stop = () => {};
       camera.previewFrame = () => null;
       camera.requestPermission = async () => {
+        if (!fixed) return;
         const response = await fetch("/__bench_rgbd_live", {cache: "no-store"});
         if (!response.ok) throw Error("Bench camera closed");
       };
       camera.capture = async () => {
+        if (!fixed) throw Error("Camera capture is unavailable in Reset mode");
         const wire = await (await fetch("/__bench_rgbd_live", {cache: "no-store"})).json();
         const age = Date.now() / 1000 - wire.ts_capture;
         if (Math.abs(age) > 0.75) throw Error("RGB-D frame missed its capture window");
@@ -570,10 +618,12 @@ async function run(config, execute) {
     await page.getByRole("button", { name: "Grant Permissions" }).click();
     await page.getByRole("button", { name: "Enter AR", exact: true }).click();
     await wait(() => get(c => c.session.view().connection === "ready"), "AR control socket");
-    await get(c => c.ui.nextSetup());
-    const origin = await wait(() => get(c => c.ui.setupCompleted && c.session.view().hasTrackingOrigin
-                                            && c.originStore.T_map_tracking), "live fiducial localization", 35000);
-    report({ type: "localized", origin, execute });
+    if (!resetOnly) {
+      await get(c => c.ui.nextSetup());
+      const origin = await wait(() => get(c => c.ui.setupCompleted && c.session.view().hasTrackingOrigin
+                                              && c.originStore.T_map_tracking), "live fiducial localization", 35000);
+      report({ type: "localized", origin, execute });
+    }
     const home = async (allowThermalDerate = false) => verifiedHome(
       await get(c => c.session.view().manipulation),
       config.group, config.home_joints, Date.now() / 1000, allowThermalDerate,
@@ -592,17 +642,44 @@ async function run(config, execute) {
         const result = await wait(() => reset.result, "WebXR Reset reply", 60_000);
         if (result.status !== "completed")
           throw Error(result.message || result.reason || `WebXR Reset ${result.status}`);
-        const frame = await wait(() => {
-          const latest = readJson(config.live_color_file);
-          return latest.ts_capture >= result.received_at ? latest : null;
-        }, "camera frame after Reset", 3000);
-        snapshotColor("after-reset-command", frame);
-        return await home(true) ?? { ts: result.received_at, reset_status: result.status };
+        const reached = await wait(() => home(true), "fresh Reset joint feedback", 3000);
+        if (!resetOnly) {
+          try {
+            const latest = readJson(config.live_color_file);
+            if (latest.ts_capture >= result.received_at) snapshotColor("after-reset-command", latest);
+          } catch (error) {
+            report({ type: "reset-camera-unavailable", reason: error.message });
+          }
+        }
+        return reached;
       } finally {
         reset = undefined;
       }
     };
-    if (execute) await ensureHome();
+    if (execute) interruptReset = async () => {
+      let recovered = await home(true);
+      if (!recovered) {
+        const state = await get(c => c.manipulation.interaction.snapshot());
+        if (!state.canReset && !state.stopped && state.executing)
+          await get(c => c.manipulation.action("stop"));
+        await wait(() => get(c => c.manipulation.interaction.snapshot().canReset),
+          "WebXR Reset available after interruption", 7000);
+        recovered = await ensureHome();
+        report({ type: "interruption-reset-completed", error_rad: recovered.error_rad });
+      }
+      if (active) {
+        fs.writeFileSync(join(prefix, "home-after.json"), JSON.stringify(recovered) + "\n");
+        active.home_verified = true;
+      }
+      report({ type: "shutdown-ready", recovered });
+    };
+    if (execute) {
+      const recovered = await ensureHome();
+      if (resetOnly) {
+        report({ type: "recovery-reset", recovered });
+        return true;
+      }
+    }
     const coolAtReset = async () => {
       const current = motorCooldown(lastArmState, config.group, Date.now() / 1000);
       report({ type: "thermal-check", temperature_c: current?.temperature_c ?? null });
@@ -622,26 +699,24 @@ async function run(config, execute) {
       report({ type: "thermal-cooldown-completed", temperature_c: cooled.temperature_c });
     };
     if (execute) await coolAtReset();
-    const detect = async (pattern, timeout = 35_000) => {
-      const prior = Object.fromEntries(await get(c => c.session.spatial.objects.map(
-        box => [box.object_id, box.observation_revision],
-      )));
-      report({ type: "detection-requested" });
+    const scanOnce = async (pattern, label, timeout, scanTry, step) => {
+      const readScene = () => get(c => ({
+        revision: c.session.spatial.scene?.scene_revision ?? -1,
+        objects: c.session.spatial.objects,
+      }));
+      const before = await readScene();
+      const prior = {
+        revision: before.revision,
+        objects: Object.fromEntries(before.objects.map(box => [box.object_id, box.observation_revision])),
+      };
+      report({ type: "detection-requested", scan_try: scanTry, step, label });
       const receipt = scan = new ScanReceipt();
       try {
-        await get(c => c.session.scanObjects());
+        await get((c, targetLabel) => c.session.scanObjects(targetLabel ?? undefined), label ?? null);
         return await wait(async () => {
           if (receipt.failure) throw new BenchPreflightMiss(receipt.failure);
           if (receipt.result?.status !== "completed") return null;
-          const matches = await page.evaluate(({ prior, pattern }) => {
-            const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
-            return c.session.spatial.objects.filter(box =>
-              new RegExp(pattern, "i").test(box.label) && box.state === "observed" &&
-              box.observation_revision > (prior[box.object_id] ?? 0)
-            );
-          }, { prior, pattern });
-          if (matches.length > 1) throw new BenchPreflightMiss("Object scan matched multiple fresh targets");
-          return matches[0] ?? null;
+          return selectFreshScanTarget(prior, await readScene(), receipt.result.count, pattern);
         }, "one newly detected target", timeout);
       } catch (error) {
         if (error.message === "Timed out: one newly detected target") throw new BenchPreflightMiss(error.message);
@@ -650,11 +725,65 @@ async function run(config, execute) {
         scan = undefined;
       }
     };
+    const detect = ({ target, scan_label }, { timeout = 35_000, step = "detection" } = {}) => retryPreflight(
+      scanTry => scanOnce(target, scan_label, timeout, scanTry, step),
+      retry => report({ type: "step-retry", step, ...retry }),
+      stop.signal,
+    );
+    const stage = async (observed, placement, attempt, correction, stagingTry) => {
+      const { index, choice, target } = placement;
+      const waitForStage = async (predicate, description, timeout) => {
+        try {
+          return await wait(predicate, description, timeout);
+        } catch (error) {
+          if (error.message === `Timed out: ${description}`)
+            throw new BenchPreflightMiss(error.message);
+          throw error;
+        }
+      };
+      const started = await page.evaluate(id => {
+        const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
+        return c.begin(id);
+      }, observed.object_id);
+      if (!started) throw new BenchPreflightMiss("Bounding box refused acquisition");
+      await waitForStage(() => get(c => c.session.spatial.owns()), "server box lease");
+      await page.evaluate(target => {
+        const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
+        c.aim(target);
+        c.end(true);
+      }, target);
+      const staged = await waitForStage(() => get(c => c.session.spatial.canPlaceAction("preview") &&
+        c.session.spatial.draft), "server staged revision");
+      report({
+        type: "staged", choice: index, destination_m: staged.position, correction,
+        target_revision: staged.target_revision, staging_try: stagingTry,
+      });
+      try {
+        validatePlacement(choice.authorization, observed.position, staged.position);
+      } catch (error) {
+        throw new BenchPreflightMiss(error.message);
+      }
+      if (correction && distance(staged.position, target.position) > .0001)
+        throw new BenchPreflightMiss("Staged destination changed from the trial target");
+
+      if (requiresAdvisoryPreview(attempt, execute)) {
+        const previewSent = await get(c => c.session.spatial.previewPlacement());
+        if (!previewSent) throw new BenchPreflightMiss("Staged preview did not submit");
+        const result = await waitForStage(() => get(c => c.session.spatial.status?.terminal &&
+          c.session.spatial.status), "no-motion placement preview", 120_000);
+        if (result.tone !== "success") throw new BenchPreflightMiss(result.text);
+        report({ type: "preview_complete", status: result.text });
+        if (!execute) await page.screenshot({ path: join(prefix, "preview.png") });
+      }
+      return staged;
+    };
+    let lastResting;
     for (const [attemptIndex, attempt] of config.attempts.entries()) {
       const slot = attempts[attemptIndex];
+      let cycleStartedAt;
       let lockedPlacement;
       let correction = false;
-      for (tryNumber = attempt.initial_try ?? 1; tryNumber <= MAX_TRIES; tryNumber++) {
+      for (tryNumber = attempt.initial_try ?? 1; tryNumber <= MAX_STEP_TRIES; tryNumber++) {
         stop.signal.throwIfAborted();
         attemptId = attempt.id;
         const evidenceId = tryNumber === 1 ? attempt.id : `${attempt.id}.try-${tryNumber}`;
@@ -667,11 +796,19 @@ async function run(config, execute) {
         slot.tries.push(active);
         execution = undefined;
         checkpoint();
+        cycleStartedAt ??= performance.now();
         report({ type: "bench-test", execute });
         fs.writeFileSync(join(prefix, "home-before.json"), JSON.stringify(before) + "\n");
 
         try {
-          const observed = await detect(attempt.target);
+          const carriedObservation = lastResting;
+          lastResting = undefined;
+          const reused = carriedObservation ? reusableRestingObservation(
+            carriedObservation, await get(c => c.session.spatial.objects), attempt.target,
+            Date.now() / 1000,
+          ) : null;
+          if (reused) report({ type: "resting-observation-reused", revision: reused.observation_revision });
+          const observed = reused ?? await detect(attempt);
           snapshotColor("fresh-detection");
           report({ type: "observed", source_m: observed.position, revision: observed.observation_revision });
           let placement;
@@ -683,43 +820,20 @@ async function run(config, execute) {
           } catch (error) {
             throw new BenchPreflightMiss(error.message);
           }
-          const { index, choice, target } = placement;
-
-          await page.evaluate(id => {
-            const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
-            if (!c.begin(id)) throw Error("Bounding box refused acquisition");
-          }, observed.object_id);
-          await wait(() => get(c => c.session.spatial.owns()), "server box lease");
-          await page.evaluate(target => {
-            const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
-            c.aim(target);
-            c.end(true);
-          }, target);
-          const staged = await wait(() => get(c => c.session.spatial.canPlaceAction("preview") &&
-            c.session.spatial.draft), "server staged revision");
-          report({
-            type: "staged", choice: index, destination_m: staged.position, correction,
-            target_revision: staged.target_revision,
-          });
-          validatePlacement(choice.authorization, observed.position, staged.position);
-          if (lockedPlacement && distance(staged.position, target.position) > .0001)
-            throw new BenchPreflightMiss("Staged destination changed from the trial target");
+          const { index, choice } = placement;
+          const staged = await retryPreflight(
+            stageTry => stage(observed, placement, attempt, correction, stageTry),
+            async retry => {
+              report({ type: "step-retry", step: "staging", ...retry });
+              await get(c => c.session.spatial.resetPlacement());
+            },
+            stop.signal,
+          );
           lockedPlacement ??= {
             index, choice, target: { position: staged.position, orientation: staged.orientation },
           };
           active.destination_m = lockedPlacement.target.position;
-
           const requirePermit = choice.authorization.mode === "permit";
-          if (requiresAdvisoryPreview(attempt, execute)) {
-            await get(c => {
-              if (!c.session.spatial.previewPlacement()) throw Error("Staged preview did not submit");
-            });
-            const result = await wait(() => get(c => c.session.spatial.status?.terminal &&
-              c.session.spatial.status), "no-motion placement preview", 120_000);
-            if (result.tone !== "success") throw new BenchPreflightMiss(result.text);
-            report({ type: "preview_complete", status: result.text });
-            if (!execute) await page.screenshot({ path: join(prefix, "preview.png") });
-          }
 
           if (execute) {
             const token = requirePermit ? randomUUID() : undefined;
@@ -746,28 +860,40 @@ async function run(config, execute) {
             });
             active.outcome = "dispatched";
             checkpoint();
-            await interruptible(() => page.evaluate(({ observed, staged }) => {
+            const blocker = await interruptible(() => page.evaluate(({ observed, staged }) => {
               const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client;
               const view = c.session.view();
               const state = c.session.collaboration.raw();
               const spatial = c.session.spatial;
               const currentSource = spatial.objects.find(box => box.object_id === observed.object_id);
-              if (view.connection !== "ready" || !view.hasTrackingOrigin ||
-                  view.manipulation?.stopped !== false || view.manipulation?.protection?.state !== "normal" ||
-                  state?.mode !== "manual" || state?.motion_busy || state?.authority || spatial.heldObject ||
-                  currentSource?.state !== "observed" ||
-                  currentSource.observation_revision !== observed.observation_revision ||
-                  spatial.draft?.target_revision !== staged.target_revision ||
+              if (view.connection !== "ready") return "WebXR disconnected";
+              if (!view.hasTrackingOrigin) return "localization lost";
+              if (view.manipulation?.stopped !== false) return "arm stopped";
+              if (view.manipulation?.protection?.state !== "normal")
+                return `motor protection ${view.manipulation?.protection?.state ?? "unavailable"}`;
+              if (state?.mode !== "manual" || state.motion_busy || state.authority)
+                return "manual motion authority unavailable";
+              if (spatial.heldObject) return `payload state ${spatial.heldObject.state}`;
+              if (currentSource?.state !== "observed" ||
+                  currentSource.observation_revision !== observed.observation_revision)
+                return "source observation changed";
+              if (spatial.draft?.target_revision !== staged.target_revision ||
                   JSON.stringify(spatial.draft.position) !== JSON.stringify(staged.position))
-                throw Error("Arm, localization or staged target changed before physical Execute");
-              if (!spatial.execute()) throw Error("Staged Execute did not submit");
+                return "staged destination changed";
+              return spatial.execute() ? null : "Place did not submit";
             }, { observed, staged }), stop.signal);
+            if (blocker) {
+              execution = undefined;
+              report({ type: "dispatch-rejected", reason: blocker });
+              throw new BenchPreflightMiss(blocker);
+            }
             const task = await wait(() => execution.result, "physical placement task", 220_000);
             execution = undefined;
             report({
               type: "attempt_result", request_id: active.request_id, task_id: active.task_id,
               outcome: task.outcome, reason: task.reason, uncertain: active.uncertain, arm_moved: active.arm_moved,
             });
+            if (active.uncertain) throw Error(task.reason || "Place motion outcome uncertain");
           } else {
             active.outcome = "previewed";
           }
@@ -786,33 +912,50 @@ async function run(config, execute) {
         if (execute) snapshotColor("after-reset");
         if (active.outcome === "completed") {
           try {
-            const resting = await detect(attempt.target, 8_000);
+            const resting = await detect(attempt, { timeout: 8_000, step: "resting-detection" });
             active.placement = placementVerification(lockedPlacement.target.position, resting);
+            lastResting = resting;
           } catch (error) {
             if (!(error instanceof BenchPreflightMiss)) throw error;
             active.placement = { verified: false, reason: error.message };
           }
           report({ type: "placement-verification", ...active.placement });
-          if (tryNumber < MAX_TRIES && canCorrectRestingPlacement(active.placement,
-            lockedPlacement.target.position, lockedPlacement.choice.authorization)) {
+          if (!active.placement.verified) {
             active.controller_outcome = active.outcome;
             active.outcome = "failed";
-            active.reason = "Resting position missed the target";
-            correction = true;
+            active.reason = active.placement.reason || "Resting position missed the target";
           }
           checkpoint();
         }
         stop.signal.throwIfAborted();
-        const retry = retryBenchTry(active, tryNumber);
+        const retry = retryMeasuredPlacement(active, tryNumber, lockedPlacement);
         if (["failed", "rejected", "interrupted"].includes(active.outcome))
           await get(c => c.session.spatial.resetPlacement());
         if (execute) await coolAtReset();
         if (!retry) break;
-        report({ type: "retry", next_try: tryNumber + 1, arm_moved: active.arm_moved, reason: active.reason });
+        correction = true;
+        report({ type: "step-retry", step: "resting-placement", next_try: tryNumber + 1,
+          reason: active.reason });
       }
+      slot.cycle_s = (performance.now() - cycleStartedAt) / 1000;
+      report({ type: "iteration-completed", cycle_s: slot.cycle_s, outcome: active.outcome,
+        placement_verified: active.placement?.verified ?? false });
+      checkpoint();
+    }
+    if (execute) {
+      const recovered = await home(true);
+      if (recovered) report({ type: "shutdown-ready", recovered });
     }
   } catch (error) {
     batchError = error.message;
+    if (interruptReset && browser?.isConnected()) {
+      stop = new AbortController();
+      try {
+        await interruptReset();
+      } catch (recoveryError) {
+        report({ type: "interruption-reset-failed", reason: recoveryError.message });
+      }
+    }
     const stationarySince = holdMonitor?.stationarySince;
     if (typeof stationarySince === "number" || (active?.arm_moved && !active.home_verified)) {
       report({ type: "powered-hold-recovery-required",
@@ -846,13 +989,13 @@ async function run(config, execute) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [path, flag, ...extra] = process.argv.slice(2);
-  if (!path || (flag && flag !== "--execute") || extra.length) {
-    console.error("Usage: node tools/run-webxr-bench.mjs CONFIG.json [--execute]");
+  if (!path || (flag && !["--execute", "--reset"].includes(flag)) || extra.length) {
+    console.error("Usage: node tools/run-webxr-bench.mjs CONFIG.json [--execute|--reset]");
     process.exitCode = 2;
   } else {
     try {
       const config = validateConfig(readJson(path), dirname(resolve(path)));
-      if (!await run(config, flag === "--execute")) process.exitCode = 1;
+      if (!await run(config, Boolean(flag), flag === "--reset")) process.exitCode = 1;
     } catch (error) {
       console.error(error.message);
       process.exitCode = 1;

@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from dimos.ar.manipulation.planner_worker import PlanningWorker, receive, send
+from dimos.ar.manipulation.planner_worker import PlanningWorker, PlanningWorkerSpec, receive, send
 
 
 def test_timeout_retires_worker_before_a_late_plan_can_satisfy_another_target():
@@ -88,6 +88,112 @@ def test_partial_native_scene_update_retires_worker_before_another_request():
     finally:
         child.close()
         worker.close()
+
+
+def test_execution_overlay_failure_replaces_worker_with_baked_planner(monkeypatch):
+    from types import SimpleNamespace
+
+    from dimos.ar.manipulation.adapter import DimOSManipulationAdapter
+    from dimos.ar.manipulation.module import ARManipulationModuleConfig
+    from dimos.robot.manipulators.openyam.config import make_openyam_model_config
+
+    planner = object.__new__(PlanningWorker)
+    planner.channel, child = socket.socketpair()
+    planner.lock = threading.Lock()
+    planner._closed = False
+    planner.process = Mock()
+    config = ARManipulationModuleConfig(
+        model=make_openyam_model_config(),
+        planning_worker_spec=PlanningWorkerSpec(execution_payload_overlay=True),
+    )
+    adapter = DimOSManipulationAdapter(SimpleNamespace(config=config))
+    adapter.worker = planner
+    replacement, fresh = Mock(closed=False), Mock(closed=False)
+    factory = Mock(side_effect=[replacement, fresh])
+    monkeypatch.setattr("dimos.ar.manipulation.adapter.PlanningWorker", factory)
+    try:
+        send(child, ("payload_overlay_failed", "native pair update failed"))
+        with pytest.raises(RuntimeError, match="native pair update failed"):
+            planner.call("plan_to_poses", None)
+        planner.process.terminate.assert_called_once()
+        factory.assert_not_called()
+        assert adapter._get_worker(advisory=False) is replacement
+        baked_config = factory.call_args.args[0]
+        assert not baked_config.planning_worker_spec.execution_payload_overlay
+        assert config.planning_worker_spec.execution_payload_overlay
+        replacement.closed = True
+        assert adapter._get_worker(advisory=False) is fresh
+        assert not factory.call_args.args[0].planning_worker_spec.execution_payload_overlay
+    finally:
+        child.close()
+        adapter.close_workers()
+
+
+@pytest.mark.parametrize("fails_while", ["mount", "unmount"])
+def test_execution_worker_stops_after_partial_native_payload_edit(monkeypatch, fails_while):
+    import pickle
+    from types import SimpleNamespace
+
+    from dimos.ar.manipulation import payload, planner_worker
+    from dimos.ar.manipulation.module import ARManipulationModuleConfig
+    from dimos.manipulation.planning import factory
+    from dimos.robot.manipulators.openyam.config import make_openyam_model_config
+
+    world = Mock()
+    monitor = Mock(world=world)
+    world.get_obstacles.return_value = []
+    world.check_config_collision_free.return_value = True
+    monkeypatch.setattr(PlanningWorkerSpec, "resolve", lambda _: lambda **_: SimpleNamespace())
+    monkeypatch.setattr(factory, "create_world", lambda **_: world)
+    monkeypatch.setattr(factory, "create_planning_specs", lambda **_: SimpleNamespace(
+        world_monitor=monitor, planner=None, kinematics=None, trajectory_parametrizer=None,
+    ))
+    monkeypatch.setattr(payload, "supports_preview_payload_overlay", lambda _: True)
+    monkeypatch.setattr(payload, "configure_payload_collision_pairs", lambda *_: None)
+    monkeypatch.setattr(payload.PayloadBox, "model_config", lambda *_: "attached-model")
+    edited = []
+
+    def update(action):
+        edited.append(action)
+        if action == fails_while:
+            raise RuntimeError(f"partial {action}")
+
+    monkeypatch.setattr(payload, "install_preview_payload", lambda *_: update("mount"))
+    monkeypatch.setattr(payload, "remove_preview_payload", lambda *_: update("unmount"))
+    config = ARManipulationModuleConfig(
+        model=make_openyam_model_config(),
+        world_backend="roboplan",
+        planning_worker_spec=PlanningWorkerSpec(execution_payload_overlay=True),
+    )
+    carried = payload.PayloadBox("apple", 1, "tcp", (0.06,) * 3, (0.0,) * 3, (0.0,) * 3)
+    parent, child = socket.socketpair()
+    with parent, child:
+        thread = threading.Thread(target=planner_worker.main, args=(child.detach(),))
+        thread.start()
+        try:
+            parent.settimeout(2)
+            send(parent, config)
+            assert receive(parent) is True
+            send(parent, (
+                "check_configuration", "feedback", (), {"scene": pickle.dumps(([], carried))},
+            ))
+            reply = receive(parent)
+            if fails_while == "unmount":
+                assert reply == (True, True)
+                send(parent, (
+                    "check_configuration", "feedback", (), {"scene": pickle.dumps(([], None))},
+                ))
+                reply = receive(parent)
+            assert reply == (
+                "payload_overlay_failed", f"Payload planning world retired: partial {fails_while}",
+            )
+            with pytest.raises(EOFError):
+                receive(parent)
+            assert edited == (["mount"] if fails_while == "mount" else ["mount", "unmount"])
+            assert world.check_config_collision_free.call_count == int(fails_while == "unmount")
+        finally:
+            parent.close()
+            thread.join(2)
 
 
 def test_changed_scene_retires_a_plan_before_execution():

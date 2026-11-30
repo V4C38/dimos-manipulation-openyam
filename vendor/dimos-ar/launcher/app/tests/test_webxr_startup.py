@@ -232,6 +232,29 @@ async def test_openyam_waits_for_manipulation_not_just_websocket(runtime):
 
 
 @pytest.mark.asyncio
+async def test_production_assets_build_before_manipulation_ready(runtime, monkeypatch):
+    mgr, children, spawn = runtime
+    built = asyncio.Event()
+
+    async def build(_env):
+        built.set()
+
+    monkeypatch.setattr(mgr, "_build_webxr", build)
+    await mgr.start_armodule(blueprint="openyam_ar_planner")
+    task = mgr.runtime.pending_webxr_start
+    await asyncio.wait_for(built.wait(), timeout=1)
+    assert mgr.status.phase == Phase.STARTING
+    assert spawn.await_count == 1
+    assert not task.done()
+    await parsed(mgr, children[0], READY)
+    assert spawn.await_count == 1
+    await parsed(mgr, children[0], "Manipulation runtime ready")
+    await asyncio.wait_for(task, timeout=1)
+    assert spawn.await_count == 2
+    assert mgr.runtime.webxr.paired_backend is children[0]
+
+
+@pytest.mark.asyncio
 async def test_stop_during_build_is_not_blocked_by_process_lock(runtime, monkeypatch):
     mgr, children, spawn = runtime
     entered, hold = asyncio.Event(), asyncio.Event()
@@ -274,9 +297,7 @@ async def test_backend_failure_during_build_discards_paired_preview_and_keeps_pr
     )
     children[0].finish(1)
     await asyncio.wait_for(error_status(mgr), timeout=1)
-    assert not task.done()
-    hold.set()
-    await asyncio.wait_for(task, timeout=1)
+    assert task.cancelled()
     assert spawn.await_count == 1
     assert mgr.status.error == "Scene constructor incompatible"
     assert mgr.status.webxr_url is None

@@ -21,6 +21,7 @@ class PlanningWorkerSpec:
 
     module_class: str = "dimos.manipulation.manipulation_module:ManipulationModule"
     configuration: dict[str, Any] = field(default_factory=dict)
+    execution_payload_overlay: bool = False
 
     def resolve(self) -> type[Any]:
         from dimos.manipulation.manipulation_module import ManipulationModule
@@ -79,6 +80,8 @@ def synchronize_scene(monitor: Any, snapshot: bytes) -> None:
 
 
 class PlanningWorker:
+    payload_overlay_failed = False
+
     def __init__(self, config: Any, *, advisory: bool = False) -> None:
         self.channel, child = socket.socketpair()
         self.channel.settimeout(60)
@@ -126,6 +129,10 @@ class PlanningWorker:
                 # An unresolved reply cannot be attributed to a later target.
                 self.close()
                 raise
+            if ok == "payload_overlay_failed":
+                self.payload_overlay_failed = True
+                self.close()
+                raise RuntimeError(result)
             if ok is None:
                 self.close()
                 raise RuntimeError(result)
@@ -202,8 +209,10 @@ def main(fd: int, *, advisory: bool = False) -> None:
         module, world = create_context(config)
         base_context = config, module, world
         base_model = config.model
+        worker_spec = getattr(config, "planning_worker_spec", None)
         allow_overlay = (
-            advisory and config.world_backend == "roboplan"
+            (advisory or (worker_spec is not None and worker_spec.execution_payload_overlay))
+            and config.world_backend == "roboplan"
             and supports_preview_payload_overlay(base_model)
         )
         active_overlay = None
@@ -238,8 +247,8 @@ def main(fd: int, *, advisory: bool = False) -> None:
                         modeled_payload = payload
                 if model is None and payload is not None:
                     model = payload_model
-                # Only isolated advisory contexts can use the runtime overlay.
-                # Execution selects the baked model for its authoritative payload.
+                # Both paths use the payload from the authoritative scene.
+                # Explicit advisory model overrides still use a baked context.
                 overlay = payload if allow_overlay and model == payload_model else None
                 selected_context = base_context
                 if overlay is None and model is not None and model != base_model:
@@ -268,11 +277,15 @@ def main(fd: int, *, advisory: bool = False) -> None:
                             raise
                         # A partial native edit cannot be rolled back with
                         # certainty. Retire this worker before the next request.
-                        send(channel, (None, f"Advisory planning world retired: {exc}"))
+                        send(channel, (
+                            None if advisory else "payload_overlay_failed",
+                            f"Payload planning world retired: {exc}",
+                        ))
                         return
                     active_overlay = overlay
                     previous_scene = scene
                 world.sync_from_joint_state(feedback)
+                checked_model = model if model is not None else config.model
                 if action == "check_configuration":
                     result = world.check_config_collision_free(feedback)
                 elif action == "evaluate":
@@ -293,7 +306,7 @@ def main(fd: int, *, advisory: bool = False) -> None:
                             if failure:
                                 raise ValueError(failure)
                         validate_soft_endpoint(
-                            config.model,
+                            checked_model,
                             dict(
                                 zip(
                                     result.target_joints.name,
@@ -312,12 +325,12 @@ def main(fd: int, *, advisory: bool = False) -> None:
                     ):
                         trajectory = result.plan.trajectory
                         validate_soft_trajectory(
-                            config.model,
+                            checked_model,
                             trajectory,
                             dict(zip(feedback.name, feedback.position, strict=True)),
                         )
                         validate_soft_endpoint(
-                            config.model,
+                            checked_model,
                             dict(
                                 zip(
                                     trajectory.joint_names,

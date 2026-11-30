@@ -1,5 +1,6 @@
 """Inspect the actual AR blueprint before any process or hardware is started."""
 
+from collections import deque
 import inspect
 from pathlib import Path
 from threading import Lock
@@ -64,6 +65,7 @@ def test_ar_composition_has_one_native_execution_and_hardware_owner(monkeypatch)
         profile.approach_planning.approach_acceleration_m_s2 * 0.75**2
     )
     worker = options["planning_worker_spec"]
+    assert worker.execution_payload_overlay
     assert worker.resolve().__module__.startswith("openyam_coordinator_agentic.")
     # The selected class is planning policy only, never another blueprint owner.
     assert all(atom.module is not worker.resolve() for atom in atoms)
@@ -112,7 +114,7 @@ def test_cached_connection_read_cannot_certify_empty_clear_or_hold(monkeypatch, 
     source = SimpleNamespace(
         config=config,
         _jaw_feedback_lock=Lock(),
-        _jaw_feedback=(0., None),
+        _jaw_feedback=deque(),
         _group_gripper_task=lambda _: "arm_gripper",
         _control_coordinator=SimpleNamespace(protection_status=dict),
         _refresh_execution_status=lambda: None,
@@ -134,6 +136,9 @@ def test_cached_connection_read_cannot_certify_empty_clear_or_hold(monkeypatch, 
         result = adapter.gripper_measurements["manipulator"]
         assert result[0] == acquisition.ts
         assert result[1] == pytest.approx(opening)
+        history = ar.ARCheckedManipulationModule._get_group_gripper_measurements_since
+        assert history(source, group, acquisition.ts - .1) == [result]
+        assert history(source, group, acquisition.ts) == []
         return result
 
     engine = SimpleNamespace(
