@@ -704,7 +704,7 @@ class ManipulationRuntime:
         # Validate again at the domain boundary, including direct RPC callers.
         message = decode_request({**request, "request_id": "domain"})
         action, group, body = message.action, message.group_id, message.payload
-        if getattr(self.adapter, "payload", None) is not None and action in {"acquire", "update", "gripper", "reset_joints"}:
+        if getattr(self.adapter, "payload", None) is not None and action in {"acquire", "update", "gripper"}:
             raise ManipulationError("rejected", "Use checked placement while holding an object")
         if self.tasks.current is not None and action not in {"cancel"}:
             raise ManipulationError("busy", "trusted task owns manipulation")
@@ -777,7 +777,9 @@ class ManipulationRuntime:
         with self.lock:
             self.session.finish_cancel(
                 generation,
-                was_stopped=was_stopped,
+                # An explicit Stop during a spatial task keeps later commands
+                # disabled until the operator acknowledges the stopped state.
+                was_stopped=was_stopped or (client_id is not None and task is not None),
                 confirmed=result.status.name not in {"UNCERTAIN", "FAULT"},
             )
         return {"status": result.status.name.lower(), "message": result.message}

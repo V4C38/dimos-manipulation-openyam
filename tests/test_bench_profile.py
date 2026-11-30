@@ -9,7 +9,7 @@ from openyam_coordinator_agentic.bench_profile import BenchProfile
 
 def test_measured_fiducial_provider_uses_black_square_and_measured_rotation():
     raw = json.loads(
-        (Path(__file__).parents[1] / "workspace-config/openyam_bench.json").read_text()
+        (Path(__file__).parents[1] / "docs/workspace/openyam_bench.json").read_text()
     )
     profile = BenchProfile.model_validate(raw)
     mount = profile.fiducial_mount()

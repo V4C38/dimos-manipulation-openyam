@@ -27,3 +27,16 @@ it("derives blocking before advisory failure and preserves the separate stopped 
   status.sample({ ...ready, stopped: true }, 4);
   expect(status.sample({ ...ready, stopped: true }, 4.2).notification).toBeNull();
 });
+
+it("shows a completed task check during ownership handoff and expires it once", () => {
+  const status = new EndEffectorStatus();
+  expect(status.sample({ ...ready, blocked: true, moving: true }, 1).notification?.glyph).toBe("busy");
+  const completed: EndEffectorStatusInput = { ...ready, blocked: true, taskOutcome: {
+    key: "task:one", text: "Completed", tone: "success", glyph: "check",
+  } };
+  expect(status.sample(completed, 2).notification?.glyph).toBe("check");
+  expect(status.sample({ ...completed, taskOutcome: { ...completed.taskOutcome!, text: "Completed" } }, 3).elapsedS).toBe(1);
+  expect(status.sample(completed, 9).notification?.glyph).toBeUndefined();
+  expect(status.sample({ ...completed, taskOutcome: { ...completed.taskOutcome!, key: "task:two" } }, 10)
+    .notification?.glyph).toBe("check");
+});

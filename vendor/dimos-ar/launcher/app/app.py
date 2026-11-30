@@ -526,7 +526,8 @@ async def api_armodule_start(body: StartBody, context: ContextDependency) -> dic
 
 async def prepare_and_start(body: StartBody, context: LauncherContext) -> dict[str, Any]:
     source = body.source
-    robot = blueprint_definition(body.blueprint).robot
+    definition = blueprint_definition(body.blueprint)
+    robot = definition.robot
     python = context.manager.selected_python
     devices = []
     if source.mode in {"auto", "device"}:

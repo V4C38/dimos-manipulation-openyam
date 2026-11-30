@@ -92,6 +92,7 @@ class OpenYamWorkspaceConfig(BaseConfig, BenchProfile):
     graspgenx: GraspGenXSamplingConfig
     grasp_execution: GraspExecutionConfig
     approach_planning: GraspMotionConfig
+    arm_speed_scale: float = Field(default=1.0, gt=0, le=1)
     arm_control: ArmControlConfig | None = None
     planning_joint_limits_rad: dict[str, tuple[FiniteFloat, FiniteFloat]] = Field(
         default_factory=dict

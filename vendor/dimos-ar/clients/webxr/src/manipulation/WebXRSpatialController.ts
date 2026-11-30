@@ -4,6 +4,7 @@ import {
   clientTrackingToMapPose, composePose, lerpVec3, slerpQuat, type ClientTrackingOrigin,
 } from "@dimos-ar-client/localization/ClientTracking";
 import { ManipulationGesture } from "@dimos-ar-client/manipulation/ManipulationInput";
+import type { SpatialController } from "@dimos-ar-client/spatial/SpatialController";
 import type { SpatialHeldObject, SpatialObjectPoint, SpatialPlacementAction } from "@dimos-ar-client/spatial/SpatialProtocol";
 import { ArmHoverMenu, createArmControlButton } from "./ArmHoverMenu";
 import { SpatialPreviewRenderer } from "./SpatialPreviewRenderer";
@@ -21,31 +22,21 @@ const OBJECT_MENU_HEIGHT_M = .035;
 const OBJECT_MENU_SETBACK_M = .035;
 const GRAB_TRANSLATION_TIME_S = .16;
 const GRAB_ROTATION_TIME_S = .065;
-export interface SpatialInteractionPort {
+export interface SpatialInteractionPort extends Pick<SpatialController,
+  "editable" | "boxMenuAvailable" | "placementPending" | "canPlaceAction" |
+  "begin" | "aim" | "end" | "tick" | "suspend"
+>, Partial<Pick<SpatialController,
+  "heldPoseFresh" | "previewTracksMotion" | "updateHeldPose" | "canPickup" | "pickup" | "previewPickup"
+>> {
   readonly objects: readonly SpatialBox[];
-  readonly heldObject?: ReadonlyFacts<SpatialHeldObject> | null;
-  readonly heldPoseFresh?: boolean;
-  updateHeldPose?(pose: InteractionPose | null, measuredAt: number | null): void;
-  canPickup?(objectId: string, revision: number): boolean;
-  pickup?(objectId: string, revision: number): boolean;
-  previewPickup?(objectId: string, revision: number): boolean;
   readonly draft: SpatialDraft | null;
   readonly placingTarget?: SpatialDraft | null;
-  readonly editable: boolean;
-  readonly boxMenuAvailable: boolean;
-  readonly placementPending: boolean;
+  readonly heldObject?: ReadonlyFacts<SpatialHeldObject> | null;
   readonly points?: readonly ReadonlyFacts<SpatialObjectPoint>[];
-  readonly previewJoints: Readonly<Record<string,number>> | null;
-  readonly previewTracksMotion?: boolean;
-  canPlaceAction(action: SpatialPlacementAction): boolean;
-  begin(objectId: string, fromDraft?: boolean): boolean;
-  aim(pose: {position: Vec3; orientation: Quat}): void;
-  end(normal: boolean): void;
+  readonly previewJoints: Readonly<Record<string, number>> | null;
   execute(): void;
   previewPlacement(): void;
   resetPlacement(): void;
-  tick(deltaS: number, activeLocalized: boolean, rendered?: boolean): void;
-  suspend(): void;
 }
 
 /** Present and manipulate the spatial draft using the shared interaction lease. */
@@ -228,7 +219,7 @@ export class WebXRSpatialController {
   private updateBoxes(origin: ReadonlyFacts<ClientTrackingOrigin> | null): void {
     const held = this.core.heldObject;
     const observation = held && this.state()?.observations?.[held.group_id];
-    if (held?.state === "held" && observation?.pose) {
+    if (held && held.state !== "lifting" && observation?.pose) {
       if (this.heldSource?.held !== held || this.heldSource.observation !== observation) {
         const matrix = new THREE.Matrix4().fromArray(held.tcp_from_object.flat()).transpose();
         const rotation = new THREE.Quaternion().setFromRotationMatrix(matrix).normalize();

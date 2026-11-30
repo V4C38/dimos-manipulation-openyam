@@ -2,7 +2,7 @@ import type { InteractionPose, InteractionResult, InteractionState } from "../Cl
 import type { SpatialObject, SpatialOutbound, SpatialScene, MotionPreview, SpatialTask, SpatialIntentResult, SpatialPlacementAction, SpatialPlacementReference, SpatialObjectPoint, SpatialHeldObject, WorkbenchCameraView } from "./SpatialProtocol";
 import { encodeSpatialIntent, encodeSpatialScan } from "./SpatialProtocol";
 interface Port { send(text: string): void; now(): number; clientId(): string | null; }
-export interface SpatialStatus { text: string; tone: "neutral" | "success" | "warning" | "danger"; glyph: "busy" | "check" | "warning" | "cross"; terminal: boolean; }
+export interface SpatialStatus { text: string; tone: "neutral" | "success" | "warning" | "danger"; glyph: "busy" | "check" | "warning" | "cross"; terminal: boolean; taskId?: string; }
 export interface SpatialScanStatus { pending: boolean; text: string; elapsedS: number | null; }
 const EMPTY_POINTS: readonly SpatialObjectPoint[] = [];
 const SCAN_TIMEOUT_S = 90;
@@ -10,13 +10,14 @@ const PLACEMENT_PREVIEW_TIMEOUT_S = 90;
 const EXECUTE_REPLY_TIMEOUT_S = 5;
 const BOX_RELEASE_TIMEOUT_S = 3;
 const RECONCILE_INTERVAL_S = 3;
-const EXECUTING_PREVIEW_SPEED = 0.5;
+const EXECUTING_PREVIEW_SPEED = 1.25;
 export type SpatialPlacementTarget = InteractionPose & {
   object_id: string;
   target_revision: number;
   label: string;
   size: SpatialObject["size"];
   confidence?: number;
+  display_bottom_extension_m?: number;
 };
 type PendingExecute = {
   requestId: string;
@@ -172,9 +173,9 @@ export class SpatialController {
     }
   }
 
-  private setStatus(text: string, terminal: boolean, success = false): void {
+  private setStatus(text: string, terminal: boolean, success = false, taskId?: string): void {
     this.status = Object.freeze({
-      text, terminal, tone: terminal ? success ? "success" : "warning" : "neutral",
+      text, terminal, taskId, tone: terminal ? success ? "success" : "warning" : "neutral",
       glyph: terminal ? success ? "check" : "warning" : "busy",
     });
   }
@@ -216,7 +217,7 @@ export class SpatialController {
     const success = ["completed", "succeeded", "success", "placed", "held"].includes(message.outcome ?? "");
     const label = (message.outcome || message.phase).replace(/_/g, " ");
     const title = this.pendingExecute?.action === "pickup" ? "Pickup" : "Placement";
-    this.setStatus(`${title}: ${label}${message.reason ? ": " + message.reason : ""}`, terminal, success);
+    this.setStatus(`${title}: ${label}${message.reason ? ": " + message.reason : ""}`, terminal, success, message.task_id);
     if (terminal) {
       if (this.preview?.task_id === message.task_id ||
           this.waitingForTrajectory?.task_id === message.task_id) {
@@ -348,6 +349,10 @@ export class SpatialController {
     return !!(this.pendingPreview || this.pendingExecute || this.pendingReset || this.preview?.advisory);
   }
   get previewTracksMotion(): boolean { return this.preview?.operation_id !== undefined; }
+  get ownsArmPreview(): boolean {
+    return this.previewTracksMotion || this.waitingForTrajectory?.operation_id !== undefined ||
+      (this.task?.phase === "executing" && !this.task.outcome);
+  }
   get activity(): "Executing" | "Planning" | undefined {
     if (this.previewTracksMotion || (this.task?.phase === "executing" && !this.task.outcome)) return "Executing";
     if (this.preview || this.waitingForTrajectory || this.pendingPreview ||
@@ -404,7 +409,8 @@ export class SpatialController {
   }
   private sourceCurrent(reference: SpatialPlacementReference): boolean {
     return reference.attachment_revision !== undefined
-      ? this.heldObject?.state === "held" && this.heldObject.attachment_revision === reference.attachment_revision &&
+      ? this.heldObject?.state !== "lifting" &&
+        this.heldObject?.attachment_revision === reference.attachment_revision &&
         this.heldObject.object_id === reference.object_id
       : this.heldObject?.object_id !== reference.object_id &&
         this.objects.some(box => box.object_id === reference.object_id &&
@@ -432,7 +438,7 @@ export class SpatialController {
   begin(objectId: string, fromDraft = false): boolean {
     const object = this.heldObject?.object_id !== objectId
       ? this.objects.find(o => o.object_id === objectId && o.state === "observed") : undefined;
-    const held = this.heldObject?.object_id === objectId && this.heldObject.state === "held" &&
+    const held = this.heldObject?.object_id === objectId && this.heldObject.state !== "lifting" &&
       this.heldPoseFresh ? this.heldObject : null;
     const state = this.interaction, scene = this.scene;
     const nextDraft = this.draft?.object_id === objectId ? this.draft : null;
@@ -457,6 +463,7 @@ export class SpatialController {
     this.lastRenewed = -Infinity;
     this.stagedConsumed = false;
     this.draft = { label: box.label, size: box.size, confidence: "confidence" in box ? box.confidence : undefined,
+      display_bottom_extension_m: "display_bottom_extension_m" in box ? box.display_bottom_extension_m : undefined,
       object_id: objectId, position: [...source.position], orientation: [...source.orientation], target_revision: 0 };
     this.send({ action: "acquire", kind: "object_placement", object_id: objectId, source_id: "spatial", acquisition_id: this.acquisition }, this.acquisition);
     return true;

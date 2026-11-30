@@ -177,7 +177,6 @@ class InteractionCoordinator:
         self._retired: list[tuple[Authority, str]] = []
         self._staged_objects: dict[str, tuple[str, SharedTarget, str]] = {}
         # Consumed revisions are independent of the bounded transport request cache.
-        self._consumed_objects: dict[tuple[str, str, int], str] = {}
         self._object_admissions: dict[tuple[str, str, int], tuple[str, dict[str, Any]]] = {}
 
     @property
@@ -956,14 +955,15 @@ class InteractionCoordinator:
                 return self._result(request, "rejected", "pose_required")
         else:
             self._update_target(request, authority, sequence=request.sequence)
-        self._set_authority(replace(
+        authority = replace(
             authority, sequence=request.sequence, expires_at=self._clock() + self._lease_duration,
-        ))
+        )
+        self._set_authority(authority)
         self._revision += 1
         if request.action == "update":
             return self._result(request, "accepted", "updated", authority.lease_id)
         if request.action == "release" and authority.kind == "navigation_planning":
-            self._authority = replace(self._authority, held=False)
+            self._authority = replace(authority, held=False)
             self._revision += 1
             return self._result(request, "accepted", "planning", authority.lease_id)
         target = self.target_for("object", authority.object_id) if spatial else self.target
@@ -1092,7 +1092,6 @@ class InteractionCoordinator:
             raise
         if result.get("status") == "accepted" and isinstance(result.get("task_id"), str):
             self._object_admissions[key] = (actor_session, copy.deepcopy(result))
-            self._consumed_objects[key] = result["task_id"]
             self._staged_objects.pop(object_id, None)
         else:
             self._agent_busy = False
@@ -1111,7 +1110,8 @@ class InteractionCoordinator:
         return staged[1]
 
     def consumed_object_task(self, object_id: str, target_revision: int, epoch: str) -> str | None:
-        return self._consumed_objects.get((epoch, object_id, target_revision))
+        admission = self._object_admissions.get((epoch, object_id, target_revision))
+        return admission[1]["task_id"] if admission is not None else None
 
     def reset_object_target(
         self, object_id: str, target_revision: int, actor_session: str, epoch: str
@@ -1123,32 +1123,6 @@ class InteractionCoordinator:
         self._targets[("object", object_id)] = replace(
             target, revision=target.revision + 1, phase="draft"
         )
-        self._revision += 1
-        return True
-
-    def consume_object_target(
-        self, object_id: str, target_revision: int, actor_session: str, epoch: str, task_id: str
-    ) -> bool:
-        """Atomically consume released intent and reserve robot-wide agent ownership.
-
-        This synchronous operation belongs to the AR event loop. Call it before publishing
-        agent input; a replay resolves through consumed_object_task rather than another pick.
-        """
-        key = (epoch, object_id, target_revision)
-        previous = self._consumed_objects.get(key)
-        if previous is not None:
-            return previous == task_id
-        if (
-            self._agent_busy
-            or self.motion_busy
-            or self._authority is not None
-            or self._takeover is not None
-            or self.staged_object(object_id, target_revision, actor_session, epoch) is None
-        ):
-            return False
-        self._consumed_objects[key] = task_id
-        self._staged_objects.pop(object_id, None)
-        self._agent_busy = True
         self._revision += 1
         return True
 

@@ -259,7 +259,7 @@ def test_complete_ar_blueprint_resolves_intent_and_owner_dependencies(monkeypatc
     from dimos.core.coordination.module_coordinator import resolve_module_refs
 
     monkeypatch.setenv(
-        "OPENYAM_WORKSPACE_CONFIG", str(Path("workspace-config/openyam_bench.json").resolve())
+        "OPENYAM_WORKSPACE_CONFIG", str(Path("docs/workspace/openyam_bench.json").resolve())
     )
     from openyam_coordinator_agentic.blueprints.ar import make_openyam_ar_grasp_agent
     from openyam_coordinator_agentic.config import load_workspace_config

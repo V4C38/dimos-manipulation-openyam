@@ -18,11 +18,11 @@ import sys
 import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol, TypedDict, Unpack, cast
+from typing import Any, TypedDict, Unpack, cast
 from urllib.parse import urlsplit
 
 from can_setup import INTERFACE, check_can, setup_command
@@ -238,124 +238,6 @@ class DependencyFields(TypedDict, total=False):
 
 class DependencyUpdate(DependencyFields, total=False):
     host_ip: str | None
-
-
-class RuntimePorts(Protocol):
-    process_groups: ProcessGroups
-    root: Path
-    _lock: asyncio.Lock
-    dimos_stop_grace_seconds: float
-
-    def _append_log(self, line: str) -> None: ...
-
-    async def _build_webxr(self, env: dict[str, str]) -> None: ...
-
-    async def _clear_before_start(
-        self, *, takeover_pids: list[int] | None = None
-    ) -> None: ...
-
-    async def _configure_system_if_needed(
-        self, *, config_path: Path | None = None, env: dict[str, str] | None = None,
-    ) -> None: ...
-
-    async def _drain_output(
-        self,
-        proc: asyncio.subprocess.Process,
-        on_line: Callable[[str], Awaitable[None]] | None = None,
-    ) -> int: ...
-
-    async def _ensure_webxr_deps(self, env: dict[str, str]) -> None: ...
-
-    def _webxr_dir(self) -> Path: ...
-
-    def build_start_argv(
-        self,
-        *,
-        blueprint: str,
-        robot_ip: str | None = None,
-        config_path: Path | None = None,
-    ) -> list[str]: ...
-
-    @property
-    def can_setup_running(self) -> bool: ...
-
-    async def can_status(self, interface: str = INTERFACE) -> dict[str, Any]: ...
-
-    async def cancel_dependencies(self) -> None: ...
-
-    @property
-    def dependency_processes(self) -> tuple[asyncio.subprocess.Process | None, ...]: ...
-
-    @property
-    def dependency_running(self) -> bool: ...
-
-    def observe_host_ip(self, address: str | None) -> None: ...
-
-    async def planner_status(self, *, force: bool = False) -> dict[str, Any]: ...
-
-    def publish_status(self) -> None: ...
-
-    def publish_connections(self, rows: tuple[dict[str, str | int], ...]) -> None: ...
-
-    def publish_playback(self, status: PlaybackStatus | None) -> None: ...
-
-    @property
-    def status(self) -> LauncherStatus: ...
-
-
-class DependencyPorts(Protocol):
-    root: Path
-    scripts: Path
-    _lock: asyncio.Lock
-
-    def _append_log(self, line: str) -> None: ...
-
-    async def _drain_output(
-        self,
-        proc: asyncio.subprocess.Process,
-        on_line: Callable[[str], Awaitable[None]] | None = None,
-    ) -> int: ...
-
-    def _logged_command(
-        self,
-        argv: list[str],
-        *,
-        cwd: Path,
-        label: str,
-        env: dict[str, str] | None = None,
-    ) -> AbstractAsyncContextManager[asyncio.subprocess.Process]: ...
-
-    async def _running_dimos_pids(self) -> list[int]: ...
-
-    def _selected_python(self) -> str | None: ...
-
-    def build_setup_argv(
-        self,
-        *,
-        dimos_python: str | None = None,
-        clone_dir: str | None = None,
-        dimos_ref: str | None = None,
-        manipulation: bool = False,
-    ) -> list[str]: ...
-
-    def clear_runtime_status(self) -> None: ...
-
-    def invalidate_planner(self) -> None: ...
-
-    def observe_host_ip(self, address: str | None) -> None: ...
-
-    def publish_status(self) -> None: ...
-
-    @property
-    def runtime_running(self) -> bool: ...
-
-    def snapshot(self) -> dict[str, Any]: ...
-
-
-class PlannerPorts(Protocol):
-    def _selected_python(self) -> str | None: ...
-
-    def publish_status(self) -> None: ...
 
 
 class ProcessManager:
@@ -1021,7 +903,7 @@ class RuntimeProcesses:
     share its command lock; reader completion is fenced by the owned process identity.
     """
 
-    def __init__(self, host: RuntimePorts) -> None:
+    def __init__(self, host: ProcessManager) -> None:
         self.host = host
         self.backend = ProcessSession()
         self.webxr = ProcessSession()
@@ -1695,7 +1577,7 @@ class RuntimeProcesses:
 class DependencyOperations:
     """One cancellable dependency operation and CAN configuration admission owner."""
 
-    def __init__(self, host: DependencyPorts) -> None:
+    def __init__(self, host: ProcessManager) -> None:
         self.host = host
         self.operation = OwnedOperation()
         self.check_started = False
@@ -1960,7 +1842,7 @@ class DependencyOperations:
 class PlannerReadiness:
     """Caches readiness for exactly one interpreter, with serialized probes."""
 
-    def __init__(self, host: PlannerPorts) -> None:
+    def __init__(self, host: ProcessManager) -> None:
         self.host = host
         self.lock = asyncio.Lock()
         self.result: dict[str, Any] = {

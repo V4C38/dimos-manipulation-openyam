@@ -48,6 +48,7 @@ const BASIS = new THREE.Matrix4().makeBasis(
 
 export class ManipulationModelRenderer {
   readonly object = new THREE.Group();
+  readonly previewLayer = new THREE.Group();
   readonly previewMeshes = new Map<string, THREE.Object3D>();
   readonly ghosts = new Map<string, THREE.Object3D>();
   model: ManipulationModel | null = null;
@@ -59,6 +60,11 @@ export class ManipulationModelRenderer {
   private retryAt: number | null = null;
   private retryAttempt = 0;
   private loading = false;
+
+  constructor() {
+    this.previewLayer.name = "Arm preview geometry";
+    this.object.add(this.previewLayer);
+  }
 
   tick(now: number, active: boolean): void {
     this.now = now;
@@ -167,7 +173,7 @@ export class ManipulationModelRenderer {
             });
             previewNode.visible = false;
             this.previewMeshes.set(link.name, previewNode);
-            this.object.add(previewNode);
+            this.previewLayer.add(previewNode);
             this.ghosts.set(link.name, node);
 
             this.object.add(node);

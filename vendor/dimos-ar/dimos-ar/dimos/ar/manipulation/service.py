@@ -79,6 +79,7 @@ class ManipulationService:
         control_state: Callable[[], tuple[str, int]] | None = None,
         prepare_outbound: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         frames: Callable[[], FrameSnapshot] | None = None,
+        on_cancel_confirmed: Callable[[str], None] | None = None,
     ) -> None:
         self._advisory_timing = TimingSummary("AR advisory IK timing")
         self._advisory_started: dict[tuple[str, str], float] = {}
@@ -89,6 +90,7 @@ class ManipulationService:
         self._on_snapshot = on_snapshot
         self._on_feedback = on_feedback
         self._on_result = on_result
+        self._on_cancel_confirmed = on_cancel_confirmed
         self._control_state = control_state
         self._prepare_outbound = prepare_outbound or _unchanged
         self._frames = frames
@@ -413,6 +415,12 @@ class ManipulationService:
                         self._submit_native(sample, client_id)
         if self._on_result is not None:
             self._on_result(request, result)
+        if (
+            request.action == "cancel"
+            and result.get("status") in {"cancelled", "completed", "aborted", "no_execution", "succeeded"}
+            and self._on_cancel_confirmed is not None
+        ):
+            self._on_cancel_confirmed(client_id)
         receipt = self._command_receipts.get((client_id, request.request_id))
         if receipt is not None and not receipt.done():
             receipt.set_result(result)

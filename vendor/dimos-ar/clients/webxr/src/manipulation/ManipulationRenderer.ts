@@ -3,6 +3,7 @@ import * as THREE from "three";
 import { indicatorMaterial } from "../presentation/PoseIndicatorMaterial";
 import { registerRayTarget } from "../input/WebXRInteraction";
 import { EndEffectorStatusView } from "../presentation/NotificationPill";
+import type { SpatialStatus } from "@dimos-ar-client/spatial/SpatialController";
 import { endEffectorAngles, ARM_VISUAL_STYLE, armPointDisplacement, armLinkWeight, armLinkPresentation, ArmMeshFade, ManipulationPreviewPlayback, type ManipulationSnapshot } from "@dimos-ar-client/manipulation/ManipulationPresentation";
 
 import { ManipulationFramePresenter } from "@dimos-ar-client/manipulation/ArmPresentation";
@@ -10,7 +11,7 @@ import { Text } from "troika-three-text";
 import { disposeTextResources, UI_FONT_REGULAR, syncText } from "../presentation/SceneResources";
 
 import { ROBOT_LABEL_STYLE, WORLD_DASH_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
-import { webxrToClientTrackingPoint, clientTrackingToWebxrPose } from "../utilities/WebXRCoordinates";
+import { webxrToClientTrackingPoint, clientTrackingToWebxrPose, placeObjectAtMapPose } from "../utilities/WebXRCoordinates";
 
 
 import { type ClientTrackingOrigin as MutableClientTrackingOrigin, mapToClientTrackingPose } from "@dimos-ar-client/localization/ClientTracking";
@@ -75,12 +76,14 @@ export interface ManipulationRenderInput {
   origin: ClientTrackingOrigin | null;
   groupId: string | null;
   selected: boolean;
+  armPreviewOwner?: "manual" | "spatial";
   target: ManipulationPose | null;
   solution: Record<string, number> | null;
   plan: ManipulationPlan | null;
   now: number;
   robotTitle: string;
   intent: ManipulationSnapshot;
+  spatialStatus?: Readonly<SpatialStatus> | null;
   speedScale: number;
   desiredGripper: number | null;
   rejection: {
@@ -208,6 +211,9 @@ export class ManipulationRenderer {
       robotTitle,
       intent,
     } = input;
+    const manualPreview = input.armPreviewOwner !== "spatial";
+    this.modelRenderer.previewLayer.visible = manualPreview;
+    if (!manualPreview) this.path.visible = false;
     const fresh = intent.fresh;
     this.controlsView.setEmergencyMode(intent.stopped);
     const recorded = state?.read_only === true;
@@ -216,7 +222,7 @@ export class ManipulationRenderer {
       this.framePresenter.hold(now);
       for (const [key, button] of this.controlsView.buttons) button.setEnabled(key === "estop" || key === "stop");
       this.speedSlider.hit.userData.interactionEnabled = false;
-      if(target) this.place(this.handle.object,target,origin);
+      if(target) placeObjectAtMapPose(this.handle.object,target,origin);
       this.correction.update(this.handle.object.visible ? origin : null, now);
       this.statusView.update(this.handle.object.position, now, { blocked: false, fresh: false,
         stopped: intent.stopped, moving: false, rejection: null });
@@ -266,9 +272,10 @@ export class ManipulationRenderer {
       !fresh ? 0xff9f0a : state.stopped ? 0xff453a : 0x30d158);
     const dtOutline = Math.max(0, Math.min(0.1, now - this.lastFrameTime));
     this.lastFrameTime = now;
+    const pickPoses = manualPreview ? preview : measured;
     for (const [name, ghost] of this.modelRenderer.ghosts) {
       ghost.visible = fresh;
-      this.place(ghost, composePose(rootPose, preview[name]), origin);
+      placeObjectAtMapPose(ghost, composePose(rootPose, pickPoses[name]), origin);
     }
     this.meshFade.beginFrame(now, `${model.revision}:${groupId}`);
     this.pointFade.beginFrame(now, `${model.revision}:${groupId}`);
@@ -280,7 +287,7 @@ export class ManipulationRenderer {
       const alpha = this.meshFade.sample(name, style.visible ? style.alpha : 0);
       const fillAlpha = this.fillFade.sample(name, style.showFill ? style.alpha : 0);
       ghost.visible = alpha > 0.0001;
-      this.place(ghost, composePose(rootPose, preview[name]), origin);
+      placeObjectAtMapPose(ghost, composePose(rootPose, preview[name]), origin);
       if (!ghost.visible) continue;
       const pointWeight = armPointDisplacement(measured[name], preview[name]);
       ghost.traverse(part => {
@@ -323,7 +330,7 @@ export class ManipulationRenderer {
       });
     }
     this.handle.collider.userData.interactionEnabled = intent.canManipulate;
-    this.path.visible = frame.path.visible && !!group?.tip_frame;
+    this.path.visible = manualPreview && frame.path.visible && !!group?.tip_frame;
     this.pathStroke.setStyle(WORLD_DASH_STYLE.widthM * 0.65, frame.pathOpacity);
     if (frame.path.revision !== this.pathRevision || origin !== this.pathOrigin) {
       this.pathRevision = frame.path.revision;
@@ -337,13 +344,13 @@ export class ManipulationRenderer {
     targetMaterial.uniforms.uRimColor.value.setHex(0xffffff);
     this.measuredHandle.object.visible = !!observed?.pose;
     if (observed?.pose)
-      this.place(this.measuredHandle.object, observed.pose, origin);
+      placeObjectAtMapPose(this.measuredHandle.object, observed.pose, origin);
     (
       this.handle.visual.material as THREE.ShaderMaterial
     ).uniforms.uOpacity.value = 0.75;
     this.handle.object.visible = !!observed?.pose;
     if (observed?.pose)
-      this.place(
+      placeObjectAtMapPose(
         this.handle.object,
         frame.endEffectorPose!,
         origin,
@@ -367,7 +374,7 @@ export class ManipulationRenderer {
           label.raycast = () => {}; node.add(axes, label); this.object.add(node);
           entry = {node, label}; this.debugNodes.set(name, entry);
         }
-        entry.node.visible = true; this.place(entry.node, pose, origin);
+        entry.node.visible = true; placeObjectAtMapPose(entry.node, pose, origin);
         const value = angle == null ? "" : typeof angle === "string" ? angle : `${name} ${(angle * 180 / Math.PI).toFixed(1)}°`;
         if (entry.label.text !== value) {entry.label.text = value; syncText(entry.label);}
       };
@@ -393,28 +400,22 @@ export class ManipulationRenderer {
       now,
       delta: dtOutline,
     });
+    const outcome = input.spatialStatus;
     this.statusView.update(
       this.handle.object.position,
       now,
-      frame.status,
+      {
+        ...frame.status,
+        taskOutcome: outcome?.terminal && outcome.taskId ? {
+          key: `task:${outcome.taskId}`,
+          text: outcome.tone === "success" ? "Completed" : outcome.text,
+          tone: outcome.tone,
+          glyph: outcome.glyph,
+        } : undefined,
+      },
     );
     this.statusView.faceViewer(this.viewerPosition);
 
-  }
-  private place(
-    object: THREE.Object3D,
-    pose: ManipulationPose | undefined,
-    origin: ClientTrackingOrigin,
-  ): void {
-    if (!pose) {
-      object.visible = false;
-      return;
-    }
-    const converted = clientTrackingToWebxrPose(
-      mapToClientTrackingPose(pose, origin),
-    );
-    object.position.fromArray(converted.position);
-    object.quaternion.fromArray(converted.orientation);
   }
   dispose(): void {
     this.correction.dispose();

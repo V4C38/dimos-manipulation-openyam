@@ -28,6 +28,26 @@ describe("spatial host presentation", () => {
     renderer.dispose();
   });
 
+  it("extends an observed and staged box below its measured pose and samples", () => {
+    const renderer = new SpatialObjectRenderer();
+    const apple = { ...box, display_bottom_extension_m: .02 };
+    const draft = { ...apple, position: [.4, .1, .4] as [number, number, number] };
+    const points: SpatialObjectPoint[] = [{ object_id: apple.object_id, position: apple.position, height_m: .2 }];
+    renderer.apply([apple], draft, origin, true, points);
+    const collider = renderer.draftCollider!;
+    expect(collider.position.y).toBeCloseTo(-.01);
+    expect(collider.scale.y).toBeCloseTo(.10);
+    expect(collider.parent?.position.toArray()).toEqual(clientTrackingToWebxrPoint(draft.position));
+    const cloud = renderer.object.getObjectByName("Object cloud cup") as THREE.Points;
+    expect(cloud.localToWorld(new THREE.Vector3().fromBufferAttribute(
+      cloud.geometry.getAttribute("position"), 0,
+    )).toArray()).toEqual(clientTrackingToWebxrPoint(draft.position));
+    const top = new THREE.Vector3();
+    expect(renderer.getDraftActionAnchor(top)).toBe(true);
+    expect(top.y).toBeCloseTo(.44);
+    renderer.dispose();
+  });
+
   it("keeps the admitted target after its observation disappears and while a new box is edited", () => {
     const renderer = new SpatialObjectRenderer();
     const placement = { ...box, position: [.4, .1, .4] as [number, number, number] };

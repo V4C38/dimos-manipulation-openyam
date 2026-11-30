@@ -395,6 +395,7 @@
     "min_raw_score": 0.55,
     "remove_outliers": false
   },
+  "arm_speed_scale": 0.75,
   "approach_planning": {
     "endpoint_position_tolerance_m": 0.003,
     "endpoint_orientation_tolerance_deg": 2.0,

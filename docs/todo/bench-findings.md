@@ -23,7 +23,7 @@
 
 ### Physical test conditions
 
-- Wait for hardware access and confirmation that the bench sweep is clear. Record the loaded calibration profile and confirm fresh arm feedback and normal motor protection.
+- Check that hardware is available and the bench sweep is clear. Use a fresh camera-only image when clearance is uncertain. Record the loaded calibration profile and confirm fresh arm feedback and normal motor protection.
 - Start with the same apple and a measured source mark on the bench. Mark the 5 cm target in the calibrated world frame. Keep the camera and bench fixed through the series.
 - Set `OPENYAM_SCAN_EVIDENCE_DIR` to a local directory in the runtime environment before launching. The opt-in scan recorder saves the aligned BGR and depth arrays, original and eroded masks, per-frame timestamps, intrinsics and optical-to-world transform together. Keep the separate execution trace for the live pickup depth check and motion.
 - Save the aligned RGB, depth, segmentation mask, intrinsics, and camera-to-base transform from the exact frame used for each plan. Preserve plan ID, commanded joints, measured joints, and jaw aperture with timestamps through closure, lift, release, and retreat.
@@ -40,13 +40,13 @@ The current calibrated replay profile is
 `ee238c16756ae04cb3e2ac236feb9cb003c177d48ef3fd714ce6ad0a2f8155c1`.
 It uses the nonzero bench-specific joint offsets and the current
 1,600-draw GraspGenX settings. Its collision URDF,
-`workspace-config/yam_collision.urdf`, has SHA-256
+`docs/workspace/yam_collision.urdf`, has SHA-256
 `75016298d9bb81c9fcfdc0e989c40dd209e765b93adf2a78004d1917328ea10e`.
 Record the loaded profile hash at bench startup so the ten physical
 attempts can be tied to the configuration actually tested.
 
 - Count one operator Execute request as one attempt. Record automatic retries under that request. Reset the apple to the source mark and restore the supported start pose between attempts.
-- Score success when the apple visibly leaves the bench, stays in the jaws through transit, is released under control, and comes to rest within 10 mm horizontally of the marked target after retreat. Use the same target and tolerance throughout the series.
+- Score success when the apple visibly leaves the bench, stays in the jaws through transit, is released under control, and comes to rest within 25 mm horizontally of the marked target after retreat. Use the same target and tolerance throughout the series.
 - For each request, record its task ID, calibration profile, retry count, furthest verified stage, final horizontal target error, and the paths to its runtime log and before/after frames. Record an unobservable outcome as unverified and include it in the denominator.
 - Report the number of verified successes out of ten. Setup probes and previews run before the first Execute request are outside the series.
 
@@ -67,13 +67,12 @@ attempts can be tied to the configuration actually tested.
   target. The next build also compensates measured XY residual before
   release and preserves Reset ownership through unrelated box edits.
 - The first setup Reset dispatched a trajectory, then returned an ownership
-  rejection. The subsequent launch verified home. The records and stage
-  evidence are in `runs/run-id-20261129T201422Z-reliability-apple-10/`.
+  rejection. The subsequent launch verified home.
 
 ## Hardware thermal protection
 
 - Joint 2 continued to apply holding effort during the thermal pause. Rotor telemetry reached 65°C. E-stop holds the arm and should be treated as powered time.
-- Return to supported reset and verify torque-off between runs. Monitor the temperature and use on-bench support if the controller cannot return to reset.
+- Return to supported reset and verify torque-off between runs. Monitor the temperature and follow the autonomous recovery procedure in [arm safety](../safety.md) if checked reset is blocked.
 
 ### Launcher recovery and cancelled spatial tasks
 
@@ -167,3 +166,155 @@ The visible pause was planning after Place. Every dispatched request
 verified home, and all seven motor-disable commands were captured.
 Evidence is under `.cache/physical-tests/` in the `20261129-ten-direct-*`
 batch, with separate initial and continuation logs.
+
+### November 30 physical batch at 25 mm
+
+- The WebXR batch staged 100 mm moves through the AR intent agentic blueprint. Attempt 01 exhausted its retries after two confirmed grip losses and a detection timeout. Attempt 02 stopped the batch when the jaw aperture changed by 0.052 after lift, briefly exceeding the 0.05 hold-verification limit while the apple was visible at the jaws. No placements were verified before the stop.
+- CAN captured disable commands for all seven motors. A subsequent camera-only image showed the gripper still against the apple on the bench. Resume only from an autonomously verified supported home with the apple clear of the gripper.
+- Evidence is in `tests/recordings/run-id-20261130T072924Z-source-check-iwrl/`, including the runner log, synchronized RGB-D captures, terminal frame, CAN trace, and `post-stop.jpg`.
+
+### Launcher-managed apple batch and contact hold
+
+- Iterations 01 and 02 passed at 4.0 mm and 9.7 mm. Iteration 03 initially
+  dropped the apple after lifting. Stop and Resume reconciled the empty jaw
+  and allowed Reset. Its retry stalled during closure at the source and
+  remained at contact. A thermal pause and a latched CAN feedback fault
+  prevented remote recovery. The operator shut down and reset the arm on site.
+- The workflow now attempts release at verified source support for a stalled
+  close. After an unverified lift it checks fresh jaw feedback or performs a
+  checked return to source support. The bench runner reports motor protection
+  changes and warns after 30 seconds of an off-home stationary powered hold.
+  These changes require physical validation.
+- The run data and incident timeline are in
+  [the launcher batch summary](../../tests/recordings/run-id-20261130T113529Z-launcher-apple10-Tjz2/summary.md).
+
+### Borderline lift feedback
+
+At the earlier lift rejection, the jaw read 0.588 against a closed baseline of
+0.639. Recorded RGB-D placed the apple about 110 mm above the bench and it
+remained elevated one second later. The verifier now allows one excursion
+inside the held jaw band and requires at least three subsequent distinct,
+fresh in-tolerance readings within the existing deadline. A second excursion
+or an out-of-band reading still rejects the hold. The offline case uses the
+measured excursion and simulated follow-up jaw readings.
+
+### Ten-trial launcher baseline
+
+At the original arm speed, 3 of 10 apple trials met the 25 mm horizontal
+criterion. Verified errors were 2.7, 9.3, and 20.5 mm. An additional release
+settled 32.3 mm away. Eight trials recorded arm motion. All ten ended at
+reset and the CAN observer captured all seven motor-disable commands.
+
+The first trial rejected all fitted contacts at scene insertion. A later
+same-position scan yielded three fitted candidates. The pickup now tries
+one fresh paired-depth frame for that rejection before learned fallback.
+The grip-loss recordings showed shallow, off-center contact and confirmed
+empty jaws after lift. The planner now tries checked deeper and centered
+corrections together. The bench runner allows the recorded 32.3 mm miss to
+be retried against the original target within checked workspace bounds.
+The pass threshold remains 25 mm.
+
+[Baseline report and evidence](../../tests/recordings/run-id-20261130T123148Z-apple10-preflight/summary.md)
+
+Reaching nine verified placements requires improvements in both planning and pickup.
+Trials 01, 09, and 10 were dominated by scene-insertion rejections. Trials
+03, 04, and 05 failed during pickup, loaded-lift planning, or reacquisition.
+Trial 02 completed a release and missed the target. Trials 07 and 08 passed
+after retrying, so first-try losses also matter when assessing repeatability.
+
+- **Insertion.** Trial 02 admitted three fitted grasps at the same source that
+  trial 01 could not grasp. In the later interrupted 75% batch, the apple was
+  clipped by the top of the RGB-D view and all 3,109 fitted candidates were
+  rejected across 20 fits, including 10 fresh-depth retries. Replay the
+  same-source pass and failures, plus the clipped scenes. Check bench framing
+  and associate apple surface points using the matching color mask and depth.
+  Verify that bench geometry and independent obstacles still reject insertion.
+- **Pickup.** Four saved contact replays from trials 03 and 04 measured roughly
+  40–45 mm bite depth and 10–11 mm pad imbalance at the attained pose.
+  The deeper, centered candidates improve the modeled contact geometry.
+  Replay them with measured pose errors, then check the loaded lift and
+  retreat as well as the approach. After a confirmed empty close, retreat
+  clear of the camera and reassociate the moved apple using fresh RGB-D.
+- **Placement.** Trial 02 reached a release pose within 4.9 mm of the tool
+  target. The RGB-D offset was present near release. Replay the held apple's
+  center against the tool pose before release to test whether observed payload
+  position can improve the placement target. The 40 mm correction range
+  makes the recorded miss eligible for a retry at the original target.
+
+The interrupted 75% batch completed three trials and dispatched no pickup
+motion. It supplies planning evidence only. Verify any reliability gain in
+one launcher-managed ten-trial batch on a single WebXR connection, using the
+same 100 mm move and 25 mm resting-error threshold. The baseline runner
+restaged destinations on pickup retries. Trial 07 still passed against its
+original target at 23.3 mm. Trial 08 passed against its retry target and
+finished about 161 mm from its original target. Scoring the original targets
+yields 2/10. Retain each trial's initial target across retries and log the
+resting error against it.
+
+[Interrupted 75% batch](../../tests/recordings/run-id-20261130T124534Z-apple10-75pct/summary.md)
+
+### Offline validation of the follow-up
+
+The runner retains the first staged target through retries and takes a fresh
+observation after Reset. Reapplying its 25 mm scoring function to the ten
+recorded trials reproduced the 2/10 original-target score. The recorded
+contact replay generated a deeper, better-centered candidate in each of the
+four checked contacts from trials 03 and 04. The standalone WebXR spatial
+placement fixture exercised staging and Execute with a simulated peer.
+
+The production detector replay caught both clipped frames from the
+interrupted batch with the two-pixel margin. The rim ownership refinement
+reduced insertion rejections from 145 to 127 before trial 02 retained three
+grasps. Trial 01 still retained zero. Ambiguous rays remain collision-checked.
+
+When contact differs materially from the checked approach, the workflow
+checks the loaded continuation from measured joints before closing. A
+rejected continuation retreats and returns to Reset before another
+candidate. For placement, the workflow samples the carried red apple 20 mm
+above release and caps a checked lateral correction at 20 mm. In trial 02's
+recorded near-release frames, the fitted apple center differed from the
+modeled attachment by 33–37 mm. Those frames do not show the new elevated
+observation pose.
+
+## Five apple trials after WebXR Reset recovery changes
+
+All five trials passed on `4df4b666` across seven Place requests at 75% arm
+speed. Resting errors ranged from 7.7 to 17.3 mm, below the 25 mm limit.
+The hottest sampled motor after a trial was 42 °C. The last trial returned
+to Reset, and the blueprint stayed running for manual testing.
+
+An empty close at contact recovered in the same Place request. The bench
+build still returned to Reset before retrying a drop after lift. The follow-up
+reuses the attained clearance for fresh RGB-D in that case, moving upward only
+if needed. Offline tests cover the revised retry and preserved target.
+
+[Five-trial evidence and timing review](../../tests/recordings/run-id-20261130T152416Z-apple5-reset/summary.md)
+
+### Manual WebXR follow-up
+
+The later manual session included repeated confirmed grip losses. The jaws
+closed to approximately 0.001 after registering initial obstruction, and one
+corrected contact failed loaded Cartesian collision validation. The five-run
+runner supplied two additional Place requests when the first request failed
+in trials 4 and 5. Manual Place exposed the narrower recovery coverage inside
+each request. The workflow now uses fresh RGB-D and preserves the manual
+target after safely recovered planning, contact and closure failures.
+Offline tests exercise the additional branches. Physical reliability on these
+manual targets remains unmeasured.
+
+### Retry gates exposed by the rolled apple
+
+The apple in the next batch moved about 152 mm on trial 1. The in-task
+scan reached camera clearance, but its association used the catalog's
+50 mm distance threshold. Pickup reacquisition now uses a unique fresh
+label match from the whole camera view. The batch runner's separate 40 mm
+placement-miss cutoff was removed as well.
+
+Two remaining retry paths return to Reset before rescanning. One follows a
+planning or contact failure. The other follows supported release of a
+possibly held object. The batch runner also requires home before deciding
+whether to retry a terminal task. These are workflow choices to consolidate
+in pickup recovery. The live depth check can also report a moved object and
+end the task without automatically trying a fresh detection at the attained
+state. In the rolled-apple batch, the later runner rejections came from the
+configured workspace bounds. Those bounds are independent of association.

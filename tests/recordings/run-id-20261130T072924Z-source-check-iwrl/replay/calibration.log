@@ -1,0 +1,25 @@
+07:31:14.963 [inf][otocol/service/zenohservice.py] Zenoh session opened connect=[] gossip=True listen=['tcp/127.0.0.1:0'] mode=peer multicast_interface=lo
+{
+  "tag_id": 0,
+  "tag_center_from_arm_axis_m": [
+    0.0,
+    -0.06,
+    0.0
+  ],
+  "bench_top_z_m": -0.02,
+  "source_namespace": "dimos",
+  "first_frame_ts": 1796023874.7016966,
+  "last_frame_ts": 1796023877.707754,
+  "pose_dispersion": {
+    "translation_std_max_m": 0.00016450566951374404,
+    "rotation_rms_rad": 0.0009363767598423477
+  },
+  "observations": 19,
+  "mean_reprojection_error_px": 0.24914171193775378,
+  "camera_translation_m": [
+    -0.27706239020685364,
+    -0.22979569267202843,
+    0.5178900848109897
+  ]
+}
+Workspace profile updated; restart the blueprint to load it.

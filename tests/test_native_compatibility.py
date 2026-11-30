@@ -60,7 +60,7 @@ def test_all_samples_survive_native_candidate_capacity():
 
     old = os.environ.get("OPENYAM_WORKSPACE_CONFIG")
     os.environ["OPENYAM_WORKSPACE_CONFIG"] = str(
-        Path("workspace-config/openyam_bench.json").resolve()
+        Path("docs/workspace/openyam_bench.json").resolve()
     )
     try:
         config = load_workspace_config()
@@ -90,7 +90,7 @@ def test_connection_definition_survives_fresh_worker_import(tmp_path):
     from openyam_coordinator_agentic.config import load_workspace_config
     from openyam_coordinator_agentic.openyam_adapter import configured_connection
 
-    config = load_workspace_config(Path("workspace-config/openyam_bench.json"))
+    config = load_workspace_config(Path("docs/workspace/openyam_bench.json"))
     connection = configured_connection(config)
     blueprint = arm_connection(connection)
     atom = blueprint.active_blueprints[0]
@@ -127,4 +127,4 @@ Path(sys.argv[2]).write_text(json.dumps({"kp": connection.robot.buses[0].kp,
     assert restored["kp"] == list(config.arm_control.kp[:6])
     assert restored["kd"] == list(config.arm_control.kd[:6])
     assert restored["gravity"] == str(connection.robot.gravity_model._source_path)
-    assert "workspace-config/gravity-model" in restored["gravity"]
+    assert "docs/workspace/gravity-model" in restored["gravity"]

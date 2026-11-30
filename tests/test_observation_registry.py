@@ -1,5 +1,7 @@
 """Identity is stable while geometry is replaced, never accumulated."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from openyam_coordinator_agentic.observation_registry import ObservationRegistry
@@ -43,6 +45,26 @@ def test_two_detections_cannot_claim_one_identity():
     with pytest.raises(ValueError):
         registry.replace_labels(["cup"], [detection("cup", 0.01), detection("cup", 0.02)])
     assert registry.snapshot() == before
+
+
+def test_dropped_object_refresh_keeps_identity_and_rejects_ambiguity():
+    registry = ObservationRegistry()
+    first = registry.replace_labels(["apple"], [detection("apple", 0)])[0]
+    registry.set_state(first.object_id, "held")
+    held = registry.resolve(first.object_id)
+    revision = registry.revision
+    snapshot = object(), object(), object()
+    moved = detection("apple", .152, SimpleNamespace())
+    assert registry.refresh_pickup(held, revision - 1, [moved], snapshot) is None
+    assert registry.refresh_pickup(
+        held, revision, [moved, detection("apple", -.025)], snapshot,
+    ) is None
+    refreshed = registry.refresh_pickup(held, revision, [moved], snapshot)
+    assert refreshed.object_id == first.object_id == moved[3].object_id
+    assert refreshed.revision == first.revision + 1
+    assert refreshed.center == moved[1]
+    assert refreshed.scene_snapshot == snapshot
+    assert refreshed.state == "observed"
 
 
 def test_catalog_limit_and_release_retirement_are_atomic():

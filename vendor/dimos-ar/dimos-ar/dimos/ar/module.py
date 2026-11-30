@@ -334,6 +334,7 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
                     on_snapshot=self._on_manipulation_snapshot,
                     on_feedback=self._on_launcher_feedback,
                     on_result=self._on_manipulation_result,
+                    on_cancel_confirmed=self._on_manipulation_cancel_confirmed,
                     frames=lambda: self._localization.frames,
                     control_state=lambda: (
                         self._interaction_controller.state.epoch,
@@ -507,6 +508,9 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
             failure = getattr(self, "_build_failure", None)
             raise RuntimeError(f"ARModule build did not complete: {failure}") from failure
         super().start()
+        if self.config.workbench_camera is not None:
+            # Subscribe before the first camera-info sample so the optical edge is buffered.
+            _ = self.tfbuffer
         self._loop.call_soon_threadsafe(self._localization.start)
         self._loop.call_soon_threadsafe(self._start_native_map)
         if self._navigation_service is not None:
@@ -1022,9 +1026,12 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
     def _on_manipulation_request(
         self, request: ManipulationRequest, client_id: str, clock_offset: float
     ) -> None:
-        admitted = self._interaction_controller.handle_manipulation(request, client_id, clock_offset)
-        if admitted and request.action == "cancel":
-            self._retire_spatial_task("stop", client_id, defer_rpc=True)
+        self._interaction_controller.handle_manipulation(request, client_id, clock_offset)
+
+    def _on_manipulation_cancel_confirmed(self, client_id: str) -> None:
+        # Native cancellation retires the motion authority first. Running
+        # workflow retirement in parallel could turn Stop into an E-stop.
+        self._retire_spatial_task("stop", client_id, defer_rpc=True)
 
     async def handle_global_costmap(self, msg: OccupancyGrid) -> None:
         if map_feed := getattr(self, "_navigation_map", None):
@@ -1362,8 +1369,15 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         logger.warning("robot odometry source changed")
 
     async def handle_camera_info(self, msg: CameraInfo) -> None:
-        if self.config.workbench_camera is not None:
-            self._update_workbench_camera_intrinsics(msg)
+        if mount := self.config.workbench_camera:
+            optical = self.tfbuffer.get("camera_link", msg.frame_id, msg.ts, warn=False)
+            optical_pose = None
+            if optical is not None:
+                position, orientation = mount.transform(
+                    optical.translation.to_list(), optical.rotation.to_list()
+                )
+                optical_pose = {"position": position, "orientation": orientation}
+            self._update_workbench_camera_intrinsics(msg, optical_pose)
         if self._profile.T_base_camera_optical is None:
             return
         self._robot_observations.set_camera_info(msg)

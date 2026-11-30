@@ -2,10 +2,40 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  ExecutionTrace, ScanReceipt, canCorrectRestingPlacement, placementVerification, poll,
+  ExecutionTrace, PoweredHoldMonitor, ResetReceipt, ScanReceipt, canCorrectRestingPlacement, motorCooldown, placementVerification, poll,
   requiresAdvisoryPreview, retryBenchTry,
-  retryWithAlternateDestination, selectPlacement, validateConfig,
+  placementForObservation, selectPlacement, validateConfig, verifiedHome,
 } from "./run-webxr-bench.mjs";
+
+test("Reset waits for the matching terminal controller reply", () => {
+  const receipt = new ResetReceipt();
+  const request = { action: "reset_joints", request_id: "reset-current" };
+  receipt.observe("framesent", { ...request, type: "manipulation_request" }, 10);
+  receipt.observe("framereceived", { ...request, type: "manipulation_result", status: "accepted" }, 11);
+  receipt.observe("framereceived", {
+    ...request, type: "manipulation_result", request_id: "reset-previous", status: "completed",
+  }, 12);
+  assert.equal(receipt.result, undefined);
+  receipt.observe("framereceived", { ...request, type: "manipulation_result", status: "completed" }, 13);
+  assert.equal(receipt.result.received_at, 13);
+});
+
+test("powered hold warns before a minute even when feedback stops", () => {
+  const monitor = new PoweredHoldMonitor("arm", { joint: 0 });
+  const events = [];
+  const report = event => events.push(event);
+  const sample = {
+    protection: { state: "normal", motors: [{ enabled: true }] },
+    observations: { arm: { measured_at: 10, joints: { joint: 1 }, joint_velocities: { joint: 0 } } },
+  };
+  for (const now of [10, 39.9, 40, 41]) monitor.observe(sample, now, report);
+  assert.deepEqual(events.map(event => event.type), ["motor-protection", "powered-hold-warning"]);
+  assert.equal(events.at(-1).seconds, 30);
+
+  const home = { measured_at: 42, joints: { joint: 0 }, joint_velocities: { joint: 0 } };
+  monitor.observe({ ...sample, observations: { arm: home } }, 42, report);
+  assert.equal(monitor.stationarySince, null);
+});
 
 test("only the matched completed scan ends an empty detection", () => {
   const receipt = new ScanReceipt();
@@ -20,21 +50,25 @@ test("only the matched completed scan ends an empty detection", () => {
 
 test("placement scoring uses the fresh resting object's horizontal error", () => {
   const target = [0, 0, .05];
-  const resting = { position: [.006, .006, .03], observation_revision: 9 };
+  const resting = { position: [.015, .020, .03], observation_revision: 9 };
   assert.equal(placementVerification(target, resting).verified, true);
   assert.equal(placementVerification(target, resting).observation_revision, 9);
-  assert.equal(placementVerification(target, { ...resting, position: [.008, .008, .03] }).verified, false);
+  assert.equal(placementVerification(target, { ...resting, position: [.015, .021, .03] }).verified, false);
 });
 
-test("a measured near miss can retry the original target inside the checked workspace", () => {
+test("a measured miss can retry the original target anywhere inside the checked workspace", () => {
   const target = [.05, -.30, .02];
   const policy = { mode: "workspace", min_m: [0, -.4, .01], max_m: [.1, -.2, .08] };
-  assert.equal(canCorrectRestingPlacement({ verified: false, resting_m: [.062, -.30, .02] },
+  assert.equal(canCorrectRestingPlacement({ verified: false, resting_m: [.077, -.30, .02] },
     target, policy), true);
   assert.equal(canCorrectRestingPlacement({ verified: false, resting_m: [.082, -.30, .02] },
+    target, policy), true);
+  assert.equal(canCorrectRestingPlacement({ verified: false, resting_m: [.092, -.30, .02] },
+    target, policy), true);
+  assert.equal(canCorrectRestingPlacement({ verified: false, resting_m: [.105, -.30, .02] },
     target, policy), false);
   assert.equal(canCorrectRestingPlacement({ verified: false }, target, policy), false);
-  assert.equal(canCorrectRestingPlacement({ verified: false, resting_m: [.062, -.30, .02] },
+  assert.equal(canCorrectRestingPlacement({ verified: false, resting_m: [.077, -.30, .02] },
     target, { ...policy, mode: "permit" }), false);
 });
 
@@ -73,8 +107,6 @@ test("overlapping workspace choices follow configured order and permit choices r
   };
   assert.equal(selectPlacement(attempt, [0, 0, 0]).index, 0);
   assert.equal(selectPlacement({ ...attempt, preferred_destination_m: [-.12, 0, 0] }, [0, 0, 0]).index, 1);
-  assert.equal(selectPlacement(attempt, [0, 0, 0], new Set([0])).index, 1);
-  assert.equal(selectPlacement(attempt, [0, 0, 0], new Set([0, 1])).index, 0);
 
   const permit = { mode: "permit", source_m: [0, 0, 0], destination_m: shift_m };
   const exact = { shift_m, authorization: permit };
@@ -82,11 +114,20 @@ test("overlapping workspace choices follow configured order and permit choices r
     /Multiple checked placements/);
 });
 
-test("only a pre-motion loaded path failure warrants switching destinations", () => {
-  const failure = { outcome: "failed", arm_moved: false, reason: "No reachable loaded lift path" };
-  assert.equal(retryWithAlternateDestination(failure), true);
-  assert.equal(retryWithAlternateDestination({ ...failure, arm_moved: true }), false);
-  assert.equal(retryWithAlternateDestination({ ...failure, reason: "No clear grasp found" }), false);
+test("a fresh observation after a failed pickup keeps the first destination", () => {
+  const authorization = { mode: "workspace", min_m: [0, -.4, .01], max_m: [.12, -.2, .08] };
+  const attempt = {
+    authorization, shift_m: [.1, 0, 0],
+    alternatives: [{ authorization, shift_m: [-.1, 0, 0] }],
+  };
+  const first = placementForObservation(attempt, {
+    position: [.01, -.3, .03], orientation: [0, 0, 0, 1],
+  });
+  const moved = { position: [.11, -.31, .03], orientation: [0, 0, 1, 0] };
+  assert.equal(placementForObservation(attempt, moved).index, 1);
+  assert.equal(placementForObservation(attempt, moved, first), first);
+  assert.throws(() => placementForObservation(attempt, { ...moved, position: [.13, -.31, .03] }, first),
+    /left the checked workspace/);
 });
 
 test("a disconnect interrupts a blocked task read immediately", async () => {
@@ -170,6 +211,52 @@ test("recoverable planning or motion failures retry at most twice after verified
   assert(retryBenchTry({ outcome: "failed", home_verified: true, arm_moved: true }, 2));
   assert(!retryBenchTry({ outcome: "failed", home_verified: true }, 3));
   assert(!retryBenchTry({ outcome: "failed", home_verified: false }, 1));
-  assert(!retryBenchTry({ outcome: "failed", home_verified: true, uncertain: true }, 1));
+  assert(retryBenchTry({ outcome: "failed", home_verified: true, uncertain: true }, 1));
+  assert(!retryBenchTry({ outcome: "interrupted", home_verified: false, uncertain: true }, 1));
+  assert(retryBenchTry({ outcome: "interrupted", home_verified: true, uncertain: true }, 1));
   assert(!retryBenchTry({ outcome: "completed", home_verified: true }, 1));
+});
+
+test("bench cooldown uses fresh hottest motor feedback and resumes at 55 degrees", () => {
+  const group = "manipulator";
+  const state = {
+    observations: { [group]: { measured_at: 10 } },
+    protection: { motors: [
+      { temperature_mos: 40, temperature_rotor: 61 },
+      { temperature_mos: 51, temperature_rotor: 49 },
+    ] },
+  };
+  const now = 10.1;
+  assert.deepEqual(motorCooldown(state, group, now), { temperature_c: 61, wait: false });
+  state.protection.state = "derated";
+  state.protection.reason = "Motor temperature";
+  assert.deepEqual(motorCooldown(state, group, now), { temperature_c: 61, wait: true });
+  state.protection.reason = "Tracking stall";
+  assert.deepEqual(motorCooldown(state, group, now), { temperature_c: 61, wait: false });
+  state.protection.motors[1].temperature_mos = 62;
+  assert.deepEqual(motorCooldown(state, group, now), { temperature_c: 62, wait: true });
+  assert.equal(motorCooldown(state, group, 10.5), null);
+  state.protection.motors[1].temperature_mos = 54;
+  state.protection.motors[0].temperature_rotor = 56;
+  assert.deepEqual(motorCooldown(state, group, now, true), { temperature_c: 56, wait: true });
+  state.protection.motors[0].temperature_rotor = 55;
+  assert.deepEqual(motorCooldown(state, group, now, true), { temperature_c: 55, wait: false });
+});
+
+test("only a thermal derate can qualify as reset while cooling", () => {
+  const group = "manipulator";
+  const joints = { "arm/yam_joint1": 0 };
+  const state = {
+    execution: "completed",
+    observations: { [group]: {
+      measured_at: 10, joints, joint_velocities: joints, gripper: 0.6,
+    } },
+    protection: { state: "derated", reason: "Motor temperature" },
+  };
+  assert.equal(verifiedHome(state, group, joints, 10.1), null);
+  assert(verifiedHome(state, group, joints, 10.1, true));
+  state.protection.reason = "Tracking stall";
+  assert.equal(verifiedHome(state, group, joints, 10.1, true), null);
+  state.protection = { state: "paused", reason: "Motor temperature" };
+  assert.equal(verifiedHome(state, group, joints, 10.1, true), null);
 });

@@ -1597,7 +1597,8 @@ Environment-depth data remains host-local.
 `manipulation_request` adds `reset_joints` and `prepare_shutdown`, both using the
 existing `request_id`, `group_id`, and optional `speed_scale` in (0, 1].
 Reset defaults to 0.5; shutdown parking defaults to 0.2. They plan a collision-checked joint-zero arm move, preserving the gripper,
-and reply only after fresh joint feedback confirms zero within the configured joint tolerance (0.02 radians by default, 0.05 for OpenYAM) for
+including any attached payload in collision planning. A held or uncertain payload does not block Reset.
+Both operations reply only after fresh joint feedback confirms zero within the configured joint tolerance (0.02 radians by default, 0.05 for OpenYAM) for
 0.5 seconds, or report failure. They never clear emergency stop. Shutdown parking
 is capped at 20% and a 55-second operation budget inside the supervisor’s
 60-second response deadline; the launcher then proceeds with shutdown even
@@ -1873,6 +1874,10 @@ current bulk epoch. New bulk kinds `spatial_objects` (`objects`) and
 Catalogs contain at most 256 unique descriptors. Cloud snapshots contain at most
 4,000 presentation samples, each tagged with its `object_id`, shared-map metric
 XYZ `position`, and bench-relative `height_m`.
+An observed descriptor may include `display_bottom_extension_m`, a nonnegative
+length that extends its displayed box along local negative Z. The observation
+and placement poses stay anchored at the measured box center, so the displayed
+destination carries the same local center offset as the observed box.
 
 When a workbench scanner is connected, `hello.server_features` includes
 `spatial_scan`. A client declaring `spatial_objects` can send
@@ -1885,8 +1890,10 @@ When configured, the hello includes `workbench_camera` with `position` and a
 unit XYZW `orientation`. This pose is the fixed camera link in the robot's
 base frame, available before scanning.
 The companion `workbench_camera_view` message sends the live aligned
-`camera_intrinsics` (`width`, `height`, `fx`, `fy`, `cx`, `cy`). After a scan
-it also sends `camera_optical_pose`, `bench_top_z_m`, and a separate `depth_ref`
+`camera_intrinsics` (`width`, `height`, `fx`, `fy`, `cx`, `cy`) and
+the camera's optical pose `camera_optical_pose` in the robot base frame when
+the camera transform is available. After a scan it also sends
+`bench_top_z_m` and a separate `depth_ref`
 for a `camera_depth` bulk asset (`points`). The asset contains up to 2,048 metric
 XYZ presentation samples in the robot base frame. Both clouds are separate from
 grasp input.
@@ -1959,8 +1966,9 @@ admitted segment binds `preview_id`, `plan_id`, `operation_id`, `task_id`,
 `model_signature`, `bulk_epoch`, and `trajectory_ref`. Native motion revalidates and
 admits the exact plan before the server publishes this preview. It can proceed
 without a client rendering the preview or acknowledging receipt. `duration_s`
-is the natural duration of the admitted trajectory. Animate at 0.5× and hold the
-endpoint if the animation finishes first. Measured arrival retires the ghost
+is the natural duration of the admitted trajectory. Animate at 1.25× and hold
+the endpoint if the animation finishes first. The executing preview owns
+the visible arm hologram in both arm selection modes. Measured arrival retires the ghost
 immediately, even if playback is still running. The
 optional `spatial_task.arrived_operation_id` reports that measured arrival even
 if the arm-state stream coalesces its terminal sample. The admitted preview is

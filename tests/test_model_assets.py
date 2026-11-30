@@ -23,7 +23,7 @@ def load(name):
 
 assets = load("model_assets")
 roles = load("model_roles")
-MODEL = ROOT / "workspace-config/yam_collision.urdf"
+MODEL = ROOT / "docs/workspace/yam_collision.urdf"
 
 
 def test_authored_assets_are_portable_and_preserve_distal_extension():
@@ -89,8 +89,8 @@ def test_selected_model_limits_and_names_bind_ghost_signature(tmp_path):
 
 
 def test_gravity_model_preserves_every_joint_and_mass_element():
-    source = ET.parse(ROOT / "workspace-config/gravity-model/source.urdf").getroot()
-    mass = ET.parse(ROOT / "workspace-config/gravity-model/mass-model.urdf").getroot()
+    source = ET.parse(ROOT / "docs/workspace/gravity-model/source.urdf").getroot()
+    mass = ET.parse(ROOT / "docs/workspace/gravity-model/mass-model.urdf").getroot()
     for link in source.findall("link"):
         for child in list(link):
             if child.tag in {"visual", "collision"}:

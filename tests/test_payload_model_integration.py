@@ -61,7 +61,7 @@ def test_committed_sweep_split_preserves_exact_geometry_and_identity_mounts():
     from dimos.ar.manipulation.payload import split_finger_sweeps
     from openyam_coordinator_agentic.collision_model import model_config
 
-    path = Path(__file__).resolve().parents[1] / "workspace-config/yam_collision.urdf"
+    path = Path(__file__).resolve().parents[1] / "docs/workspace/yam_collision.urdf"
     config = model_config(path)
     before = ET.fromstring(config.model.load().xml)
     split, contacts = split_finger_sweeps(config)

@@ -22,14 +22,31 @@ from openyam_coordinator_agentic.grasp_quality import (
     GraspQualityConfig,
     GraspQualityFilter,
     _closing_span_bounds,
+    carried_apple_center,
     fit_apple_shell,
 )
 from openyam_coordinator_agentic.gripper_geometry import GripperGeometry
 from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModule
 
 
+def test_carried_apple_center_fits_visible_shell_and_rejects_flat_patch():
+    expected = (.04, -.30, .06)
+    center = np.array([.039, -.336, .058])
+    phi, theta = np.meshgrid(np.linspace(0.20, 1.40, 20), np.linspace(0, 2 * np.pi, 25))
+    surface = np.column_stack((
+        (np.sin(phi) * np.cos(theta)).ravel(),
+        (np.sin(phi) * np.sin(theta)).ravel(),
+        np.cos(phi).ravel(),
+    ))
+    points = center + .035 * surface
+    measured = carried_apple_center(points, expected, .07)
+    np.testing.assert_allclose(measured, center, atol=.001)
+    points[:, 2] = .06
+    assert carried_apple_center(points, expected, .07) is None
+
+
 def test_apple_geometry_seed_keeps_measured_clearance_checks(monkeypatch):
-    workspace = Path(__file__).resolve().parents[1] / "workspace-config"
+    workspace = Path(__file__).resolve().parents[1] / "docs/workspace"
     profile = json.loads((workspace / "openyam_bench.json").read_text())
     geometry = GripperGeometry(workspace / "yam_collision.urdf")
     quality = GraspQualityFilter(
@@ -94,7 +111,7 @@ def test_apple_geometry_seed_keeps_measured_clearance_checks(monkeypatch):
 
 
 def test_apple_contact_correction_rebalances_jaws_with_a_checked_short_path(monkeypatch):
-    workspace = Path(__file__).resolve().parents[1] / "workspace-config"
+    workspace = Path(__file__).resolve().parents[1] / "docs/workspace"
     profile = json.loads((workspace / "openyam_bench.json").read_text())
     geometry = GripperGeometry(workspace / "yam_collision.urdf")
     quality = GraspQualityFilter(
@@ -121,9 +138,12 @@ def test_apple_contact_correction_rebalances_jaws_with_a_checked_short_path(monk
     options = dict(support_z=-0.02, raw_score=0.8, historical_fallback=True, requested=requested)
     usable, initial_depth, initial_balance = quality.apple_bite(attained, fitted)
     assert not usable and initial_balance is not None and initial_balance > 0.009
+    assert APPLE_PREFERRED_BITE_DEPTH_M < initial_depth <= 0.046
 
     corrections = quality.apple_contact_corrections(attained, fitted, cloud, scene, **options)
     assert 0 < len(corrections) <= 3
+    assert quality.apple_bite(corrections[0], fitted)[1] <= APPLE_PREFERRED_BITE_DEPTH_M
+    assert (corrections[0][:3, 3] - attained[:3, 3]) @ attained[:3, 2] < 0
     for pose in corrections:
         valid, depth, balance = quality.apple_bite(pose, fitted)
         assert valid and depth <= 0.046 and balance is not None and balance < initial_balance
@@ -131,7 +151,6 @@ def test_apple_contact_correction_rebalances_jaws_with_a_checked_short_path(monk
         assert 0 < np.linalg.norm(shift) <= 0.014
         assert shift @ attained[:3, 1] > 0
 
-    assert initial_depth <= 0.046
     obstruction = geometry.obstruction
 
     def block_depth_change(pose, *args, **kwargs):
@@ -408,7 +427,7 @@ def test_grasp_ranking_prefers_clearance_without_rejecting_a_valid_pose():
 
 
 def test_pickup_rechecks_a_shallower_pose_against_the_measured_gripper_and_scene():
-    workspace = Path(__file__).parents[1] / "workspace-config"
+    workspace = Path(__file__).parents[1] / "docs/workspace"
     bench = json.loads((workspace / "openyam_bench.json").read_text())
     geometry = GripperGeometry(workspace / "yam_collision.urdf")
     checker = GraspQualityFilter(
@@ -445,7 +464,7 @@ def test_pickup_rechecks_a_shallower_pose_against_the_measured_gripper_and_scene
 
 
 def test_capture_uses_manufacturer_fingertips_and_keeps_the_extended_collision_sweep():
-    workspace = Path(__file__).parents[1] / "workspace-config"
+    workspace = Path(__file__).parents[1] / "docs/workspace"
     bench = json.loads((workspace / "openyam_bench.json").read_text())
     geometry = GripperGeometry(workspace / "yam_collision.urdf")
     gripper, transform = bench["gripper"], bench["grasp_frame_to_tcp"]
@@ -485,7 +504,7 @@ def test_capture_uses_manufacturer_fingertips_and_keeps_the_extended_collision_s
 
 
 def test_stationary_close_checks_full_finger_stroke_and_real_scene_rays():
-    workspace = Path(__file__).parents[1] / "workspace-config"
+    workspace = Path(__file__).parents[1] / "docs/workspace"
     geometry = GripperGeometry(workspace / "yam_collision.urdf")
     assert len(geometry._stationary_parts) == 7
     assert geometry._stationary_vertices[:, 2].min() == pytest.approx(-0.0268425)

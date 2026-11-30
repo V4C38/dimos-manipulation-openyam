@@ -193,8 +193,12 @@ def prepare_ar_model_asset(path: Path, model_xml: str) -> dict:
         _write_asset(glb, payload)
         _write_asset(metadata, (json.dumps(record, indent=2) + "\n").encode())
     # The Vite public directory is also copied verbatim into production builds.
-    public = path.parent.parent / "vendor/dimos-ar/clients/webxr/public/models"
-    if not public.is_dir():
+    public_subdir = Path("vendor/dimos-ar/clients/webxr/public/models")
+    public = next(
+        (parent / public_subdir for parent in path.parents if (parent / public_subdir).is_dir()),
+        None,
+    )
+    if public is None:
         raise ValueError("Vendored WebXR public model directory is missing")
     served = public / glb.name
     if not served.is_file() or sha256(served) != record["glb_sha256"]:

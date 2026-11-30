@@ -20,6 +20,7 @@ from dimos.msgs.geometry_msgs.Quaternion import Quaternion
 from dimos.msgs.geometry_msgs.Vector3 import Vector3
 from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.utils.logging_config import setup_logger
+from openyam_coordinator_agentic.grasp_quality import pose_matrix
 
 logger = setup_logger()
 
@@ -62,6 +63,7 @@ class PlacementPath:
     box_size: tuple[float, float, float]
     tcp_from_object: np.ndarray
     attachment_revision: int | None = None
+    starts_at_contact: bool = False
 
 
 def released_box(object_id: str, size: tuple[float, float, float], frame: str,
@@ -150,9 +152,15 @@ def preview_placement_path(
             else:
                 if payload is not None:
                     raise ValueError("Finish the held-object task before previewing a pickup")
-                assert candidate.pregrasp and candidate.grasp and candidate.lift
-                plan_leg("pregrasp", candidate.pregrasp)
-                plan_leg("grasp", candidate.grasp, cartesian=True)
+                assert candidate.grasp and candidate.lift
+                if candidate.starts_at_contact:
+                    # The measured start replaces the already completed approach
+                    # and insertion. Keep stage indices aligned with pickup.
+                    completed_legs = 2
+                else:
+                    assert candidate.pregrasp is not None
+                    plan_leg("pregrasp", candidate.pregrasp)
+                    plan_leg("grasp", candidate.grasp, cartesian=True)
                 carried = PayloadBox(
                     candidate.object_id, 1, tip, candidate.box_size,
                     tuple(transform[:3, 3]),
@@ -166,12 +174,9 @@ def preview_placement_path(
                     plan_leg("preplace", candidate.preplace, snapshot=carried_scene, model=carried_model)
                     plan_leg("place", candidate.place, cartesian=True, snapshot=carried_scene, model=carried_model)
             if candidate.preplace is not None and candidate.place is not None:
-                world_from_tcp = np.eye(4)
-                world_from_tcp[:3, 3] = candidate.place.position.to_list()
-                world_from_tcp[:3, :3] = candidate.place.orientation.to_rotation_matrix()
                 placed = released_box(
                     candidate.object_id, candidate.box_size, candidate.place.frame_id,
-                    world_from_tcp @ transform,
+                    pose_matrix(candidate.place) @ transform,
                 )
                 unloaded_scene = pickle.dumps(([*obstacles, placed], None), protocol=5)
                 if split_model is base_model and contacts:

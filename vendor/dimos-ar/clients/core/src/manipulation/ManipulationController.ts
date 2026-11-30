@@ -673,10 +673,14 @@ export class ManipulationInteraction {
   private deferredNative: { action: ManipulationAction; payload: Parameters<typeof encodeManipulation>[3] } | null = null;
   private transientAuthority = false;
   private lastDenial = 0;
+  private resumeReset: { stopId: string; epoch: string; group: string; deadline: number } | null = null;
   private hasPending(...actions: ManipulationAction[]): boolean {
     return !!this.deferredNative && actions.includes(this.deferredNative.action) || this.requests.has(...actions);
   }
   snapshot(): ManipulationSnapshot {
+    return this.intent(this.resumeReset !== null);
+  }
+  private intent(waitingForResumeReset: boolean): ManipulationSnapshot {
     const view = this.session.view(), state = view.manipulation, safety = view.state?.safety;
     const offset = !this.followingAtTarget && targetIsOffset(
       this.target,
@@ -700,7 +704,9 @@ export class ManipulationInteraction {
     const sharedDraft = !!this.target && shared.rawTarget?.phase === "draft" &&
       shared.rawTarget.revision !== this.draft.view.discardedSharedRevision && !this.followingTail;
     const held = this.session.spatial?.heldObject;
-    const blocked = !!held || shared.blocked && !shared.canTakeover && !shared.takeoverPending;
+    const sharedBlocked = shared.blocked && !shared.canTakeover && !shared.takeoverPending;
+    const available = this.available && this.feedbackAvailable && !sharedBlocked;
+    const blocked = !!held || sharedBlocked;
     const authorityKind = shared.authority?.kind;
     const spatialActivity = this.session.spatial?.activity;
     let blockedReason: string | undefined;
@@ -721,7 +727,8 @@ export class ManipulationInteraction {
     }
     return Object.freeze({ blocked, sharedDraft, ...deriveManipulationSnapshot({
       readOnly: this.readOnly,
-      available: this.available && this.feedbackAvailable && !blocked,
+      available,
+      payloadHeld: !!held,
       fresh,
       selected: this.selected,
       targetOffset: offset,
@@ -737,7 +744,10 @@ export class ManipulationInteraction {
       stopConfirmed: safety ? safety.can_resume : state?.stop_confirmed === true && state?.protection?.state !== "fault" && (state?.protection?.state !== "paused" || state.protection.resumable === true),
       resumeRequestAvailable: safety?.stopped && view.capabilities?.estop
         ? view.connection === "ready" && view.capabilities.estop.available : undefined,
-      pendingControl: this.hasPending("cancel", "resume", "gripper"),
+      resetAfterResumeAvailable: !!this.groupId && !!safety?.stop_id && safety.can_resume &&
+        view.connection === "ready" && view.capabilities?.estop?.available === true &&
+        !!this.session.collaboration.raw()?.epoch,
+      pendingControl: waitingForResumeReset || this.hasPending("cancel", "resume", "gripper"),
       following: this.following,
       followingSettled: this.followingAtTarget,
       rejection: this.rejection !== null,
@@ -767,10 +777,42 @@ export class ManipulationInteraction {
     this.execution.cancelAutomaticExecution();
   }
   resetJoints(): void {
-    if (!this.snapshot().canReset) return;
+    const intent = this.snapshot();
+    if (!intent.canReset) return;
+    const safety = this.session.view().state?.safety;
+    const epoch = this.session.collaboration.raw()?.epoch;
+    if (intent.stopped && safety?.stop_id && epoch && this.groupId) {
+      this.resumeReset = { stopId: safety.stop_id, epoch, group: this.groupId, deadline: this.now() + 20 };
+      this.status = "Resuming for Reset";
+      try {
+        this.resume();
+      } catch {
+        this.resumeReset = null;
+        this.status = "Resume request failed";
+      }
+      return;
+    }
+    this.dispatchReset();
+  }
+
+  private dispatchReset(): void {
     this.discard("reset requested");
     this.status = "Returning to zero";
     this.send("reset_joints", { speed_scale: this.speedScale });
+  }
+
+  private continueResetAfterResume(stopped: boolean): void {
+    const pending = this.resumeReset;
+    if (!pending) return;
+    const safety = this.session.view().state?.safety;
+    if (this.now() >= pending.deadline || pending.epoch !== this.session.collaboration.raw()?.epoch ||
+        pending.group !== this.groupId || !safety ||
+        (safety.stopped && safety.stop_id !== pending.stopId)) {
+      this.resumeReset = null;
+      this.status = "Reset waiting for Resume";
+      return;
+    }
+    if (!stopped && this.intent(false).canReset) this.dispatchReset();
   }
 
   constructor(
@@ -979,8 +1021,9 @@ export class ManipulationInteraction {
     }
     if (this.follow.view.gesture === "following" && !this.follow.view.token && this.feedbackFresh && !view.state?.safety?.stopped && !view.manipulation?.stopped && !this.hasPending("acquire", "release")) this.send("acquire");
     const stopped = view.state?.safety?.stopped === true || view.manipulation?.stopped === true;
-    if (stopped && !this.stoppedBefore) this.discard("server stopped");
+    if (stopped && !this.stoppedBefore && !this.resumeReset) this.discard("server stopped");
     this.stoppedBefore = stopped;
+    this.continueResetAfterResume(stopped);
     for (const request of this.requests.expired()) {
       if (request.action === "release") {
         this.follow.stopGesture();
@@ -1194,6 +1237,7 @@ export class ManipulationInteraction {
   }
   /** Retire local intent immediately; emergency stop itself uses the session command. */
   discard(reason = "intent discarded"): void {
+    this.resumeReset = null;
     this.draft.suppressShared(this.session.collaboration.snapshot("manipulation", this.groupId ?? undefined).rawTarget?.revision ?? null);
     this.follow.clearFeedback();
     this.interrupt(reason);
@@ -1238,6 +1282,7 @@ export class ManipulationInteraction {
     this.send("gripper", { value });
   }
   reset(): void {
+    this.resumeReset = null;
     if (this.reconcilingTarget) this.session.collaboration.cancel(["manipulation_planning"]);
     this.reconcilingTarget = false;
     this.follow.reset();

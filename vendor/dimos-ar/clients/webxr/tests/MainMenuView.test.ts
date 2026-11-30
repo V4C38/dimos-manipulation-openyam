@@ -396,7 +396,7 @@ it("separates tab layers and text depth without competing internal depth-buffer 
   }
   const plate = view.panel.getObjectByName("Menu background") as THREE.Mesh;
   expect((plate.material as THREE.Material).depthWrite).toBe(true);
-  const successRing = (view as unknown as { pageViews: { success: { successRing: THREE.Mesh } } }).pageViews.success.successRing;
+  const successRing = view.panel.getObjectByName("Success ring")!;
   expect(successRing.renderOrder).toBeGreaterThan(plate.renderOrder);
   view.dispose();
 });

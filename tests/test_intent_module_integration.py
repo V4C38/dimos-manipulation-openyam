@@ -140,8 +140,21 @@ def test_heartbeat_retires_the_task_and_releases_agent_slot(intent_module, expir
     module._task_agent.ar_agent_release_task.assert_called_once_with(task_id)
 
 
+def test_late_grip_evidence_does_not_reopen_a_cancelled_native_task(intent_module):
+    module, _ = intent_module
+    task_id = module.ar_spatial_admit(*_admission())["task_id"]
+    intent = module.ledger.resolve(task_id)
+    module.ar_spatial_stop("stop", "xr-a")
+
+    module.ar_record_held_object(task_id, HeldObject.after_closure(intent, np.eye(4), 1))
+
+    progress = module.ledger.snapshot()[0]
+    assert progress.outcome == "cancelled" and not progress.uncertain
+    assert module.ar_spatial_snapshot()["held_object"]["state"] == "uncertain"
+
+
 @pytest.mark.parametrize(("held", "empty"), [(False, False), (True, False), (True, True)])
-def test_confirmed_native_resume_reconciles_only_verified_uncertainty(intent_module, held, empty):
+def test_confirmed_native_resume_resolves_motion_independently_of_payload(intent_module, held, empty):
     module, _ = intent_module
     staged, admission = _admission()
     task_id = module.ar_spatial_admit(staged, admission)["task_id"]
@@ -154,7 +167,7 @@ def test_confirmed_native_resume_reconciles_only_verified_uncertainty(intent_mod
 
     module.ar_spatial_resolve_stopped_motion()
 
-    assert module.ledger.snapshot()[0].uncertain is (held and not empty)
+    assert not module.ledger.snapshot()[0].uncertain
     if held and not empty:
         assert module._held is not None
     else:
@@ -176,7 +189,7 @@ def test_resume_revisits_uncertain_payload_when_fresh_empty_feedback_arrives(int
     module.ar_spatial_resolve_stopped_motion()
 
     deadline = time.monotonic() + 1
-    while module.ledger.snapshot()[0].uncertain and time.monotonic() < deadline:
+    while module._held is not None and time.monotonic() < deadline:
         time.sleep(.01)
     assert not module.ledger.snapshot()[0].uncertain and module._held is None
     assert module._task_runtime.ar_reconcile_empty_payload.call_count == 2

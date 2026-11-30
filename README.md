@@ -2,31 +2,37 @@
 
 External dimOS package for fixed-camera RGB-D perception, checked GraspGenX pick/place,
 and exact-pose AR manipulation. Personal calibration and authored collision assets live
-in `workspace-config/`. The updatable AR fork lives in `vendor/dimos-ar/`.
+in `docs/workspace/`. The updatable AR fork lives in `vendor/dimos-ar/`.
 
-## Blueprints
+## Blueprint
 
-| Name | Function |
-| --- | --- |
-| `openyam-coordinator-agentic.openyam-ar-bench-scan` | Live WebXR bench scanning with the camera and the arm powered off |
-| `openyam-coordinator-agentic.openyam-planner-coordinator-agent` | Native OpenYAM checked planner and agent |
-| `openyam-coordinator-agentic.openyam-grasp-graspgenx-agent` | Fixed camera, GraspGenX pick/place and agent |
-| `openyam-coordinator-agentic.openyam-ar-intent-agentic` | Task-bound AR manipulation and exact-pose placement |
+`openyam-coordinator-agentic.openyam-ar-intent-agentic` provides task-bound AR
+manipulation, exact-pose placement, and workbench scanning.
 
-Hardware starts only on explicit request. The existing `$run-grasp-blueprint` skill
-starts the non-AR grasp blueprint on the Ubuntu bench. Do not run hardware-backed
-blueprints as a development check.
+## Setup
 
-## Development and ownership
+Run `bash tools/setup-integration.sh` with Python 3.12 and Node 22. The setup
+uses the pinned dimOS revision and local AR fork. GraspGenX uses its separate
+locked Ubuntu GPU environment. Ubuntu RealSense startup requires Nix with
+flake support.
 
-Use the isolated Python 3.12 integration environment and Node 22 for the AR fork.
-See [integration setup and upstream updates](integration/README.md) for reproducible
-installation, LFS hydration, launcher commands and validation gates.
-Use `uv` for Python dependency tooling. The adjacent `../dimos` installation and the
-original `../spectacles-dimensional-os` checkout are read-only dependencies. Both the
-Mac development checkout and Ubuntu deployment checkout are authorized; changes
-belong in this package. Preserve the separately locked Ubuntu GPU environment for
-GraspGenX; Mac development must not substitute CPU inference.
+For a cold clone, skip Git LFS smudging, configure `ar-upstream` using the
+repository in `integration/ar-upstream.json`, fetch its recorded commit and
+run `python3 tools/ar_upstream.py hydrate`. The same tool provides `status`
+and `update --revision <full-sha>`. Run `bash tools/run-integration-ci.sh all`
+for the integration gate. See [dimOS AR](docs/dimos-ar.md) for fork ownership and updates.
+
+Start the browser launcher from the repository root:
+
+```bash
+export OPENYAM_WORKSPACE_CONFIG="$PWD/docs/workspace/openyam_bench.json"
+export DIMOS_PYTHON="$PWD/.venv-integration/bin/python"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-$PWD/.cache/data}"
+bash vendor/dimos-ar/launcher/scripts/start-launcher.sh
+```
+
+Read the [bench setup](docs/workspace/bench.md), [physical test procedure](docs/physical-tests.md),
+[simulated test procedure](docs/simulated-tests.md), and [arm safety guide](docs/safety.md).
 
 `OPENYAM_WORKSPACE_CONFIG` selects the measured bench profile. The planning model,
 hardware model and gravity model have separate roles. The calibrated 120 mm TCP
@@ -35,31 +41,18 @@ explicit operation, never a startup side effect.
 
 ## AR behavior
 
-### Scan with the arm powered off
+### Bench camera and startup
 
-After integration setup, run the camera-only blueprint from the repository root:
+Use the [physical test procedure](docs/physical-tests.md) to capture and
+calibrate the bench with the arm powered off. Start the intent blueprint in
+the browser launcher using the bench CAN source. Live startup enables the
+arm. Open the launcher-provided WebXR address and localize against the bench
+AprilTag. **Detect Objects** scans the workbench. Hover an observed box to
+view its point cloud or the **Realsense d435i** marker to view depth.
 
-```bash
-export OPENYAM_WORKSPACE_CONFIG="$PWD/workspace-config/openyam_bench.json"
-bash tools/start-ar.sh run openyam-coordinator-agentic.openyam-ar-bench-scan
-```
-
-In a second terminal with Node 22 selected, start the WebXR service:
-
-```bash
-nvm use 22
-cd vendor/dimos-ar/clients/webxr
-npm ci
-npm run dev -- --host 0.0.0.0
-```
-
-Open the HTTPS LAN address printed by Vite on Quest and localize against the
-bench AprilTag. Choose **Detect Objects** to scan across the detector's vocabulary
-without typing a label, or **Clear** to remove the detected boxes. Hover a box to
-view its point cloud. The **Realsense d435i** marker shows depth when hovered and
-keeps the overlay visible while selected. The camera-only blueprint needs no CAN
-connection or LLM
-API key. Stop it before starting a blueprint that also opens the camera.
+The running blueprint also exposes the read-only `get_workbench_camera_frame`
+RPC on `DenseObjectSceneRegistrationModule`. It returns a fresh JPEG and
+capture timestamp. One WebXR session serves the entire powered batch.
 
 ### Manipulation
 
@@ -74,5 +67,5 @@ the payload state is known. Robot motion requires checked native plans,
 presentation of each final trajectory, and native execution feedback.
 The arm's end-effector marker supports manual target planning in either operating mode.
 
-See the [bench notes](ToDo/ToDo.md) for observed lift and release results, measured
+See the [bench notes](docs/todo/bench-findings.md) for observed lift and release results, measured
 placement error, startup and CAN recovery findings, and remaining verification.

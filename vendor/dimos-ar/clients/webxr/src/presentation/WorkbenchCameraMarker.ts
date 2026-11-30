@@ -50,12 +50,12 @@ export class WorkbenchCameraMarker {
   private readonly pinButton: SurfaceButton;
   private readonly eye = new THREE.Vector3();
   private lastMount: Pose | null = null;
+  private lastOptical: Pose | undefined;
   private lastBase: Pose | null = null;
   private lastOrigin: Origin | null = null;
   private activationGuard: ((id: number, target: THREE.Object3D) => boolean) | null = null;
   private hovered = false;
   private depthSubscribed = false;
-  private lastDetails: { view: CameraView; mount: Pose; base: Pose; origin: Origin } | null = null;
   private lastIntrinsics: CameraView["camera_intrinsics"] | null = null;
   private lastDepthPoints: CameraView["depth_points"];
   private lastBenchHeight: number | undefined;
@@ -199,14 +199,23 @@ export class WorkbenchCameraMarker {
       this.hide();
       return;
     }
-    if (mount !== this.lastMount || base !== this.lastBase || origin !== this.lastOrigin) {
+    const details = liveDepth ?? camera;
+    const optical = liveDepth?.camera_optical_pose ?? camera?.camera_optical_pose;
+    if (mount !== this.lastMount || optical !== this.lastOptical ||
+        base !== this.lastBase || origin !== this.lastOrigin) {
       this.lastMount = mount;
+      this.lastOptical = optical;
       this.lastBase = base;
       this.lastOrigin = origin;
       const mountPose = composePose(base, mount);
-      const point = mapToClientTrackingPoint(mountPose.position, origin);
+      const markerPose = optical
+        ? composePose(base, optical)
+        : composePose(mountPose, CAMERA_LINK_FROM_OPTICAL);
+      const point = mapToClientTrackingPoint(markerPose.position, origin);
       this.object.position.fromArray(clientTrackingToWebxrPoint(point));
       this.setBaseRelativePose(this.gizmo, mountPose, origin);
+      this.setBaseRelativePose(this.frustum.object, markerPose, origin);
+      this.setBaseRelativePose(this.depth, base, origin);
     }
     this.object.visible = true;
     this.selection.setEligible(true);
@@ -225,23 +234,11 @@ export class WorkbenchCameraMarker {
       if (this.mini.object.visible && button.visible) button.update();
     }
     this.mini.placePinIcon(this.pinButton);
-    const details = liveDepth ?? camera;
-    if (this.depthSubscribed && details) this.applyDetails(details, mount, base, origin);
+    if (this.depthSubscribed && details) this.applyDetails(details);
     else this.hideDetails();
   }
 
-  private applyDetails(view: CameraView, mount: Pose, base: Pose, origin: Origin): void {
-    const previous = this.lastDetails;
-    if (!previous || previous.view !== view || previous.mount !== mount ||
-        previous.base !== base || previous.origin !== origin) {
-      this.lastDetails = { view, mount, base, origin };
-      const optical = view.camera_optical_pose ?? composePose(mount, CAMERA_LINK_FROM_OPTICAL);
-      // Draw the FOV from the marker while retaining the calibrated optical direction.
-      this.setBaseRelativePose(this.frustum.object, composePose(base, {
-        position: mount.position, orientation: optical.orientation,
-      }), origin);
-      this.setBaseRelativePose(this.depth, base, origin);
-    }
+  private applyDetails(view: CameraView): void {
     const intrinsics = view.camera_intrinsics;
     if (intrinsics !== this.lastIntrinsics) {
       this.lastIntrinsics = intrinsics;

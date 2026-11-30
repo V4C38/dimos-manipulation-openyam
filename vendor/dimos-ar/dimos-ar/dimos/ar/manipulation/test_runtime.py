@@ -8,6 +8,7 @@ import pytest
 from dimos.ar.manipulation.model import ReferencePose
 from dimos.ar.manipulation.operation import DeferredGripper, FollowingTarget
 from dimos.ar.manipulation.runtime import ManipulationRuntime
+from dimos.ar.manipulation.task import TaskContext
 from test_support.manipulation import command, runtime
 
 
@@ -103,6 +104,24 @@ def test_controlled_stop_cancels_execution_without_estop_and_rejects_late_author
         module.cancel(None, epoch="robot-reference", revision=2)
     assert module.session.token == token and module.session.owner == "successor"
     module.adapter.cancel.assert_not_called()
+
+
+def test_explicit_spatial_stop_retires_task_and_requires_resume_without_estop():
+    module = runtime()
+    coordinator = Mock()
+    module.adapter.module = SimpleNamespace(_control_coordinator=coordinator)
+    task = TaskContext("task", 1, "a", "arm", "robot-reference", time.monotonic() + 5)
+    module.tasks.reserve(task)
+    module.operation.begin("lift", "executing")
+
+    result = command(module, "cancel")
+
+    assert result["status"] == "aborted"
+    assert module.tasks.current is None and module.operation.id is None
+    assert module.session.stopped and module.session.stop_confirmed
+    coordinator.task_retire.assert_called_once_with(task)
+    module.adapter.cancel.assert_called_once()
+    module.adapter.set_estop.assert_not_called()
 
 
 def test_late_disconnect_generation_cannot_retire_a_new_grab(monkeypatch):
@@ -412,6 +431,24 @@ def test_already_zero_requires_settling_without_another_trajectory(monkeypatch):
     token = command(module, "acquire")["token"]
     command(module, "release", token=token)
     module.adapter.set_estop.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["held", "uncertain"])
+def test_reset_plans_with_payload_attached(monkeypatch, state):
+    module, observed, _ = zero_fixture(monkeypatch, position=0.3)
+    payload = SimpleNamespace(state=state)
+    module.adapter.payload = payload
+    executed = module.adapter.execute.return_value
+
+    def execute(*args, **kwargs):
+        observed.joints.position = [0.0]
+        return executed
+
+    module.adapter.execute.side_effect = execute
+    assert command(module, "reset_joints")["status"] == "completed"
+    module.adapter.plan_to_joints.assert_called_once()
+    module.adapter.execute.assert_called_once_with(blocking=False, plan_id="zero")
+    assert module.adapter.payload is payload
 
 
 def test_reset_requires_new_measurements_and_recovers_from_stale_feedback(monkeypatch):

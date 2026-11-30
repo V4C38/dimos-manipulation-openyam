@@ -2,8 +2,8 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
-workspace-config/calibration-records/
-workspace-config/temp/
+docs/workspace/calibration-records/
+docs/workspace/temp/
 mobileclip_blt.ts
 .venv/
 .ruff_cache/
@@ -16,4 +16,7 @@ dist/
 .venv-integration/
 .venv-launcher/
 .cache/
-/runs/
+/tests/recordings/*/
+!/tests/recordings/run-id-20261130T072924Z-source-check-iwrl/
+/tests/recordings/run-id-20261130T072924Z-source-check-iwrl/*
+!/tests/recordings/run-id-20261130T072924Z-source-check-iwrl/replay/

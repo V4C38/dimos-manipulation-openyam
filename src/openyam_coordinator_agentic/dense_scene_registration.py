@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import threading
@@ -34,7 +34,7 @@ from dimos.perception.detection.type.detection3d.pointcloud_filters import stati
 from dimos.perception.experimental.object import Object, aggregate_pointclouds, to_detection3d_array
 from dimos.protocol.service.spec import BaseConfig
 from dimos.utils.logging_config import setup_logger
-from openyam_coordinator_agentic.grasp_quality import fit_apple_shell
+from openyam_coordinator_agentic.grasp_quality import AppleShell, fit_apple_shell
 from openyam_coordinator_agentic.observation_registry import Observation, ObservationRegistry
 
 logger = setup_logger()
@@ -44,6 +44,12 @@ ROBOT_BASE_HALF_WIDTH_M = 0.15
 WORKBENCH_MIN_OBJECT_HEIGHT_M = 0.015
 PICKUP_DEPTH_TOLERANCE_M = 0.012
 PICKUP_MIN_MATCH_FRACTION = 0.70
+APPLE_FRAME_MARGIN_PX = 2
+
+
+@dataclass(kw_only=True)
+class ObservedObject(Object):
+    display_bottom_extension_m: float = 0.0
 
 
 def _remove_detached_depth_fragments(cloud: PointCloud2, voxel_m: float) -> PointCloud2:
@@ -73,14 +79,14 @@ def _remove_detached_depth_fragments(cloud: PointCloud2, voxel_m: float) -> Poin
 
 def _restore_apple_mask_boundary(
     cloud: PointCloud2, mask: np.ndarray, depth: Image, info: CameraInfo,
-    world_from_optical: Any, support_z: float, voxel_m: float,
+    world_from_optical: Any, support_z: float, voxel_m: float, shell_fit: AppleShell | None,
     *, boundary_mask: np.ndarray | None = None, unclaimed: np.ndarray | None = None,
+    color_bgr: np.ndarray | None = None,
 ) -> tuple[PointCloud2, np.ndarray]:
     """Add measured source pixels omitted by erosion or depth denoising."""
-    fit = fit_apple_shell(cloud, support_z)
-    if fit is None:
+    if shell_fit is None:
         return cloud, mask if unclaimed is None else np.zeros_like(mask, dtype=bool)
-    center, radii, _, _ = fit
+    center, radii, _, _ = shell_fit
     nearby_pixels = mask if boundary_mask is None else boundary_mask
     rows, cols = np.nonzero(nearby_pixels & (depth.data > 0))
     transform = np.asarray(world_from_optical.to_matrix())
@@ -121,8 +127,12 @@ def _restore_apple_mask_boundary(
         owned = restored_mask[rows, cols] & (in_lifted_surface | inside_shell)
         restored_mask = np.zeros_like(mask, dtype=bool)
         restored_mask[rows[owned], cols[owned]] = True
+        # RGB-D continuity can corroborate sole-owner detector pixels that
+        # were dropped from the ownership seeds during the lift.
+        claimable = unclaimed | mask if color_bgr is not None else unclaimed
         _extend_apple_depth_boundary(
-            restored_mask, unclaimed, depth, info, transform, center, radii, support_z,
+            restored_mask, claimable, depth, info, transform, center, radii, support_z,
+            color_bgr=color_bgr,
         )
     boundary = measured[valid & (distances > 0.0015)]
     if not len(boundary):
@@ -131,6 +141,19 @@ def _restore_apple_mask_boundary(
         np.concatenate((points, boundary)), frame_id=cloud.frame_id, timestamp=cloud.ts,
     ).voxel_downsample(voxel_m)
     return restored, restored_mask
+
+
+def _display_bottom_extension(
+    lower: np.ndarray, upper: np.ndarray, support_z: float, apple_shell: AppleShell | None,
+) -> float:
+    if apple_shell is not None:
+        center, radii, _, _ = apple_shell
+        # Complete only an occluded support-facing extent. Depth below the
+        # fitted equator and a measured crown corroborate the resting fit.
+        crown = center[2] + radii[2]
+        if support_z < lower[2] < center[2] and abs(upper[2] - crown) <= 0.012:
+            return float(lower[2] - support_z)
+    return 0.0
 
 
 def _measured_world_rays(
@@ -147,8 +170,9 @@ def _measured_world_rays(
 
 
 def _extend_apple_depth_boundary(
-    mask: np.ndarray, unclaimed: np.ndarray, depth: Image, info: CameraInfo,
+    mask: np.ndarray, claimable: np.ndarray, depth: Image, info: CameraInfo,
     transform: np.ndarray, center: np.ndarray, radii: np.ndarray, support_z: float,
+    *, color_bgr: np.ndarray | None = None,
 ) -> None:
     """Continue a freshly matched apple silhouette along nearby measured depth rays."""
     rows, cols = np.nonzero(mask)
@@ -164,12 +188,18 @@ def _extend_apple_depth_boundary(
     limit, step = (2000, 3) if depth.data.dtype == np.uint16 else (2, 0.003)
     owned = mask[roi].astype(bool)
     valid = (samples > 0) & (samples < limit)
-    candidate_rows, candidate_cols = np.nonzero(unclaimed[roi] & valid & ~owned)
+    candidate_rows, candidate_cols = np.nonzero(claimable[roi] & valid & ~owned)
     world = _measured_world_rays(
         depth, info, transform, candidate_rows + roi[0].start, candidate_cols + roi[1].start,
     )
     inset = (1 - np.linalg.norm((world - center) / radii, axis=1)) * radii.min()
     inside = (world[:, 2] > support_z + 0.014) & (inset > 0.002) & (inset < 0.009)
+    # The fitted shell can miss an irregular apple rim. Only extend the less
+    # certain part of the shell band through similar neighboring RGB samples.
+    rim = np.zeros_like(owned)
+    if color_bgr is not None:
+        close_to_shell = (world[:, 2] > support_z + 0.014) & (inset >= -0.002) & (inset <= 0.012)
+        rim[candidate_rows[close_to_shell], candidate_cols[close_to_shell]] = True
     allowed = np.zeros_like(owned)
     allowed[candidate_rows[inside], candidate_cols[inside]] = True
     seed_rows, seed_cols = np.nonzero(owned & valid)
@@ -183,13 +213,26 @@ def _extend_apple_depth_boundary(
     horizontal = (
         (np.abs(samples[:, 1:] - samples[:, :-1]) <= step) & valid[:, 1:] & valid[:, :-1]
     )
+    rim_vertical = np.zeros_like(vertical)
+    rim_horizontal = np.zeros_like(horizontal)
+    if color_bgr is not None:
+        import cv2
+
+        lab = cv2.cvtColor(color_bgr[roi], cv2.COLOR_BGR2LAB).astype(np.float32)
+        rim_vertical = vertical & (np.linalg.norm(lab[1:] - lab[:-1], axis=2) <= 10)
+        rim_horizontal = horizontal & (np.linalg.norm(lab[:, 1:] - lab[:, :-1], axis=2) <= 10)
     for _ in range(steps):
         near = np.zeros_like(connected)
         near[1:] |= connected[:-1] & vertical
         near[:-1] |= connected[1:] & vertical
         near[:, 1:] |= connected[:, :-1] & horizontal
         near[:, :-1] |= connected[:, 1:] & horizontal
-        added = near & allowed & ~connected
+        rim_near = np.zeros_like(connected)
+        rim_near[1:] |= connected[:-1] & rim_vertical
+        rim_near[:-1] |= connected[1:] & rim_vertical
+        rim_near[:, 1:] |= connected[:, :-1] & rim_horizontal
+        rim_near[:, :-1] |= connected[:, 1:] & rim_horizontal
+        added = ((near & allowed) | (rim_near & rim)) & ~connected
         if not np.any(added):
             break
         connected |= added
@@ -511,7 +554,9 @@ class DenseObjectSceneRegistrationModule(Module):
                 if det.name.casefold() == "apple" and det.bbox is not None else None
             )
             owned_mask = None
+            apple_shell = None
             if mask is not None and pixel_owners is not None:
+                apple_shell = fit_apple_shell(cloud, self.config.support_plane_z_m)
                 owned_mask = mask & (pixel_owners == 1)
                 # Check only a narrow continuation of the detected edge.
                 # Points in another mask are never owned by the apple.
@@ -522,9 +567,10 @@ class DenseObjectSceneRegistrationModule(Module):
                 boundary &= (pixel_owners == 0) | owned_mask
                 cloud, owned_mask = _restore_apple_mask_boundary(
                     cloud, owned_mask, depth, info, -transform,
-                    self.config.support_plane_z_m, self.config.object_voxel_downsample_m,
+                    self.config.support_plane_z_m, self.config.object_voxel_downsample_m, apple_shell,
                     boundary_mask=boundary,
                     unclaimed=(pixel_owners == 0) if only is not None else None,
+                    color_bgr=color.to_opencv() if only is not None else None,
                 )
             points = cloud.points_f32()
             lower, upper = points.min(axis=0), points.max(axis=0)
@@ -533,9 +579,12 @@ class DenseObjectSceneRegistrationModule(Module):
             # as a pickup target while retaining the same depth for collision checks.
             if upper[2] >= 0 and (np.abs(center[:2]) <= ROBOT_BASE_HALF_WIDTH_M).all():
                 continue
-            obj = Object(
+            obj = ObservedObject(
                 center=Vector3(*center),
                 size=Vector3(*np.maximum(upper - lower, self.config.object_voxel_downsample_m)),
+                display_bottom_extension_m=_display_bottom_extension(
+                    lower, upper, self.config.support_plane_z_m, apple_shell,
+                ),
                 pose=PoseStamped(
                     frame_id=self.config.target_frame, ts=color.ts, position=Vector3(*center)
                 ),
@@ -580,7 +629,7 @@ class DenseObjectSceneRegistrationModule(Module):
 
     def _describe(self, observation: Observation) -> dict[str, Any]:
         geometry = observation.geometry
-        return {
+        descriptor = {
             "object_id": observation.object_id,
             "name": observation.label,
             "label": observation.label,
@@ -593,12 +642,14 @@ class DenseObjectSceneRegistrationModule(Module):
             "size": [float(v) for v in geometry.size.to_numpy()],
             "quaternion_xyzw": geometry.pose.orientation.to_list(),
         }
+        if isinstance(geometry, ObservedObject) and geometry.display_bottom_extension_m > 0:
+            descriptor["display_bottom_extension_m"] = geometry.display_bottom_extension_m
+        return descriptor
 
     @rpc
     def get_spatial_scene(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Read boxes and bounded presentation points from the same registry snapshot."""
-        snapshot = self.registry.snapshot()
-        observed = [o for o in snapshot if o.state == "observed"]
+        """Publish only camera observations. The task stream owns attached objects."""
+        observed = [o for o in self.registry.snapshot() if o.state == "observed"]
         clouds = []
         points_per_object = MAX_PRESENTATION_POINTS // max(1, len(observed))
         for observation in observed:
@@ -614,7 +665,7 @@ class DenseObjectSceneRegistrationModule(Module):
                 }
                 for position in points[indices].tolist()
             )
-        return [self._describe(o) for o in snapshot], clouds
+        return [self._describe(o) for o in observed], clouds
 
     @rpc
     def get_versioned_spatial_scene(self) -> tuple[
@@ -640,6 +691,18 @@ class DenseObjectSceneRegistrationModule(Module):
                 np.empty((0, 3), dtype=np.float32), frame_id=self.config.target_frame,
                 timestamp=now,
             ))
+
+    @rpc
+    def get_workbench_camera_frame(self, after_ts: float = 0.0) -> dict[str, Any] | None:
+        """Return the newest fresh color frame as a timestamped JPEG."""
+        with self._frames_lock:
+            frame = max(self._recent_color, key=lambda image: image.ts, default=None)
+        if (
+            frame is None or frame.ts <= after_ts
+            or not -0.1 <= time.time() - frame.ts <= self.config.max_frame_age_s
+        ):
+            return None
+        return {"ts_capture": frame.ts, "jpeg": frame.to_jpeg_bytes()}
 
     @rpc
     def get_live_workbench_depth(self, after_ts: float) -> dict[str, Any] | None:
@@ -749,6 +812,52 @@ class DenseObjectSceneRegistrationModule(Module):
         return observed, scene
 
     @rpc
+    def observe_carried_apple(
+        self, expected_center: tuple[float, float, float], diameter: float,
+    ) -> tuple[float, float, float] | None:
+        """Estimate a carried red apple's center from synchronized color and depth."""
+        import cv2
+
+        from openyam_coordinator_agentic.grasp_quality import carried_apple_center
+
+        snapshot = self._live_depth_snapshot()
+        if snapshot is None:
+            return None
+        depth, world_from_optical, info = snapshot
+        with self._frames_lock:
+            colors = tuple(self._recent_color)
+        color = min(
+            (frame for frame in colors if frame.frame_id == depth.frame_id
+             and frame.shape[:2] == depth.data.shape
+             and abs(frame.ts - depth.ts) <= self.config.max_rgb_depth_skew_s),
+            key=lambda frame: abs(frame.ts - depth.ts), default=None,
+        )
+        if color is None:
+            return None
+        # Avoid detector inference while holding a payload near the bench.
+        blue, green, red = color.to_opencv().astype(np.float32).transpose(2, 0, 1)
+        red_surface = (red > 70) & (red > 1.30 * green) & (red > 1.25 * blue)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(red_surface.astype(np.uint8))
+        transform = np.asarray(world_from_optical.to_matrix())
+        candidates = []
+        for label, (x, y, width, height, area) in enumerate(stats[1:], 1):
+            if area < 100 or x == 0 or y == 0:
+                continue
+            if x + width == labels.shape[1] or y + height == labels.shape[0]:
+                continue
+            roi = np.s_[y:y + height, x:x + width]
+            rows, cols = np.nonzero((labels[roi] == label) & (depth.data[roi] > 0))
+            rows += y
+            cols += x
+            points = _measured_world_rays(depth, info, transform, rows, cols)
+            center = carried_apple_center(points, expected_center, diameter)
+            if center is not None:
+                candidates.append(center)
+        if len(candidates) == 1 and -0.1 <= time.time() - depth.ts <= self.config.max_frame_age_s:
+            return candidates[0]
+        return None
+
+    @rpc
     def get_live_pickup_snapshot(
         self, object_id: str, observation_revision: int | None = None
     ) -> tuple[PointCloud2, PointCloud2]:
@@ -827,15 +936,26 @@ class DenseObjectSceneRegistrationModule(Module):
             selected = self._match_live_apple(detections, verified, snapshot)
             if selected is None:
                 return None
-            candidates = self._lift_scan_candidates(
-                detections, color, depth, info, -world_from_optical,
-                prompt_free=True, only=selected,
+            mask = np.asarray(selected.mask, dtype=bool)
+            # Detector masks can start one pixel inside the frame even when
+            # the underlying RGB silhouette extends through the image edge.
+            margin = APPLE_FRAME_MARGIN_PX
+            clipped = bool(
+                mask[:margin].any() or mask[-margin:].any()
+                or mask[:, :margin].any() or mask[:, -margin:].any()
             )
+            if not clipped:
+                candidates = self._lift_scan_candidates(
+                    detections, color, depth, info, -world_from_optical,
+                    prompt_free=True, only=selected,
+                )
         except (OSError, RuntimeError, TypeError, ValueError):
             # The live depth check stays authoritative if optional annotation fails.
             return None
         finally:
             self._scan_lock.release()
+        if clipped:
+            raise ValueError("Apple is clipped by the RGB-D frame. Keep the apple fully in view.")
         if len(candidates) != 1:
             return None
         geometry = candidates[0][3]
@@ -918,6 +1038,47 @@ class DenseObjectSceneRegistrationModule(Module):
                 observation.object_id == object_id and observation.revision == observation_revision
                 and observation.state == "observed"
             )
+
+    @rpc
+    def redetect_pickup_source(
+        self, object_id: str, observation_revision: int, catalog_revision: int | None,
+        after_ts: float,
+    ) -> dict[str, Any] | None:
+        """Associate a new RGB-D detection after an empty close or lost lift."""
+        with self._scene_commit_lock:
+            current_revision = self.registry.revision
+            if catalog_revision is not None and current_revision != catalog_revision:
+                return None
+            previous = self.registry.resolve(object_id)
+            expected_state = "observed" if catalog_revision is None else "held"
+            if previous.revision != observation_revision or previous.state != expected_state:
+                return None
+        with self._scan_lock:
+            color, depth, info = self._scan_frames()
+            now = time.time()
+            if not all(
+                max(after_ts, now - self.config.max_frame_age_s) < frame.ts <= now + 0.1
+                for frame in (color, depth)
+            ):
+                return None
+            transform = self.tfbuffer.get(info.frame_id, self.config.target_frame, color.ts)
+            if transform is None:
+                return None
+            detections = self._scan_detector(prompt_free=True).predict_image(color)
+            candidates = self._lift_scan_candidates(
+                detections, color, depth, info, transform, prompt_free=True,
+            )
+            with self._scene_commit_lock:
+                observation = self.registry.refresh_pickup(
+                    previous, current_revision, candidates, (depth, -transform, info),
+                )
+        if observation is None:
+            return None
+        return {
+            "revision": observation.revision,
+            "center": observation.center,
+            "size": observation.geometry.size.to_list(),
+        }
 
     @rpc
     def restore_verified_pickup_source(

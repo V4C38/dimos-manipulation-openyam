@@ -23,7 +23,7 @@ def test_measured_history_preserves_exact_native_fk_and_joint_samples(monkeypatc
     )
     from openyam_coordinator_agentic.config import load_workspace_config
 
-    workspace = load_workspace_config(Path("workspace-config/openyam_bench.json"))
+    workspace = load_workspace_config(Path("docs/workspace/openyam_bench.json"))
     blueprint = make_openyam_ar_grasp_agent(workspace).solidify()
     atom = next(item for item in blueprint.active_blueprints
                 if item.module.__name__ == "ARCheckedManipulationModule")

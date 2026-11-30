@@ -386,7 +386,7 @@ import { deriveManipulationSnapshot, targetIsOffset, type ManipulationSnapshot }
 let speedScale = 0.2;
 let rejection: ManipulationRenderInput["rejection"] = null;
 type RendererFixture = Partial<Pick<ManipulationRenderInput,
-  "origin" | "groupId" | "selected" | "target" | "solution" | "plan" | "now" | "robotTitle"
+  "origin" | "groupId" | "selected" | "target" | "solution" | "plan" | "now" | "robotTitle" | "armPreviewOwner"
 >> & { state?: ManipulationState; status?: string; fresh?: boolean; snapshot?: Partial<ManipulationSnapshot> };
 function applyRenderer(renderer: ManipulationRenderer, input: RendererFixture = {}): void {
   const { state: current = state, origin: trackingOrigin = origin, groupId = "arm",
@@ -418,6 +418,7 @@ function applyRenderer(renderer: ManipulationRenderer, input: RendererFixture = 
     origin: trackingOrigin,
     groupId,
     selected,
+    armPreviewOwner: input.armPreviewOwner,
     target,
     solution,
     plan,
@@ -598,6 +599,39 @@ it("aligns the OpenYAM visualization and ray targets without moving the measured
     } } });
     expect(models.previewMeshes.get("tool").getWorldPosition(new THREE.Vector3()).y).toBeCloseTo(0);
     expect(models.ghosts.get("tool").getWorldPosition(new THREE.Vector3()).y).toBeCloseTo(0);
+  } finally {
+    renderer.dispose();
+    load.mockRestore();
+  }
+});
+
+it("yields the selected arm visual to spatial execution and keeps measured mesh picking", () => {
+  const load = vi.spyOn(GLTFLoader.prototype, "load").mockImplementation((_url, loaded) => {
+    const scene = new THREE.Group();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    mesh.name = "tool";
+    scene.add(mesh);
+    loaded({ scene } as never);
+  });
+  const renderer = new ManipulationRenderer();
+  const modelState = structuredClone(state);
+  modelState.model!.asset_url = "/arm.glb";
+  modelState.model!.joints[0].kind = "prismatic";
+  modelState.model!.joints[0].axis = [1, 0, 0];
+  modelState.observations!.arm.joints = {fixed: 0};
+  const options = { state: modelState, selected: true, solution: {fixed: .6} };
+  try {
+    applyRenderer(renderer, { ...options, now: 1 });
+    const model = (renderer as any).modelRenderer;
+    const picking = model.ghosts.get("tool") as THREE.Mesh;
+    expect(model.previewLayer.visible).toBe(true);
+    applyRenderer(renderer, { ...options, now: 1.1, armPreviewOwner: "spatial" });
+    expect(model.previewLayer.visible).toBe(false);
+    expect(renderer.path.visible).toBe(false);
+    expect(picking.visible).toBe(true);
+    expect(picking.position.z).toBeCloseTo(0);
+    applyRenderer(renderer, { ...options, now: 1.2 });
+    expect(model.previewLayer.visible).toBe(true);
   } finally {
     renderer.dispose();
     load.mockRestore();

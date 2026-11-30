@@ -19,7 +19,7 @@ from openyam_coordinator_agentic.config import load_workspace_config
 def _blueprint(monkeypatch):
     monkeypatch.setenv(
         "OPENYAM_WORKSPACE_CONFIG",
-        str(Path(__file__).resolve().parents[1] / "workspace-config/openyam_bench.json"),
+        str(Path(__file__).resolve().parents[1] / "docs/workspace/openyam_bench.json"),
     )
     from openyam_coordinator_agentic.blueprints.ar import make_openyam_ar_grasp_agent
 
@@ -35,6 +35,18 @@ def _atoms(monkeypatch):
     return _blueprint(monkeypatch).active_blueprints
 
 
+def test_live_intent_composes_camera_and_arm_in_one_session(monkeypatch):
+    from dimos.ar.module import ARModule
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        DenseObjectSceneRegistrationModule,
+    )
+    from openyam_coordinator_agentic.spatial_scan import SpatialScanModule
+
+    modules = {atom.module for atom in _atoms(monkeypatch)}
+    assert {SpatialScanModule, ARModule, DenseObjectSceneRegistrationModule} <= modules
+    assert any(issubclass(module, OpenYamConnection) for module in modules)
+
+
 def test_ar_composition_has_one_native_execution_and_hardware_owner(monkeypatch):
     atoms = _atoms(monkeypatch)
     manipulation = [atom for atom in atoms if issubclass(atom.module, ManipulationModule)]
@@ -42,7 +54,16 @@ def test_ar_composition_has_one_native_execution_and_hardware_owner(monkeypatch)
     coordinators = [atom for atom in atoms if issubclass(atom.module, TaskOpenYamCoordinator)]
     assert len(manipulation) == len(connections) == len(coordinators) == 1
     assert issubclass(manipulation[0].module, ARManipulationModule)
-    worker = manipulation[0].kwargs["planning_worker_spec"]
+    options = manipulation[0].kwargs
+    profile = load_workspace_config()
+    assert options["default_speed_scale"] == options["linear_speed_scale"] == 0.75
+    assert options["approach_speed_m_s"] == pytest.approx(
+        profile.approach_planning.approach_speed_m_s * 0.75
+    )
+    assert options["approach_acceleration_m_s2"] == pytest.approx(
+        profile.approach_planning.approach_acceleration_m_s2 * 0.75**2
+    )
+    worker = options["planning_worker_spec"]
     assert worker.resolve().__module__.startswith("openyam_coordinator_agentic.")
     # The selected class is planning policy only, never another blueprint owner.
     assert all(atom.module is not worker.resolve() for atom in atoms)

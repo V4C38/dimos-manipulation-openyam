@@ -239,6 +239,7 @@ export class DimOSWebXRClient {
     if (spatialStatus?.text !== previousSpatialStatus?.text ||
         spatialStatus?.tone !== previousSpatialStatus?.tone ||
         spatialStatus?.glyph !== previousSpatialStatus?.glyph ||
+        spatialStatus?.taskId !== previousSpatialStatus?.taskId ||
         spatialStatus?.terminal !== previousSpatialStatus?.terminal) {
       this.lastSpatialStatus = spatialStatus;
       if (spatialStatus && !spatialStatus.text.startsWith("Could not move box:")) {

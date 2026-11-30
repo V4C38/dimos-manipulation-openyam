@@ -129,6 +129,38 @@ def apple_closing_center(cloud: PointCloud2, support_z: float) -> np.ndarray | N
     return (sphere + ellipsoid) / 2
 
 
+def carried_apple_center(
+    points: np.ndarray, expected_center: tuple[float, float, float], diameter: float,
+) -> tuple[float, float, float] | None:
+    """Fit a visible surface with the carried object's measured size as a prior."""
+    if not 0.040 <= diameter <= 0.120:
+        return None
+    expected = np.asarray(expected_center)
+    radius = diameter / 2
+    points = points[np.linalg.norm(points - expected, axis=1) < radius + 0.045]
+    if len(points) < 100:
+        return None
+    points = points[::max(1, len(points) // 600)]
+
+    def residual(center: np.ndarray) -> np.ndarray:
+        return np.linalg.norm(points - center, axis=1) - radius
+
+    bounds = np.array([0.040, 0.040, 0.020])
+    result = least_squares(
+        residual, expected, bounds=(expected - bounds, expected + bounds),
+        loss="huber", f_scale=0.003, max_nfev=30,
+    )
+    offset = result.x - expected
+    if (
+        not result.success or np.any(np.abs(offset) >= bounds - 0.001)
+        or np.linalg.norm(offset[:2]) > 0.040
+        or np.quantile(np.abs(result.fun), 0.90) > 0.007
+        or np.linalg.svd(result.jac, compute_uv=False)[-1] < np.sqrt(len(points)) * 0.14
+    ):
+        return None
+    return float(result.x[0]), float(result.x[1]), float(result.x[2])
+
+
 def fit_apple_shell(
     cloud: PointCloud2, support_z: float,
 ) -> AppleShell | None:
@@ -234,7 +266,7 @@ class GraspQualityFilter:
         if (pads is None and closing_fit_shift_m is None) or cloud.frame_id != scene.frame_id:
             return []
         balanced = pads is not None and abs(pads[0] - pads[1]) <= 0.009
-        improve_depth = balanced and APPLE_PREFERRED_BITE_DEPTH_M < depth <= 0.046
+        improve_depth = pads is not None and APPLE_PREFERRED_BITE_DEPTH_M < depth <= 0.046
         if balanced and not improve_depth and closing_fit_shift_m is None:
             return []
 
@@ -274,15 +306,21 @@ class GraspQualityFilter:
         rotations = tuple(Rotation.from_euler("y", pitch, degrees=True) for pitch in (0, -4, 4))
         header = Header(float(cloud.ts), cloud.frame_id)
         corrections = []
-        depth_limit = APPLE_PREFERRED_BITE_DEPTH_M if improve_depth else 0.046
-        allow_lateral = not improve_depth and depth <= 0.046
-        for lateral in ((True, False) if allow_lateral else (False,)):
-            if improve_depth:
+        families = []
+        if improve_depth:
+            families.append((True, False))
+        if not balanced or closing_fit_shift_m is not None:
+            if depth <= 0.046:
+                families.append((False, True))
+            families.append((False, False))
+        for prefer_deeper, lateral in families:
+            depth_limit = APPLE_PREFERRED_BITE_DEPTH_M if prefer_deeper else 0.046
+            if prefer_deeper:
                 # Aim slightly past the preference so a small upward tracking
                 # residual can still leave a deeper bite.
                 plunge = float(np.clip(depth - (depth_limit - 0.0015), 0.002, 0.005))
                 cross_shifts = (0.0, 0.002, -0.002)
-                along_shifts = (0.0, 1.0)
+                along_shifts = (0.0, 1.0) if balanced else (1.0, 1.25, 1.6)
                 depths = (plunge, plunge + 0.001)
             elif lateral:
                 cross_shifts = (0.0, 0.004, -0.004, 0.006, -0.006)
@@ -356,15 +394,17 @@ class GraspQualityFilter:
                         usable, predicted_depth, predicted_balance = self.apple_bite(expected, shell)
                         margin = (
                             -np.inf if predicted_balance is None
-                            else min(0.046 - predicted_depth, 0.009 - predicted_balance)
+                            else min(depth_limit - predicted_depth, 0.009 - predicted_balance)
                         )
                         forecast_margin = min(forecast_margin, margin)
                         forecast_clear += int(usable and clear(expected))
-                    corrections.append(((forecast_clear, lateral, forecast_margin, *rank), target))
+                    corrections.append((
+                        (forecast_clear, prefer_deeper, lateral, forecast_margin, *rank), target,
+                    ))
                     retained += 1
                     if retained == 2:
                         break
-            if lateral and any(rank[0] == len(forecasts) for rank, _ in corrections):
+            if any(rank[0] == len(forecasts) for rank, _ in corrections):
                 break
         return [pose for _, pose in sorted(
             corrections, key=lambda option: option[0], reverse=True,

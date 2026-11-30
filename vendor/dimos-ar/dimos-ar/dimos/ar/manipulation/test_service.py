@@ -61,6 +61,36 @@ async def test_agent_waiter_returns_native_result_and_keeps_existing_wire_receip
         await service.close()
 
 
+@pytest.mark.parametrize("status", ["aborted", "uncertain"])
+async def test_client_stop_retires_spatial_workflow_only_after_native_confirmation(status):
+    entered, release = threading.Event(), threading.Event()
+    retired = []
+
+    class Native:
+        def ar_manipulation_command(self, client_id, request):
+            assert client_id == "wearer" and request["action"] == "cancel"
+            entered.set()
+            assert release.wait(2)
+            return {"status": status}
+
+    service = ManipulationService(
+        Native(), lambda *_: None, lambda _: None, on_cancel_confirmed=retired.append,
+    )
+    service._quiescent = True
+    service.connect("wearer")
+    request = ManipulationRequest("stop", "cancel", "arm", {})
+    reply = asyncio.create_task(service.submit_and_wait(request, "wearer"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        assert retired == []
+        release.set()
+        assert (await reply)["status"] == status
+        assert retired == (["wearer"] if status == "aborted" else [])
+    finally:
+        release.set()
+        await service.close()
+
+
 def test_manipulation_projection_covers_global_poses_without_changing_native_assets():
     from copy import deepcopy
 

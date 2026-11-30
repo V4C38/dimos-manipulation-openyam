@@ -63,7 +63,7 @@ export const ROBOT_LABEL_STYLE = {
   dot: { radiusM: 0.0045, yM: 0.079, gapM: 0.016 },
 } as const;
 export const SETUP_SUCCESS_STYLE = {
-  radiusM: 0.094, strokeM: 0.004, centerYM: 0.06, segments: 96, glyphWidthM: 0.009,
+  radiusM: 0.094, strokeM: 0.004, centerYM: 0.06, segments: 96, glyphWidthM: 0.009, durationS: 0.65,
   check: [[-0.044, 0.06], [-0.012, 0.03], [0.05, 0.096]],
 } as const;
 export const NAVIGATION_OUTCOME_STYLE = {

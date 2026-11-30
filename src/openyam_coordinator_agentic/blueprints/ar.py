@@ -12,19 +12,18 @@ from reactivex.disposable import Disposable
 
 from dimos.agents.agent import AgentConfig
 from dimos.agents.mcp.mcp_server import McpServer
-from dimos.ar.manipulation.model import ReferencePose, describe_model
+from dimos.ar.manipulation.model import describe_model
 from dimos.ar.manipulation.model_config import make_ar_openyam_model
 from dimos.ar.manipulation.module import ARManipulationModule, ARManipulationModuleConfig
 from dimos.ar.manipulation.planner_worker import PlanningWorkerSpec
 from dimos.ar.manipulation.task_coordinator import FencedExecutionPort, TaskOpenYamCoordinator
-from dimos.ar.module import ARModule, LocalizationConfig, LocalizationProviderConfig
-from dimos.ar.robot.profiles.profile import FiducialMarkerMount, RobotName
 from dimos.core.coordination.blueprints import Blueprint, autoconnect
 from dimos.core.core import rpc
 from dimos.core.stream import In
 from dimos.manipulation.planning.groups.models import PlanningGroup
 from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.robot.manipulators.openyam.joints import OPENYAM_GRIPPER_JOINT
+from openyam_coordinator_agentic.blueprints.bench import bench_ar
 from openyam_coordinator_agentic.blueprints.grasp import make_openyam_grasp_graspgenx
 from openyam_coordinator_agentic.config import OpenYamWorkspaceConfig, load_workspace_config
 from openyam_coordinator_agentic.intent_module import ManipulationIntentModule
@@ -95,6 +94,12 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
         return preview_placement_path(self._adapter, group, paths, fast_pregrasp=fast_pregrasp)
 
     @rpc
+    def ar_check_pick_from_contact(self, group: str, path: PlacementPath) -> None:
+        if not path.starts_at_contact:
+            raise ValueError("A measured contact path is required")
+        preview_placement_path(self._adapter, group, [path])
+
+    @rpc
     def ar_prepare_pick_transit(self, context: Any, path: PlacementPath) -> dict[str, Any]:
         if path.pregrasp is None or path.grasp is None or path.attachment_revision is not None:
             raise ValueError("Pickup transit requires an unladen grasp candidate")
@@ -124,7 +129,6 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
 
 
 def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
-    profile = config
     worker_configuration: dict[str, Any] = config.approach_planning.model_dump()
     worker = PlanningWorkerSpec(
         module_class="openyam_coordinator_agentic.checked_motion:CheckedPlanningModule",
@@ -155,25 +159,7 @@ def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
         stack,
         ManipulationIntentModule.blueprint(),
         SpatialScanModule.blueprint(),
-        ARModule.blueprint(
-            robot=RobotName.OPENYAM,
-            agent=True,
-            localization=LocalizationConfig(
-                providers=[LocalizationProviderConfig(type="fiducial_marker")]
-            ),
-            stationary_base=ReferencePose(),
-            workbench_camera=ReferencePose(
-                position=profile.camera_translation_m, orientation=profile.camera_quaternion_xyzw
-            ),
-            fiducial_marker_mounts=[
-                FiducialMarkerMount(
-                    marker_id=profile.calibration_tag_id,
-                    size_m=profile.calibration_tag_size_m,
-                    position=tuple(profile.calibration_tag_center_from_arm_axis_m),
-                    orientation=tuple(profile.calibration_tag_quaternion_xyzw),
-                )
-            ],
-        ),
+        bench_ar(config, agent=True),
         McpServer.blueprint(),
         ARTaskGuardedAgent.blueprint(
             model=os.environ.get("OPENYAM_LLM_MODEL", AgentConfig().model),
@@ -190,4 +176,4 @@ def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
     ).global_config(n_workers=10)
 
 
-openyam_ar_grasp_agent = make_openyam_ar_grasp_agent(load_workspace_config())
+openyam_ar_intent_agentic = make_openyam_ar_grasp_agent(load_workspace_config())

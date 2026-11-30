@@ -63,6 +63,35 @@ class ObservationRegistry:
             self._objects.pop(object_id, None)
             self.revision += 1
 
+    def refresh_pickup(
+        self, previous: Observation, catalog_revision: int,
+        detections: list[tuple[str, tuple[float, float, float], float, Any]],
+        scene_snapshot: tuple[Any, Any, Any],
+    ) -> Observation | None:
+        with self._lock:
+            if (
+                self.revision != catalog_revision
+                or self._objects.get(previous.object_id) is not previous
+                or previous.state not in {"held", "observed"}
+            ):
+                return None
+            matches = [
+                (center, timestamp, geometry)
+                for label, center, timestamp, geometry in detections
+                if label.casefold() == previous.label.casefold()
+            ]
+            if len(matches) != 1:
+                return None
+            center, timestamp, geometry = matches[0]
+            refreshed = replace(
+                previous, revision=previous.revision + 1, state="observed",
+                center=center, timestamp=timestamp, geometry=geometry, scene_snapshot=scene_snapshot,
+            )
+            geometry.object_id = previous.object_id
+            self._objects[previous.object_id] = refreshed
+            self.revision += 1
+            return refreshed
+
     def replace_labels(
         self,
         labels: list[str] | None,

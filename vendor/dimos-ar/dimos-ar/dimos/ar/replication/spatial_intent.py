@@ -110,17 +110,21 @@ class SpatialIntentBridge:
         self._spatial_held_revision = 0
         self._spatial_previews: dict[str, dict[str, Any]] = {}
 
-    def _update_workbench_camera_intrinsics(self, info: Any) -> None:
+    def _update_workbench_camera_intrinsics(
+        self, info: Any, optical_pose: dict[str, list[float]] | None = None
+    ) -> None:
         intrinsics = workbench_intrinsics(info)
         if intrinsics is None:
             return
         with self._spatial_scene_lock:
-            if (
-                self._workbench_camera_view is not None
-                and intrinsics == self._workbench_camera_view["camera_intrinsics"]
+            previous = self._workbench_camera_view or {}
+            if intrinsics == previous.get("camera_intrinsics") and (
+                optical_pose is None or optical_pose == previous.get("camera_optical_pose")
             ):
                 return
-            view = {**(self._workbench_camera_view or {}), "camera_intrinsics": intrinsics}
+            view = {**previous, "camera_intrinsics": intrinsics}
+            if optical_pose is not None:
+                view["camera_optical_pose"] = optical_pose
             self._workbench_camera_view = view
         self._broadcast_workbench_camera_view(view)
 
@@ -439,7 +443,8 @@ class SpatialIntentBridge:
                 result = {"status": "stale", "reason": "control epoch changed"}
             elif (
                 is_held and (
-                    held is None or held["state"] != "held" or request.action in ("pickup", "preview_pickup")
+                    held is None or held["state"] == "lifting"
+                    or request.action in ("pickup", "preview_pickup")
                     or request.attachment_revision != held["attachment_revision"]
                 )
             ) or (not is_held and request.attachment_revision is not None):

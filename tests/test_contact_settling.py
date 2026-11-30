@@ -391,7 +391,7 @@ def test_preclose_apple_checks_measured_bite_even_with_clear_scene(monkeypatch, 
             position=[-.03282148, -.33479879, .06817677],
             orientation=[-.11170136, .01776167, .62587921, .77167515],
         )
-    workspace = Path(__file__).resolve().parents[1] / "workspace-config"
+    workspace = Path(__file__).resolve().parents[1] / "docs/workspace"
     quality = GraspQualityFilter(
         {"extents_open": [.0939, .03, .07], "offset_open": [0, 0, .1]},
         np.eye(4).tolist(), GraspQualityConfig(), GripperGeometry(workspace / "yam_collision.urdf"),
@@ -444,6 +444,38 @@ def test_lift_requires_distinct_held_jaw_measurements(monkeypatch, mode, success
     baseline = float("nan") if mode == "invalid_baseline" else .61
     result = pick_module.OpenYamPickAndPlaceModule._verify_lift(module, "manipulator", baseline)
     assert (result is None) is success
+    if result is not None:
+        assert result.error_code == "HOLD_VERIFICATION_FAILED"
+
+
+@pytest.mark.parametrize(("tail", "expected_polls", "success"), [
+    pytest.param((.5875765073577286, .62, .62, .62, .62), 11, True, id="recovered"),
+    pytest.param((.5875765073577286, .58, .62, .62, .62), 7, False, id="persistent"),
+    pytest.param((.62, .62, .62, .5875765073577286, .62), 11, False, id="late"),
+    pytest.param((.0011720276077614952, .62, .62, .62, .62), 6, False, id="empty-jaws"),
+])
+def test_lift_requalifies_one_obstructed_excursion(monkeypatch, tail, expected_polls, success):
+    clock = Clock()
+    monkeypatch.setattr(pick_module, "time", clock)
+    baseline = .6394061726787343
+    readings = iter((baseline,) * 5 + tail + (.62,))
+    polls = 0
+
+    def feedback(_group):
+        nonlocal polls
+        polls += 1
+        return clock.now, next(readings)
+
+    module = SimpleNamespace(
+        config=SimpleNamespace(
+            grasp_verification=SimpleNamespace(held_low=.1, held_high=.95),
+            hold_verification_s=1., max_joint_state_age_s=.5, max_hold_aperture_change=.05,
+        ),
+        _hold_feedback=feedback,
+    )
+    result = pick_module.OpenYamPickAndPlaceModule._verify_lift(module, "manipulator", baseline)
+    assert (result is None) is success
+    assert polls == expected_polls
     if result is not None:
         assert result.error_code == "HOLD_VERIFICATION_FAILED"
 

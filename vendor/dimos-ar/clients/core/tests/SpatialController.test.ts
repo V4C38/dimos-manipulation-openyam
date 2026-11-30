@@ -11,14 +11,18 @@ describe("spatial protocol and presentation", () => {
     expect(() => validateSpatialObject({object_id:"a", observation_revision:1,label:"a",position:[NaN,0,0],orientation:[0,0,0,1],size:[1,1,1],timestamp:0,state:"observed"})).toThrow();
     expect(() => decodeSpatial({type:"spatial_scene",scene_revision:1,shared_frame_id:"s",odom_reference_id:"o",objects_ref:{epoch:"e",id:"i",revision:1},objects:Array(257).fill({})})).toThrow();
   });
-  it("plays executed motion at half speed, holds the endpoint, and hides on exact arrival", () => {
+  it("leads the physical trajectory, holds the endpoint, and hides on exact arrival", () => {
     let now = 0;
     const sent: string[] = [];
     const c = new SpatialController({send: t => sent.push(t), now: () => now, clientId: () => "client"});
     c.apply(preview());
-    for (let i = 0; i < 8; i++) { now += .25; c.tick(.25, true, true); }
+    expect(c.ownsArmPreview).toBe(true);
+    for (let i = 0; i < 4; i++) { now += .2; c.tick(.2, true, true); }
     expect(c.previewJoints).toEqual({j: 1});
-    for (let i = 0; i < 16; i++) { now += .25; c.tick(.25, true, true); }
+    for (let i = 0; i < 4; i++) { now += .2; c.tick(.2, true, true); }
+    expect(now).toBeLessThan(2);
+    expect(c.previewJoints).toEqual({j: 2});
+    now += .2; c.tick(.2, true, true);
     expect(c.previewJoints).toEqual({j: 2});
     c.apply({type: "spatial_task", task_id: "task", phase: "executing", revision: 1,
       arrived_operation_id: "another-operation"});
@@ -26,6 +30,7 @@ describe("spatial protocol and presentation", () => {
     c.apply({type: "spatial_task", task_id: "task", phase: "executing", revision: 2,
       arrived_operation_id: "op"});
     expect(c.previewJoints).toBeNull();
+    expect(c.ownsArmPreview).toBe(false);
     expect(sent).toEqual([]);
   });
 
@@ -35,7 +40,7 @@ describe("spatial protocol and presentation", () => {
     c.apply(preview());
     now = .2;
     c.tick(.2, true, true);
-    expect(c.previewJoints?.j).toBeCloseTo(.1);
+    expect(c.previewJoints?.j).toBeCloseTo(.25);
     c.apply({type: "spatial_task", task_id: "task", phase: "executing", revision: 1,
       arrived_operation_id: "op"});
     expect(c.previewJoints).toBeNull();
@@ -284,7 +289,7 @@ it("clears only the edit while Execute is unresolved and continues the motion gh
   expect(c.draft).toBeNull();
   expect(c.editable).toBe(true);
   for (let i = 1; i <= 5; i++) { time(i / 4); c.tick(.25, true); }
-  expect(c.previewJoints?.j).toBeCloseTo(.625);
+  expect(c.previewJoints?.j).toBeCloseTo(1.5625);
   expect(sent.at(-1)).toMatchObject({type: "interaction_request", action: "cancel_acquire"});
   c.apply({type: "spatial_intent_result", request_id: String(execute.request_id), status: "accepted", task_id: "task"});
   c.apply({type: "spatial_task", task_id: "task", phase: "terminal", outcome: "completed"});
@@ -316,7 +321,7 @@ it("applies a catalogue clear before old deferred assets can restore boxes", () 
 });
 
 
-it("stages only the verified held attachment and preserves it across catalogue clear", () => {
+it.each(["held", "uncertain"] as const)("stages a matching %s attachment after catalogue clear", (heldState) => {
   const {c, sent, state, release, time} = stagedBox(false, false);
   const attachment = {
     object_id: "a", observation_revision: 1, attachment_revision: 2, group_id: "manipulator",
@@ -327,7 +332,7 @@ it("stages only the verified held attachment and preserves it across catalogue c
   const pose = {position: [0, 1, 2] as [number, number, number], orientation: [0, 0, 0, 1] as [number, number, number, number]};
   c.updateHeldPose(pose, 0);
   expect(c.begin("a")).toBe(false);
-  c.apply({type: "spatial_held_object", revision: 2, held_object: {...attachment, state: "held"}});
+  c.apply({type: "spatial_held_object", revision: 2, held_object: {...attachment, state: heldState}});
   c.apply({type: "spatial_held_object", revision: 1, held_object: null});
   c.updateHeldPose(pose, 0);
   c.applyCatalogClear(1, 2);

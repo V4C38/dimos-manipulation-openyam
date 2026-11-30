@@ -52,6 +52,7 @@ class SpatialObject:
     timestamp: float
     state: Literal["observed", "held", "uncertain"] = "observed"
     confidence: float | None = None
+    display_bottom_extension_m: float | None = None
 
     @classmethod
     def decode(cls, data: dict[str, Any]) -> SpatialObject:
@@ -66,19 +67,28 @@ class SpatialObject:
         confidence = None if raw_confidence is None else finite_number(raw_confidence, "confidence")
         if confidence is not None and not 0 <= confidence <= 1:
             raise ValueError("invalid detection confidence")
+        raw_extension = data.get("display_bottom_extension_m")
+        extension = (
+            None if raw_extension is None
+            else finite_number(raw_extension, "display_bottom_extension_m")
+        )
+        if extension is not None and extension < 0:
+            raise ValueError("invalid display bottom extension")
         return cls(
             required_identifier(data.get("object_id"), "object_id"),
             nonnegative_integer(data.get("observation_revision"), "observation_revision"),
             required_identifier(data.get("label"), "label"),
             (position[0], position[1], position[2]), _quaternion(data.get("orientation")),
             (size[0], size[1], size[2]), finite_number(data.get("timestamp"), "timestamp"),
-            state, confidence,
+            state, confidence, extension,
         )
 
     def wire(self) -> dict[str, Any]:
         body = asdict(self)
         if self.confidence is None:
             body.pop("confidence")
+        if self.display_bottom_extension_m is None:
+            body.pop("display_bottom_extension_m")
         for field in ("position", "orientation", "size"):
             body[field] = list(body[field])
         return body

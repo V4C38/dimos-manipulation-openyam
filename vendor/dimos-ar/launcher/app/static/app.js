@@ -150,7 +150,6 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-can-setup-2"
       if (refreshProfiles) void refreshRobotProfiles();
       if (rememberedSource.startsWith("device:")) void refreshRobotDiscovery();
     }
-    agentConfig.classList.toggle("hidden", !spec.agent);
     syncConfigCards();
     syncHardwareSetup();
     if (manipulation) void refreshPlanner();
@@ -175,7 +174,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-can-setup-2"
       select.append(option);
     }
     if (selected.startsWith("device:") && ![...select.options].some(option => option.value === selected)) add(selected, `${selected.slice(7)} (${missing})`);
-    select.value = selected;
+    select.value = [...select.options].some(option => option.value === selected) ? selected : "auto";
   }
 
   function manipulationSelected() { return configuration.manipulation; }
@@ -1200,6 +1199,7 @@ import { launcherPresentation } from "./presentation.mjs?v=launcher-can-setup-2"
   });
   function syncSource() {
     const simulated = $("robotSource").value === "simulated";
+    agentConfig.classList.toggle("hidden", !configuration.spec?.agent);
 
     const replayRow = $("replayRow");
     const wasHidden = replayRow.classList.contains("hidden");

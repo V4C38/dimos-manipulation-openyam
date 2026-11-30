@@ -99,10 +99,10 @@ class ManipulationIntentModule(Module):
 
         with self._lock:
             if self._held is not None and (
-                self._held.object_id != intent.object_id or self._held.state != "held"
+                self._held.object_id != intent.object_id or self._held.state == "lifting"
                 or self._held.attachment_revision != intent.attachment_revision or bool(intent.attempt_id)
             ):
-                raise RuntimeError("another object is held or holding is uncertain")
+                raise RuntimeError("Held attachment changed or pickup is already active")
             if self._held is None and intent.attachment_revision is not None:
                 raise RuntimeError("Held attachment changed")
         context = TaskContext(
@@ -192,7 +192,7 @@ class ManipulationIntentModule(Module):
         with self._lock:
             held = self._held
             if held is not None and (
-                held.object_id != target.object_id or held.state != "held"
+                held.object_id != target.object_id or held.state == "lifting"
                 or held.attachment_revision != target.attachment_revision
             ):
                 raise ValueError("Held attachment changed")
@@ -241,11 +241,10 @@ class ManipulationIntentModule(Module):
         except Exception:
             logging.getLogger(__name__).exception("Task %s agent release failed", task_id)
         with self._lock:
-            held = self._held is not None
             if self._held is not None and self._held.state != "uncertain":
                 self._held = replace(self._held, state="uncertain")
                 self._held_revision += 1
-        self.ledger.finish(task_id, "cancelled", reason, uncertain=retirement_uncertain or held)
+        self.ledger.finish(task_id, "cancelled", reason, uncertain=retirement_uncertain)
 
     @rpc
     def ar_spatial_heartbeat(self, actor_session: str, control_epoch: str, deadline: float) -> None:
@@ -286,7 +285,6 @@ class ManipulationIntentModule(Module):
             # new command. Keep uncertain context rather than losing the object.
             if held is not None:
                 held = replace(held, state="uncertain")
-                self.ledger.record_late_hold(task_id)
             else:
                 return
         with self._lock:
@@ -354,18 +352,18 @@ class ManipulationIntentModule(Module):
                 return False
             generation = self._resume_generation
             held = self._held
-            if held is None:
+            resolved = self.ledger.resolve_stopped_motion()
+            if held is None or held.state != "uncertain":
                 self._resume_confirmed = False
-                return self.ledger.resolve_stopped_motion()
-            if held.state != "uncertain":
-                self._resume_confirmed = False
-                return False
+                return resolved
             task_ids = (task.task_id for task in reversed(self.ledger.snapshot()))
             intent = next((item for item in map(self.ledger.resolve, task_ids)
                            if item.object_id == held.object_id), None)
             if intent is None:
                 self._resume_confirmed = False
-                return False
+                return resolved
+        if resolved:
+            self._emit_snapshot()
         try:
             cleared = self._task_runtime.ar_reconcile_empty_payload(
                 intent.group_id, held.object_id, held.attachment_revision,
@@ -382,7 +380,6 @@ class ManipulationIntentModule(Module):
             self._resume_confirmed = False
             self._held = None
             self._held_revision += 1
-            self.ledger.resolve_stopped_motion()
         return True
 
     @rpc
@@ -477,12 +474,16 @@ class ManipulationIntentModule(Module):
             with self._lock:
                 self._held = held
                 self._held_revision += 1
+            logger.info(
+                "OpenYAM spatial task %s for %s %s with %s grasp attempts (%s): %s",
+                task_id, intent.object_id, "completed" if result.success else "failed",
+                result.metadata.get("grasp_attempts"), result.error_code, result.message,
+            )
             self.ledger.finish(
                 task_id,
                 "completed" if result.success else "failed",
                 result.message,
-                uncertain=bool(result.metadata.get("effect_uncertain"))
-                or (held is not None and held.state == "uncertain"),
+                uncertain=bool(result.metadata.get("effect_uncertain")),
             )
             return result.to_skill_result()
         except Exception as exc:
@@ -491,7 +492,7 @@ class ManipulationIntentModule(Module):
                     self._held = replace(self._held, state="uncertain")
                     self._held_revision += 1
             self.ledger.finish(
-                task_id, "failed", str(exc), uncertain=workflow_started or self._held is not None
+                task_id, "failed", str(exc), uncertain=workflow_started
             )
             raise
         finally:

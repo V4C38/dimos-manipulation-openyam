@@ -1,5 +1,6 @@
-import type { Quat, Vec3 } from "@dimos-ar-client/ClientContracts";
-import { normalizeQuat, rotateVecByQuat, requireVec3, applyBasis as apply, transposeBasis as transpose, changeBasisQuat, remapPoseQuat, type Mat3 } from "@dimos-ar-client/localization/ClientTracking";
+import type { Object3D } from "three";
+import type { Quat, ReadonlyFacts, Vec3 } from "@dimos-ar-client/ClientContracts";
+import { mapToClientTrackingPose, type ClientTrackingOrigin, normalizeQuat, rotateVecByQuat, requireVec3, applyBasis as apply, transposeBasis as transpose, changeBasisQuat, remapPoseQuat, type Mat3 } from "@dimos-ar-client/localization/ClientTracking";
 
 type PositionOrientation = {
   readonly position: Readonly<Vec3>;
@@ -44,6 +45,20 @@ export function clientTrackingToWebxrPose(pose: PositionOrientation): { position
     position: clientTrackingToWebxrPoint(pose.position),
     orientation: clientTrackingToWebxrQuat(pose.orientation),
   };
+}
+
+export function placeObjectAtMapPose(
+  object: Object3D,
+  pose: PositionOrientation | undefined,
+  origin: ReadonlyFacts<ClientTrackingOrigin>,
+): void {
+  if (!pose) {
+    object.visible = false;
+    return;
+  }
+  const transformed = clientTrackingToWebxrPose(mapToClientTrackingPose(pose, origin));
+  object.position.fromArray(transformed.position);
+  object.quaternion.fromArray(transformed.orientation);
 }
 
 // Optical local axes are fixed (+X right, +Y down, +Z forward).

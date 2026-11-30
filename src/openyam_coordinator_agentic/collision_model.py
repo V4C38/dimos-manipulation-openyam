@@ -46,7 +46,7 @@ def build_collision_model(
     """Refuse to regenerate authored geometry with the historical algorithm."""
     raise RuntimeError(
         "Historical generator omits the authored 20 mm distal extension. "
-        "Use the checksum-protected workspace-config assets; regeneration requires "
+        "Use the checksum-protected workspace assets; regeneration requires "
         "a separately reviewed geometry migration."
     )
 

@@ -74,6 +74,7 @@ export interface ManipulationSnapshot {
 
 export interface ManipulationFacts {
   available: boolean;
+  payloadHeld?: boolean;
   fresh: boolean;
   selected: boolean;
   targetOffset: boolean;
@@ -87,6 +88,7 @@ export interface ManipulationFacts {
   stopped: boolean;
   stopConfirmed: boolean;
   resumeRequestAvailable?: boolean;
+  resetAfterResumeAvailable?: boolean;
   pendingControl: boolean;
   following: boolean;
   followingSettled?: boolean;
@@ -102,7 +104,7 @@ export interface ManipulationFacts {
 export function deriveManipulationSnapshot(
   facts: ManipulationFacts,
 ): ManipulationSnapshot {
-  const canManipulate =
+  const canControl =
     facts.available &&
     !facts.readOnly &&
     facts.fresh &&
@@ -110,7 +112,13 @@ export function deriveManipulationSnapshot(
     !facts.executing &&
     !facts.resetting &&
     !facts.pendingControl;
-  const ready = canManipulate && !facts.planning && !facts.dragging;
+  const canManipulate = canControl && !facts.payloadHeld;
+  const idle = !facts.planning && !facts.dragging;
+  const canReset = (canControl && idle) || (
+    facts.stopped && facts.fresh && !facts.readOnly && !facts.pendingControl &&
+    facts.resetAfterResumeAvailable === true
+  );
+  const ready = idle && canManipulate;
   const hasDraft = facts.targetOffset || facts.gripperDraft;
   let activity = "Idle";
   if (facts.stopped) activity = "Stopped";
@@ -133,7 +141,7 @@ export function deriveManipulationSnapshot(
     activity,
     canPreview: facts.selected && facts.targetOffset && ready,
     canExecute: facts.selected && hasDraft && ready,
-    canReset: ready,
+    canReset,
     canManipulate,
     canStop: !facts.readOnly && !facts.stopped,
     canResume: !facts.readOnly && facts.stopped &&
@@ -410,13 +418,15 @@ export interface EndEffectorStatusInput {
   stopped: boolean;
   moving: boolean;
   rejection: { message: string } | null;
+  taskOutcome?: ClientNotification;
 }
 
 function notification(input: EndEffectorStatusInput): ClientNotification | null {
   if (!input.fresh) return { key: "feedback", text: "No feedback", tone: "warning", glyph: "warning" };
   if (input.stopped) return null;
   if (input.moving) return { key: "moving", text: "Executing", tone: "neutral", glyph: "busy" };
-  if (input.blocked) return { key: "blocked", text: input.blockedLabel ?? "Executing", tone: "neutral", glyph: "stop" };
+  if (input.taskOutcome) return input.taskOutcome;
+  if (input.blocked) return { key: "blocked", text: input.blockedLabel ?? "Executing", tone: "neutral" };
   if (input.rejection) return { key: `ik:${input.rejection.message}`, text: input.rejection.message,
     tone: "warning", glyph: "warning" };
   return null;
@@ -428,9 +438,16 @@ export class EndEffectorStatus {
   private startedAt = 0;
   private clearedAt: number | null = null;
   private fadeFrom = 0;
+  private taskOutcomeKey: string | undefined;
+  private taskOutcomeAt = 0;
 
   sample(input: EndEffectorStatusInput, now: number) {
-    const next = notification(input);
+    if (input.taskOutcome?.key !== this.taskOutcomeKey) {
+      this.taskOutcomeKey = input.taskOutcome?.key;
+      this.taskOutcomeAt = now;
+    }
+    const outcomeVisible = input.taskOutcome && now - this.taskOutcomeAt < (input.taskOutcome.durationS ?? 6);
+    const next = notification(outcomeVisible ? input : { ...input, taskOutcome: undefined });
     if (next && (next.key !== this.current?.key || this.clearedAt !== null)) {
       this.current = next;
       this.startedAt = now;

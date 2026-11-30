@@ -20,10 +20,13 @@ from openyam_coordinator_agentic.dense_scene_registration import DenseObjectScen
 from openyam_coordinator_agentic.observation_registry import ObservationRegistry
 
 
-def test_clear_publishes_empty_observations_and_keeps_the_raw_scene():
+def test_catalog_and_clear_omit_retained_pickup_geometry():
     registry = ObservationRegistry()
+    camera_geometry = SimpleNamespace(
+        pointcloud=PointCloud2.from_numpy(np.array([[0, 0, .1]], dtype=np.float32)),
+    )
     observed, confirmed_held = registry.replace_labels(
-        None, [("cup", (0.0, 0.0, 0.1), 10.0, object()),
+        None, [("cup", (0.0, 0.0, 0.1), 10.0, camera_geometry),
                ("block", (0.1, 0.0, 0.1), 10.0, object())],
     )
     registry.set_state(confirmed_held.object_id, "held")
@@ -31,9 +34,13 @@ def test_clear_publishes_empty_observations_and_keeps_the_raw_scene():
     owner = SimpleNamespace(
         registry=registry, _scene_commit_lock=threading.RLock(), _cleared_at=0,
         _clear_revision=None, _latest_scene_snapshot=frozen_rgbd,
-        config=SimpleNamespace(target_frame="world"), objects=Mock(),
+        config=SimpleNamespace(target_frame="world", support_plane_z_m=0), objects=Mock(),
         detections_3d=Mock(), pointcloud=Mock(),
+        _describe=lambda observation: {"object_id": observation.object_id},
     )
+    boxes, points = DenseObjectSceneRegistrationModule.get_spatial_scene(owner)
+    assert boxes == [{"object_id": observed.object_id}]
+    assert [point["object_id"] for point in points] == [observed.object_id]
     DenseObjectSceneRegistrationModule.clear_workbench_observations(owner)
     assert owner.objects.publish.call_args.args == ([],)
     assert len(owner.detections_3d.publish.call_args.args[0].detections) == 0
@@ -41,6 +48,7 @@ def test_clear_publishes_empty_observations_and_keeps_the_raw_scene():
     assert owner._clear_revision == registry.revision
     assert owner._latest_scene_snapshot is frozen_rgbd
     assert registry.resolve(confirmed_held.object_id).state == "held"
+    assert DenseObjectSceneRegistrationModule.get_spatial_scene(owner) == ([], [])
     with pytest.raises(LookupError):
         registry.resolve(observed.object_id)
 

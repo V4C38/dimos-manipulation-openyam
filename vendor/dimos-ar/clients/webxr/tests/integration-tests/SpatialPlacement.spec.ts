@@ -165,14 +165,31 @@ test("box drag carries its laser contact and explicit Execute presents both reta
   await setSelection(page, 1);
   await setSelection(page, 0);
   for (const [index, stage] of stages.entries()) {
+    const selected = index === 0;
+    await page.evaluate(value => {
+      const app = (window as any).xb.core.scene.children.find((o: any) => o.client?.manipulation);
+      app.client.setRobotSelected(value);
+    }, selected);
     if (index > 0) publishStage(runtime.send, index);
     await expect.poll(() => page.evaluate(() => {
       const app = (window as any).xb.core.scene.children.find((o: any) => o.client?.manipulation);
       const { spatial } = app.client.session;
       return { sourceCount: spatial.objects.length, target: spatial.placingTarget?.object_id,
         rendered: !!app.client.spatial.renderer.draftCollider,
-        ghost: app.client.spatial.object.getObjectByName("SpatialPreview")?.visible === true };
-    })).toEqual({ sourceCount: 0, target: "observed-cup", rendered: true, ghost: true });
+        ghost: app.client.spatial.object.getObjectByName("SpatialPreview")?.visible === true,
+        manualGhost: app.client.manipulation.object.getObjectByName("Arm preview geometry")?.visible,
+        selected: app.client.isRobotSelected() };
+    })).toEqual({ sourceCount: 0, target: "observed-cup", rendered: true, ghost: true,
+      manualGhost: false, selected });
+    const endpoint = Object.fromEntries(names.map((name, joint) =>
+      [name, stage.trajectory.trajectory.at(-1)!.positions[joint]]));
+    await expect.poll(() => page.evaluate(() => {
+      const app = (window as any).xb.core.scene.children.find((o: any) => o.client?.manipulation);
+      return app.client.session.spatial.previewJoints;
+    })).toEqual(endpoint);
+    if (selected) {
+      await page.screenshot({ path: "../../Review Data/webxr/playwright/spatial-placement-execution.png" });
+    }
     runtime.send({ type: "spatial_task", task_id: "placement-task", phase: "executing",
       arrived_operation_id: stage.previewId, revision: ++taskRevision });
     await expect.poll(() => page.evaluate(() => {
@@ -184,11 +201,15 @@ test("box drag carries its laser contact and explicit Execute presents both reta
     outcome: "completed", revision: ++taskRevision });
   await expect.poll(() => page.evaluate(() => {
     const app = (window as any).xb.core.scene.children.find((o: any) => o.client?.manipulation);
+    const armNote = app.client.manipulation.object.getObjectByName("End effector status");
     return { outcome: app.client.session.spatial.task?.outcome,
       notification: app.client.notifications.center.snapshot().notification?.text,
       glyph: app.client.notifications.center.snapshot().notification?.glyph,
+      armCheck: armNote?.visible && armNote.getObjectByName("Animated success glyph")?.visible,
+      viewerCheck: app.client.notifications.object.getObjectByName("Animated success glyph")?.visible,
       rendered: !!app.client.spatial.renderer.draftCollider };
-  })).toEqual({ outcome: "completed", notification: "Placement: completed", glyph: "check", rendered: false });
+  })).toEqual({ outcome: "completed", notification: "Placement: completed", glyph: "check",
+    armCheck: true, viewerCheck: true, rendered: false });
   expect(submitted.object_id).toBe("observed-cup");
   expect(executed).toEqual([retained, insertion]);
   expect(runtime.commands.filter(c => c.type === "spatial_intent_request" && c.action === "execute")).toHaveLength(1);
@@ -197,6 +218,12 @@ test("box drag carries its laser contact and explicit Execute presents both reta
   await setSelection(page, 1);
   await setSelection(page, 0);
   expect(runtime.commands.filter(c => c.type === "spatial_intent_request" && c.action === "execute")).toHaveLength(1);
+  await expect.poll(() => page.evaluate(() => {
+    const app = (window as any).xb.core.scene.children.find((o: any) => o.client?.manipulation);
+    const armNote = app.client.manipulation.object.getObjectByName("End effector status");
+    return [armNote, app.client.notifications.object].every(note =>
+      note?.getObjectByName("Success ring")?.geometry.drawRange.count > 0);
+  })).toBe(true);
   await page.screenshot({ path: "../../Review Data/webxr/playwright/spatial-placement.png" });
   runtime.close();
 });

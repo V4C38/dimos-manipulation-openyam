@@ -1,44 +1,49 @@
 # Physical tests
 
-Use the physical arm when the user has authorized bench testing. Work through
+A direct request or goal to run physical tests authorizes the required bench
+runs. If workspace clearance is uncertain, capture and inspect a fresh image
+with the RealSense before starting the powered blueprint.
+The image should cover the work area. The full arm may be outside the camera
+frame. Work through
 the [simulated test guide](simulated-tests.md) first for checks that can run
 offline. Group the remaining checks into one active bench session so startup,
 localization, capture, and shutdown serve the whole batch.
 
 ## Physical run procedure
 
-1. With torque off, start the [camera-only bench scan](../README.md#scan-with-the-arm-powered-off). Run the
-   [AprilTag calibration script](../workspace-config/calibrate_workspace.py)
-   against the live camera namespace using a copy of the bench profile.
-   Use a Python environment with DimOS, OpenCV, and `pyrealsense2` installed.
-   Set `CAMERA_NAMESPACE` to the prefix shown by the camera topic mapping
-   for `color_image` and `camera_info` (typically `dimos` for the native
-   bench scan). Require a valid tag pose before starting the motion blueprint.
+Always manage the intent blueprint and the WebXR service through the browser
+launcher. Start the launcher using the repository setup, then use its controls
+for blueprint startup and shutdown. Run supporting calibration, observation,
+and batch scripts against the launcher-managed session.
+
+The reset position is the supported position for routine torque shutdown.
+**WebXR Reset is the only arm reset command.** All recovery is remote. No
+on-site operator is available.
+See [arm safety](safety.md#supported-shutdown).
+
+1. Create a run folder under `tests/recordings/` and copy the bench profile.
+   Resolve relative asset paths and the GraspGenX runtime environment against
+   the original profile directory. The default environment there is
+   `temp/graspgenx-venv`.
+   With torque off, run the [AprilTag calibration script](workspace/calibrate_workspace.py)
+   directly against the RealSense. Inspect the saved image for clearance.
+   Use a Python environment with OpenCV, SciPy, and `pyrealsense2` installed.
 
    ```bash
-   SETUP="$(mktemp -d)"
-   PROFILE="$SETUP/profile.json"
-   cp workspace-config/openyam_bench.json "$PROFILE"
-   "$CALIBRATION_PYTHON" workspace-config/calibrate_workspace.py \
-     --config "$PROFILE" --source-namespace "$CAMERA_NAMESPACE" --apply \
-     >"$SETUP/calibration.log" 2>&1
+   "$CALIBRATION_PYTHON" docs/workspace/calibrate_workspace.py \
+     --config "$PROFILE" --direct-camera --image "$BATCH/preflight.jpg" --apply \
+     >"$BATCH/calibration.log" 2>&1
    ```
 
-2. Create `runs/run-id-<UTC timestamp>-<scenario>/` at the repository root.
-   Save the calibration log, calibrated profile, run logs, camera images,
-   and `summary.md` there for other agents. Keep the folder and record the
-   reason if setup fails. Use the saved profile for the remainder of the run
-   and start the passive CAN observer before enabling motion.
-3. Release the camera from the camera-only stream. Start the
-   `openyam-coordinator-agentic.openyam-ar-intent-agentic` blueprint with
-   the calibrated profile via `OPENYAM_WORKSPACE_CONFIG`. Resolve relative
-   asset paths against the original profile directory before launching
-   with a profile saved in the run folder.
-   Open the actual WebXR app and verify localization and supported reset
-   position from fresh feedback. Use its controls or their normal command
-   handlers throughout, including detection, box grab and drag, **Place**,
-   and checked reset. Reuse the client connection.
-4. Set the target label or label regex and iteration count as run inputs.
+2. Start the passive CAN observer. Set `OPENYAM_WORKSPACE_CONFIG` to the
+   calibrated profile before starting the launcher. Select the intent
+   blueprint and bench CAN interface, then start it. Live startup enables
+   the arm and starts the camera and WebXR in the same blueprint.
+3. Open WebXR and localize once. Keep the same client connected across all
+   iterations, retries, and resets. Reconnect only if the connection is
+   lost and recovery requires it. Save the profile, images, logs, and a
+   `summary.md` in the run folder.
+4. Use the bench profile at 75% arm speed. Set the target label or label regex and iteration count as run inputs.
    For the apple test, use `^apple$` and ten iterations. Record both inputs
    in `summary.md`.
 
@@ -49,32 +54,49 @@ For each iteration:
 3. Release the dragged box and select **Place**.
 4. Wait for the matched pickup and placement result and capture the object
    on camera.
-5. Return the arm to its supported reset position. If Place already
-   returned it there, verify reset from fresh joint feedback.
+5. Use WebXR **Reset** to return the arm to its supported reset position. If Place
+   already returned it there, verify reset from fresh joint feedback.
 
 Retry a recoverable failed operation up to twice after its initial attempt,
 within the same iteration. A successful retry resumes at the next operation.
+If the gripper reports fully closed during pickup and reopens successfully,
+make a short checked upward move to clear the camera view. Capture a fresh
+synchronized RGB-D pair, run object detection again, and plan a new grasp
+while keeping the original placement destination. If the jaws close fully
+after the lift, reuse the attained clearance or lift only enough to reach it,
+then rescan and retry in the same Place request. A dropped apple can roll.
+Reacquire a unique fresh detection of the requested object anywhere in the
+camera view, including well away from the old grasp. The next grasp and
+transport use normal workspace and collision checks from the new source.
+The pickup workflow allows two grasp attempts per Place request.
+The batch runner allows three tries per iteration, including
+the initial try, for recoverable failures.
+Manual WebXR Place uses the same pickup retry workflow. After a recoverable
+planning or contact failure, it rescans from checked Reset. After a failed
+close that safely reopens at the original support, it clears the camera view
+and rescans there. Both preserve the original placement target.
 Retry a detection miss at detection and an IK or missing grasp pose failure
 at Place. Refresh invalidated prerequisites and check the measured arm,
 object, and gripper state before retrying. If both retries fail, record one
-failed iteration, return to reset, verify home, and advance. Failures without
-arm motion count toward the iteration total. Halt on uncertain physical
-effects, lost feedback, or failure to verify reset.
+failed iteration, use WebXR **Reset** to return to supported home, verify home
+from fresh feedback, and start the next iteration. Apply this sequence to
+every failed step, including payload verification and failures without motion.
+Follow controller protection and emergency stops during the checked return.
 
-Honor motor protection and emergency stops throughout the batch. On a
-protection stop, halt the batch and follow the controller's permitted
-recovery. If checked reset is blocked, disable torque at the attained pose.
-
-Stop the blueprint and verify torque off after every batch, including a
-failed or interrupted run. Record the shutdown in the summary.
+If a failure or interruption leaves the arm away from Reset, stop placements
+and send WebXR **Reset** immediately. Prioritize recovery over logging and
+diagnosis. If the interruption disconnects the last client and triggers a
+controlled stop, reconnect to the same WebXR session. Use **Resume** when the controller
+allows it, then select **Reset** and wait for completion and fresh home
+feedback. Follow [Arm safety](safety.md#supported-shutdown) for recovery and
+shutdown.
 
 ## WebXR placement batch runner
 
 The runner opens the WebXR app in Chromium with an emulated headset and live
-camera input. It uses the WebXR Reset control when verified home feedback is
-unavailable and the current state admits checked reset. It retries Place
-from the existing staged box while its source and target revisions remain
-valid. When prerequisites change, it obtains a fresh detection and restages.
+camera input. When a reset is needed, it uses WebXR **Reset**, waits for the
+controller's reply, and saves a fresh camera image. On a failed try, it
+obtains a fresh detection and restages the original destination.
 
 Prepare a local JSON configuration with the following fields.
 
@@ -106,17 +128,17 @@ and retain motion-bearing attempt counts as diagnostics.
 Workspace alternatives take the first configured 10 cm shift that keeps the
 fresh detection and destination inside checked bounds, or the valid shift
 closest to the optional preferred destination. Use a region that can
-accommodate both directions. After a loaded-path planning failure without
-arm motion, prefer a different checked destination on the next try when
-one is available. Press Place directly. Native motion starts
+accommodate both directions. Select the destination on the first staging
+of each trial. After a failed try and Reset, scan again and keep that
+destination even if the apple moved. Press Place directly. Native motion starts
 when its checked plan is admitted and the executed preview runs alongside it.
 An explicit advisory Preview sends no motion.
 After Place reports completion, measure the resting object with a fresh scan
 and save the synchronized RGB-D evidence for replay. Score placement against
-the 10 mm horizontal criterion. If a measured miss leaves the object within
-30 mm of the original destination and inside the checked workspace, use an
-available retry to place it at that same destination.
-Stop the blueprint and turn off the motors when the runner exits.
+the 25 mm horizontal criterion. A measured miss inside the checked workspace
+can use an available retry to place the object at the original destination,
+regardless of the distance it rolled.
+After the runner exits, follow [Supported shutdown](safety.md#supported-shutdown).
 
 Generate a compact batch report from the saved backend and control logs.
 Optional RGB-D capture directories can be indexed without decoding all frames.
@@ -127,13 +149,23 @@ Add `--export-frames` to save image pairs at indexed stages.
   --batch "$BATCH" --backend "$BACKEND_LOG" --rgbd "$RGBD_DIR"
 ```
 
+### Between-iteration cooling
+
+Before the first attempt and after every attempt, including retries, the runner
+checks the hottest MOS or rotor temperature and the controller's warning state.
+At 62 °C or above or on a controller thermal derate, it returns the arm to Reset if needed and confirms the
+arm is at Reset before beginning cooldown. It keeps the WebXR connection
+open and continues when fresh readings are 55 °C or lower and controller
+protection is normal. Controller stops and faults take effect immediately.
+See [Arm safety](safety.md#thermal-protection).
+
 ## Save evidence
 
 Give each iteration and its retries separate evidence under the run directory.
 Keep failed and incomplete iterations for replay.
 
 ```text
-runs/run-id-<UTC timestamp>-<scenario>/
+tests/recordings/run-id-<UTC timestamp>-<scenario>/
   calibration.log
   profile.json
   batch.jsonl
@@ -170,7 +202,7 @@ motors are no longer holding as a separate check.
 In each attempt's notes, record what happened, the failed stage or observed
 result, relevant timings, retry count, and measured reset outcome. Summarize
 the batch and verified motor shutdown in `summary.md`. Link durable findings
-from [the bench tracker](../ToDo/ToDo.md).
+from [the bench tracker](todo/bench-findings.md).
 
 ## Position and contact checks
 

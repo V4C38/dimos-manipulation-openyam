@@ -15,12 +15,15 @@ from pydantic import Field
 from dimos.core.core import rpc
 from dimos.manipulation.manipulation_module import ManipulationModule, ManipulationModuleConfig
 from dimos.manipulation.manipulation_spec import ManipulationSpec
+from dimos.manipulation.planning.groups.models import PlanningGroupSelection
 from dimos.manipulation.planning.kinematics.config import (
     ManipulationKinematicsConfig,
     PinkKinematicsConfig,
 )
+from dimos.manipulation.planning.monitor.world_monitor import WorldMonitor
 from dimos.manipulation.planning.planners.config import CartesianPathConfig
 from dimos.manipulation.planning.spec.models import GeneratedPlan, IKResult, PlanningResult
+from dimos.manipulation.planning.spec.protocols import PlannerSpec
 from dimos.msgs.geometry_msgs.Pose import Pose
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
@@ -43,6 +46,18 @@ def pose_error(actual: PoseStamped, target: PoseStamped) -> tuple[float, float]:
     if not np.isfinite(distance) or not np.isfinite(angle):
         return float("inf"), float("inf")
     return distance, angle
+
+
+def _cartesian_contact_path(
+    monitor: WorldMonitor, planner: PlannerSpec, selection: PlanningGroupSelection,
+    start: JointState, group: str, target: PoseStamped, config: CartesianPathConfig,
+) -> PlanningResult:
+    """RoboPlan requires waypoint zero to match FK of the exact supplied start."""
+    start_pose = monitor.get_group_ee_pose(group, start)
+    return planner.plan_cartesian_path(
+        world=monitor.world, selection=selection, start=start,
+        targets={group: (start_pose, target)}, config=config, check_collision=True,
+    )
 
 
 class CheckedManipulationSpec(ManipulationSpec, Protocol):
@@ -432,16 +447,9 @@ class CheckedManipulationModule(ManipulationModule):
             start = self._final_state(transit)
             if failure := self._grasp_limit_failure([start]):
                 return WorkflowOutcome.fail("PLANNING_FAILED", failure)
-            # IK is approximate. RoboPlan requires waypoint zero to match the
-            # FK of its supplied start joints to 1e-6, not our endpoint tolerance.
-            start_pose = self._world_monitor.get_group_ee_pose(planning_group, start)
-            result = self._planner.plan_cartesian_path(
-                world=self._world_monitor.world,
-                selection=selection,
-                start=start,
-                targets={planning_group: (start_pose, grasp)},
-                config=self._cartesian_config(),
-                check_collision=True,
+            result = _cartesian_contact_path(
+                self._world_monitor, self._planner, selection, start,
+                planning_group, grasp, self._cartesian_config(),
             )
             if not result.is_success() or not result.path:
                 return WorkflowOutcome.fail("PLANNING_FAILED", result.message)
@@ -524,17 +532,9 @@ class CheckedManipulationModule(ManipulationModule):
             try:
                 if not -0.1 <= time.time() - start.ts <= 0.5:
                     raise ValueError("Current joint feedback is stale")
-                start_pose = self._world_monitor.get_group_ee_pose(planning_group, start)
-                # generate_cartesian_plan() resolves a newer joint snapshot internally.
-                # Resolve once here so feedback arriving between RPCs cannot invalidate
-                # waypoint zero. The destination remains the requested absolute pose.
-                result = self._planner.plan_cartesian_path(
-                    world=self._world_monitor.world,
-                    selection=selection,
-                    start=start,
-                    targets={planning_group: (start_pose, target)},
-                    config=self._cartesian_config(),
-                    check_collision=True,
+                result = _cartesian_contact_path(
+                    self._world_monitor, self._planner, selection, start,
+                    planning_group, target, self._cartesian_config(),
                 )
             except (KeyError, RuntimeError, ValueError) as exc:
                 self._finish(epoch, f"Cartesian planning failed: {exc}")

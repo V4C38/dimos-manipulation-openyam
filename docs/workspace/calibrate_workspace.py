@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -97,6 +98,43 @@ def live_color_frames(
     return frames, info, [float(m.ts) for m in messages]
 
 
+def direct_color_frames(
+    seconds: float, serial: str, width: int, height: int
+) -> tuple[list[np.ndarray], object, list[float]]:
+    """Read the fixed RealSense before launching the physical blueprint."""
+    import pyrealsense2 as rs
+
+    pipeline = rs.pipeline()
+    settings = rs.config()
+    settings.enable_device(serial)
+    settings.enable_stream(rs.stream.color, width, height, rs.format.bgr8, 0)
+    active = pipeline.start(settings)
+    try:
+        intr = active.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+        info = SimpleNamespace(
+            width=intr.width,
+            height=intr.height,
+            K=[intr.fx, 0, intr.ppx, 0, intr.fy, intr.ppy, 0, 0, 1],
+            D=intr.coeffs,
+        )
+        frames: list[np.ndarray] = []
+        timestamps: list[float] = []
+        deadline = time.monotonic() + seconds
+        next_capture = time.monotonic()
+        while time.monotonic() < deadline:
+            shots = pipeline.wait_for_frames()
+            now = time.monotonic()
+            if now >= next_capture and (color := shots.get_color_frame()):
+                frames.append(np.asanyarray(color.get_data()).copy())
+                timestamps.append(time.time())
+                next_capture = now + 0.15
+    finally:
+        pipeline.stop()
+    if not frames:
+        raise RuntimeError("No color frames from the configured bench camera")
+    return frames, info, timestamps
+
+
 def detect_tag_pose(
     images: list[np.ndarray], K: np.ndarray, tag_id: int, tag_size: float
 ) -> tuple[np.ndarray, int, float, dict[str, float]]:
@@ -145,16 +183,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=LOCAL / "openyam_bench.json")
     parser.add_argument("--seconds", type=float, default=3, help="Live tag observation duration")
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--direct-camera", action="store_true", help="Open the fixed RealSense directly")
+    source.add_argument(
         "--source-namespace",
-        required=True,
         help="Exact camera publisher namespace, e.g. dimos/RealSenseCamera",
     )
+    parser.add_argument("--image", type=Path, help="Save a color frame for workspace inspection")
     parser.add_argument(
         "--apply", action="store_true", help="Write the aligned camera pose to the profile"
     )
     args = parser.parse_args()
-    if not args.source_namespace.strip("/") or any(c in args.source_namespace for c in "*?#"):
+    if args.source_namespace is not None and (
+        not args.source_namespace.strip("/") or any(c in args.source_namespace for c in "*?#")
+    ):
         parser.error("--source-namespace must select one publisher without wildcards")
     if not 0 < args.seconds <= 30:
         parser.error("--seconds must be between 0 and 30")
@@ -164,7 +206,18 @@ def main() -> None:
     from openyam_coordinator_agentic.bench_profile import BenchProfile
 
     profile = BenchProfile.model_validate(config)
-    images, camera_info, timestamps = live_color_frames(args.seconds, args.source_namespace)
+    if args.direct_camera:
+        perception = config.get("perception", {})
+        images, camera_info, timestamps = direct_color_frames(
+            args.seconds,
+            profile.camera_serial,
+            perception.get("color_width", 1280),
+            perception.get("color_height", 720),
+        )
+    else:
+        images, camera_info, timestamps = live_color_frames(args.seconds, args.source_namespace)
+    if args.image and not cv2.imwrite(str(args.image), images[-1]):
+        raise RuntimeError(f"Could not save the bench image to {args.image}")
     K, link_from_color = camera_link_from_color(camera_info, config["camera_serial"])
     tag_id = profile.calibration_tag_id
     tag_size = profile.calibration_tag_size_m
@@ -194,6 +247,15 @@ def main() -> None:
         "observations": count,
         "mean_reprojection_error_px": rms,
         "camera_translation_m": config["camera_translation_m"],
+        "profile_translation_difference_m": float(
+            np.linalg.norm(world_from_camera_link[:3, 3] - profile.camera_translation_m)
+        ),
+        "profile_rotation_difference_deg": float(
+            np.degrees(
+                (Rotation.from_quat(profile.camera_quaternion_xyzw).inv()
+                 * Rotation.from_matrix(world_from_camera_link[:3, :3])).magnitude()
+            )
+        ),
     }
     print(json.dumps(report, indent=2))
     if args.apply:

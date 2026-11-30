@@ -81,7 +81,7 @@ def main() -> None:
     from openyam_coordinator_agentic.model_roles import select_model_roles
 
     profile = load_workspace_config(
-        args.workspace_profile or root / "workspace-config/openyam_bench.json"
+        args.workspace_profile or root / "docs/workspace/openyam_bench.json"
     )
     roles = select_model_roles(profile.collision_model, OPENYAM)
     roles.hardware_model.load()  # Resolve meshes in the isolated source, without hardware.

@@ -58,14 +58,13 @@ it("preloads the arm and shows a filled moving ghost once a trajectory is sample
     };
     renderer.apply(executing, { slide: .24 }, origin, 1.2, true);
     const base = renderer.object.getObjectByName("base") as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
-    expect(base.material.uniforms.uOpacity.value).toBe(0);
-    expect(tool.material.uniforms.uOpacity.value).toBeGreaterThan(0);
-    expect(tool.material.uniforms.uOpacity.value).toBeLessThan(1);
-    expect(outline.material.uniforms.uOpacity.value).toBe(tool.material.uniforms.uOpacity.value);
+    expect(base.material.uniforms.uOpacity.value).toBe(1);
+    expect(tool.material.uniforms.uOpacity.value).toBe(1);
+    expect(outline.material.uniforms.uOpacity.value).toBe(ARM_VISUAL_STYLE.opacity);
     renderer.apply(executing, { slide: .35 }, origin, 1.3, true);
     expect(tool.material.uniforms.uOpacity.value).toBe(1);
     renderer.apply(executing, { slide: .2 }, origin, 1.4, true);
-    expect(tool.material.uniforms.uOpacity.value).toBe(0);
+    expect(tool.material.uniforms.uOpacity.value).toBe(1);
 
     renderer.apply(state, { slide: .2 }, null, 1.5);
     expect(renderer.object.visible).toBe(false);

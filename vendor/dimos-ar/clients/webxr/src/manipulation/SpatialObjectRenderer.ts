@@ -1,22 +1,24 @@
 import * as THREE from "three";
 import { Text } from "troika-three-text";
 import type { Quat, Vec3, ReadonlyFacts } from "@dimos-ar-client/ClientContracts";
-import { mapToClientTrackingPose, type ClientTrackingOrigin } from "@dimos-ar-client/localization/ClientTracking";
+import type { ClientTrackingOrigin } from "@dimos-ar-client/localization/ClientTracking";
 import { RobotBoundsAnimation, ROBOT_LINE_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
 import type { SpatialObjectPoint } from "@dimos-ar-client/spatial/SpatialProtocol";
 import { registerRayTarget } from "../input/WebXRInteraction";
 import { AdaptiveDashedLineRenderer } from "../presentation/AdaptiveDashedLineRenderer";
 import { disposeTextResources, UI_FONT_REGULAR, syncText } from "../presentation/SceneResources";
 import { RgbdPointMaterial, RgbdPoints } from "../presentation/RgbdPoints";
-import { clientTrackingToWebxrPoint, clientTrackingToWebxrPose } from "../utilities/WebXRCoordinates";
+import { clientTrackingToWebxrPoint, placeObjectAtMapPose } from "../utilities/WebXRCoordinates";
 
 export interface SpatialBox {
   object_id: string; label: string; position: Readonly<Vec3>; orientation: Readonly<Quat>;
   size: Readonly<Vec3>; state: string; confidence?: number; observation_revision?: number;
+  display_bottom_extension_m?: number;
 }
 export interface SpatialDraft {
   object_id: string; position: Readonly<Vec3>; orientation: Readonly<Quat>;
   label?: string; size?: Readonly<Vec3>; confidence?: number;
+  display_bottom_extension_m?: number;
 }
 
 interface BoxView {
@@ -115,8 +117,7 @@ export class SpatialObjectRenderer {
           view.leaving = false;
           view.group.add(view.collider);
         }
-        this.resize(view, box.size);
-        this.pose(view.group, box, origin);
+        this.placeBox(view, box, box.size, origin);
         this.setLabel(view.label, box);
       }
     }
@@ -140,13 +141,26 @@ export class SpatialObjectRenderer {
     const size = draft?.size ?? observed?.size;
     this.setBoxVisible(view, !!size);
     if (!draft || !size) return;
-    this.pose(view.group, draft, origin);
-    this.resize(view, size);
+    this.placeBox(view, draft, size, origin);
     view.collider.userData.spatialObjectId = draft.object_id;
     this.setLabel(view.label, {
       label: draft.label ?? observed?.label ?? "Object",
       confidence: draft.confidence ?? observed?.confidence,
     });
+  }
+
+  private placeBox(
+    view: BoxView, pose: SpatialDraft, size: Readonly<Vec3>,
+    origin: ReadonlyFacts<ClientTrackingOrigin>,
+  ): void {
+    const extension = pose.display_bottom_extension_m ?? 0;
+    this.resize(view, [size[0], size[1], size[2] + extension]);
+    placeObjectAtMapPose(view.group, pose, origin);
+    // Local WebXR Y corresponds to the descriptor's Z. Keep the anchor and
+    // measured point samples fixed while the visual lower face is extended.
+    view.collider.position.y = -extension / 2;
+    view.outline.object.position.y =
+      view.collider.position.y + (view.outline.object.scale.y - 1) * view.collider.scale.y / 2;
   }
 
   tick(deltaS: number): void {
@@ -161,7 +175,8 @@ export class SpatialObjectRenderer {
         continue;
       }
       view.outline.object.scale.set(frame.horizontal, frame.vertical, frame.horizontal);
-      view.outline.object.position.y = (frame.vertical - 1) * view.collider.scale.y / 2;
+      view.outline.object.position.y =
+        view.collider.position.y + (frame.vertical - 1) * view.collider.scale.y / 2;
       view.outline.object.visible = frame.opacity > 0;
       view.outline.setStyle(frame.width, frame.opacity);
       view.label.fillOpacity = frame.opacity / ROBOT_LINE_STYLE.hoverOpacity;
@@ -297,7 +312,7 @@ export class SpatialObjectRenderer {
   }
 
   private boxTop(view: BoxView, target: THREE.Vector3): void {
-    target.setFromMatrixPosition(view.group.matrixWorld);
+    target.copy(view.collider.position).applyMatrix4(view.group.matrixWorld);
     const matrix = view.group.matrixWorld.elements;
     const { x, y, z } = view.collider.scale;
     target.y += (Math.abs(matrix[1]) * x + Math.abs(matrix[5]) * y + Math.abs(matrix[9]) * z) / 2;
@@ -313,16 +328,6 @@ export class SpatialObjectRenderer {
       view.label.quaternion.copy(this.inverseQuaternion).multiply(this.worldQuaternion);
     }
     view.label.position.copy(this.anchor).applyMatrix4(this.inverseMatrix);
-  }
-
-  private pose(
-    node: THREE.Object3D,
-    pose: { position: Readonly<Vec3>; orientation: Readonly<Quat> },
-    origin: ReadonlyFacts<ClientTrackingOrigin>,
-  ): void {
-    const transformed = clientTrackingToWebxrPose(mapToClientTrackingPose(pose, origin));
-    node.position.fromArray(transformed.position);
-    node.quaternion.fromArray(transformed.orientation);
   }
 
   private releaseCloud(view: BoxView): void {

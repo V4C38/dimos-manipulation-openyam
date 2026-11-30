@@ -259,14 +259,6 @@ class IntentLedger:
                 self._active = None
             return current
 
-    def record_late_hold(self, task_id: str) -> None:
-        with self._lock:
-            current = self._progress[task_id]
-            if current.outcome is not None and not current.uncertain:
-                self._progress[task_id] = replace(
-                    current, uncertain=True, revision=current.revision + 1
-                )
-
     def resolve_stopped_motion(self) -> bool:
         """Clear terminal motion uncertainty after native Resume confirms safety."""
         changed = False
@@ -323,8 +315,8 @@ class HeldObject:
         )
 
     def placement_tcp(self, intent: AcceptedIntent) -> Matrix:
-        if intent.object_id != self.object_id or self.state != "held":
-            raise ValueError("placement requires that exact verified held object")
+        if intent.object_id != self.object_id or self.state == "lifting":
+            raise ValueError("placement requires the matching attachment")
         return rigid_matrix(
             np.asarray(intent.native_destination) @ np.linalg.inv(np.asarray(self.tcp_from_object))
         )

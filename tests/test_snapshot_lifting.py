@@ -17,6 +17,18 @@ from openyam_coordinator_agentic.dense_scene_registration import (
 )
 
 
+def test_workbench_frame_getter_uses_the_latest_fresh_color_frame(monkeypatch):
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    monkeypatch.setattr("openyam_coordinator_agentic.dense_scene_registration.time.time", lambda: 100)
+    latest = SimpleNamespace(ts=99.5, to_jpeg_bytes=lambda: b"jpeg")
+    module._receive("_color", latest)
+    module._receive("_color", SimpleNamespace(ts=96))
+    assert module.get_workbench_camera_frame() == {"ts_capture": 99.5, "jpeg": b"jpeg"}
+    assert module.get_workbench_camera_frame(after_ts=99.5) is None
+    module._recent_color.remove(latest)
+    assert module.get_workbench_camera_frame() is None
+
+
 def test_scene_projection_preserves_transformed_float32_coordinates():
     depth = SimpleNamespace(data=np.array([[0, 541, 553], [2000, 619, 794]], dtype=np.uint16), ts=1.05)
     info = SimpleNamespace(frame_id="optical", K=[420., 0., 1., 0., 423., .4, 0., 0., 1.])
@@ -100,12 +112,33 @@ def test_detached_depth_cleanup_preserves_multiple_substantial_surfaces():
     assert _remove_detached_depth_fragments(cloud, 0.002) is cloud
 
 
-def test_apple_boundary_restores_only_nearby_masked_measured_surface(monkeypatch):
+@pytest.mark.parametrize(
+    ("visible_bottom", "visible_top", "fit_valid", "extent"),
+    [(0.003, 0.045, True, 0.023), (0.003, 0.045, False, 0.0),
+     (0.021, 0.045, True, 0.0), (0.003, 0.070, True, 0.0)],
+)
+def test_apple_box_completes_only_a_supported_occluded_extent(
+    visible_bottom, visible_top, fit_valid, extent,
+):
+    from openyam_coordinator_agentic.dense_scene_registration import _display_bottom_extension
+
+    points = np.array([[0.10, -0.40, visible_bottom], [0.18, -0.32, visible_top]])
+    measured = points.copy()
+    shell = (np.array([0.14, -0.36, 0.013]), np.array([0.04, 0.04, 0.033]),
+             0.003, np.zeros(2))
+
+    extension = _display_bottom_extension(*points, -0.02, shell if fit_valid else None)
+
+    np.testing.assert_array_equal(points, measured)
+    assert extension == pytest.approx(extent)
+
+
+def test_apple_boundary_restores_only_nearby_masked_measured_surface():
     from openyam_coordinator_agentic import dense_scene_registration as registration
 
-    monkeypatch.setattr(registration, "fit_apple_shell", lambda *_: (
+    shell_fit = (
         np.array([0, 0, 0.005]), np.repeat(0.035, 3), 0.001, np.array([0.01, 0]),
-    ))
+    )
     cloud = PointCloud2.from_numpy(np.array([[0, 0, 0.04]]), "world", 3)
     depth = SimpleNamespace(data=np.array([[540, 540, 540, 700]], dtype=np.uint16))
     info = SimpleNamespace(K=np.diag([100, 100, 1]).ravel())
@@ -116,7 +149,7 @@ def test_apple_boundary_restores_only_nearby_masked_measured_surface(monkeypatch
 
     updated, restored_mask = registration._restore_apple_mask_boundary(
         cloud, owned_mask, depth, info, SimpleNamespace(to_matrix=lambda: transform),
-        -0.02, 0.002, boundary_mask=boundary_mask,
+        -0.02, 0.002, shell_fit, boundary_mask=boundary_mask,
     )
 
     np.testing.assert_array_equal(restored_mask, [[True, True, False, False]])
@@ -128,12 +161,12 @@ def test_apple_boundary_restores_only_nearby_masked_measured_surface(monkeypatch
     assert (updated.frame_id, updated.ts) == ("world", 3)
 
 
-def test_apple_boundary_continuity_checks_raw_neighbors_before_voxelizing(monkeypatch):
+def test_apple_boundary_continuity_checks_raw_neighbors_before_voxelizing():
     from openyam_coordinator_agentic import dense_scene_registration as registration
 
-    monkeypatch.setattr(registration, "fit_apple_shell", lambda *_: (
+    shell_fit = (
         np.array([0, 0, 0.005]), np.repeat(0.020, 3), 0.001, np.array([0.01, 0]),
-    ))
+    )
     frame = np.full((3, 4), 540, dtype=np.uint16)
     frame[1, 2] = 490
     mask = np.zeros_like(frame, dtype=bool)
@@ -146,7 +179,7 @@ def test_apple_boundary_continuity_checks_raw_neighbors_before_voxelizing(monkey
     _, updated = registration._restore_apple_mask_boundary(
         cloud, mask, SimpleNamespace(data=frame),
         SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel()),
-        SimpleNamespace(to_matrix=lambda: transform), -.02, .002, boundary_mask=boundary,
+        SimpleNamespace(to_matrix=lambda: transform), -.02, .002, shell_fit, boundary_mask=boundary,
     )
 
     assert updated[1, 1]  # Two owned cardinal neighbors at the same depth.
@@ -155,12 +188,12 @@ def test_apple_boundary_continuity_checks_raw_neighbors_before_voxelizing(monkey
     assert not updated[2, 1]  # Another detector owns this ray.
 
 
-def test_live_apple_ownership_continues_only_through_measured_depth(monkeypatch):
+def test_live_apple_ownership_continues_only_through_measured_depth():
     from openyam_coordinator_agentic import dense_scene_registration as registration
 
-    monkeypatch.setattr(registration, "fit_apple_shell", lambda *_: (
+    shell_fit = (
         np.array([0, 0, 0.017]), np.repeat(0.020, 3), 0.001, np.array([0.01, 0]),
-    ))
+    )
     frame = np.array([[530, 533, 530, 530, 530], [530, 530, 602, 530, 530]], dtype=np.uint16)
     mask = np.zeros_like(frame, dtype=bool)
     mask[0, 0] = True
@@ -173,7 +206,7 @@ def test_live_apple_ownership_continues_only_through_measured_depth(monkeypatch)
         cloud, mask, SimpleNamespace(data=frame),
         SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel()),
         SimpleNamespace(to_matrix=lambda: transform),
-        -.02, .002, boundary_mask=mask, unclaimed=unclaimed,
+        -.02, .002, shell_fit, boundary_mask=mask, unclaimed=unclaimed,
     )
 
     np.testing.assert_array_equal(
@@ -181,18 +214,43 @@ def test_live_apple_ownership_continues_only_through_measured_depth(monkeypatch)
     )
 
 
-def test_live_raw_mask_requires_a_supported_apple_shell(monkeypatch):
+def test_live_raw_mask_requires_a_supported_apple_shell():
     from openyam_coordinator_agentic import dense_scene_registration as registration
 
-    monkeypatch.setattr(registration, "fit_apple_shell", lambda *_: None)
     cloud = PointCloud2.from_numpy(np.array([[0, 0, .03]]), "world", 3)
     mask = np.ones((2, 2), dtype=bool)
     original, owned_rays = registration._restore_apple_mask_boundary(
-        cloud, mask, SimpleNamespace(), SimpleNamespace(), None, -.02, .002, unclaimed=~mask,
+        cloud, mask, SimpleNamespace(), SimpleNamespace(), None, -.02, .002, None, unclaimed=~mask,
     )
 
     assert original is cloud
     assert not owned_rays.any()
+
+
+def test_live_apple_rim_checks_depth_color_and_other_ownership():
+    from openyam_coordinator_agentic import dense_scene_registration as registration
+
+    frame = np.full((3, 7), 540, dtype=np.uint16)
+    frame[0, 1] = 500  # Support.
+    depth = SimpleNamespace(data=frame)
+    info = SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel())
+    transform = np.eye(4)
+    transform[2, 3] = -.5
+    mask = np.zeros_like(frame, dtype=bool)
+    mask[1, 1] = True
+    unclaimed = ~mask
+    unclaimed[:, 4] = False
+    color = np.full((*frame.shape, 3), [0, 0, 180], dtype=np.uint8)
+    color[:, 3] = [170, 170, 170]
+
+    registration._extend_apple_depth_boundary(
+        mask, unclaimed, depth, info, transform, np.array([0., 0., .019]),
+        np.repeat(.020, 3), 0., color_bgr=color,
+    )
+
+    assert mask[1, 2]  # Same-depth, same-color continuation just outside the shell.
+    assert not mask[0, 1]
+    assert not mask[:, 3:].any()
 
 
 @pytest.mark.parametrize("mode", ["unchanged", "moved", "stale_frame", "cleared", "cleared_during_depth"])
@@ -284,15 +342,15 @@ def _live_identity_fixture():
     from dimos.msgs.geometry_msgs.Transform import Transform
 
     rows, cols = np.indices((5, 5))
-    points = np.column_stack((cols.ravel() * .001, rows.ravel() * .001, np.ones(25)))
+    points = np.column_stack(((cols.ravel() + 2) * .001, (rows.ravel() + 2) * .001, np.ones(25)))
     cloud = PointCloud2.from_numpy(points, "world", 3.0)
-    depth = SimpleNamespace(data=np.full((8, 8), 1000, dtype=np.uint16), ts=3.0,
+    depth = SimpleNamespace(data=np.full((9, 9), 1000, dtype=np.uint16), ts=3.0,
                             frame_id="optical")
     transform = Transform(frame_id="world", child_frame_id="optical")
-    info = SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel(), height=8, width=8,
+    info = SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel(), height=9, width=9,
                            frame_id="optical")
-    mask = np.zeros((8, 8), dtype=bool)
-    mask[:5, :5] = True
+    mask = np.zeros((9, 9), dtype=bool)
+    mask[2:7, 2:7] = True
     return cloud, (depth, transform, info), mask
 
 
@@ -303,7 +361,7 @@ def test_live_apple_match_uses_unique_projected_depth_pixels():
 
     cloud, snapshot, mask = _live_identity_fixture()
     apple = SimpleNamespace(name="apple", mask=mask)
-    overlapping_apple = SimpleNamespace(name="apple", mask=np.rot90(mask))
+    overlapping_apple = SimpleNamespace(name="apple", mask=np.roll(mask, 3, axis=1))
     competing_label = SimpleNamespace(name="ipad", mask=mask)
     match = DenseObjectSceneRegistrationModule._match_live_apple
 
@@ -322,7 +380,7 @@ def test_live_apple_annotation_reuses_shared_lift_and_rejects_drift():
 
     cloud, snapshot, mask = _live_identity_fixture()
     fresh = PointCloud2.from_numpy(cloud.points_f32(), "world", 2.99)
-    color = SimpleNamespace(ts=2.99, frame_id="optical", shape=(8, 8, 3))
+    color = SimpleNamespace(ts=2.99, frame_id="optical", shape=(9, 9, 3))
     apple = SimpleNamespace(name="apple", mask=mask)
     competing = SimpleNamespace(name="ipad", mask=mask.copy())
     detections = [apple, competing]
@@ -346,6 +404,11 @@ def test_live_apple_annotation_reuses_shared_lift_and_rejects_drift():
     assert updated_mask is mask
     geometry.pointcloud = PointCloud2.from_numpy(cloud.points_f32() + [.1, 0, 0], "world", 3)
     assert refresh(owner, cloud, snapshot) is None
+    apple.mask[1, 2] = True
+    lift.reset_mock()
+    with pytest.raises(ValueError, match="clipped by the RGB-D frame"):
+        refresh(owner, cloud, snapshot)
+    lift.assert_not_called()
 
 
 def test_live_pickup_annotates_only_after_existing_depth_and_preserves_registry(monkeypatch):

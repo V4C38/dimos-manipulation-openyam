@@ -5,7 +5,7 @@ import { panelChrome, panelIcon } from "./RobotPanelFrame";
 import { updatePanelGesture, type PanelGesture } from "./PanelInteraction";
 import { PanelPageTransitions, PANEL_TOP, RUNTIME_LAYOUTS, SETUP_LAYOUTS, panelFooterY, capabilityProfile, type PanelProfile } from "./PanelPresentation";
 import { SpeedSlider } from "./SpeedSlider";
-import { SETUP_SUCCESS_STYLE, strokeJoints2D, STROKE_JOIN_SEGMENTS } from "@dimos-ar-client/presentation/WorldPresentation";
+import { AnimatedSuccessGlyph } from "./AnimatedSuccessGlyph";
 import { CONTROL_PANEL_COPY as COPY, CONTROL_PANEL_LAYOUT, CONTROL_PANEL_SCALE, robotBadgeText, sensorStatusText, PanelHeightAnimation } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 import * as THREE from "three";
 import type { LidarDisplayMode } from "@dimos-ar-client/sensors/LidarDisplay";
@@ -95,7 +95,6 @@ export class MainMenuView {
   private readonly fittedContent = new Map<THREE.Object3D, number>();
   private readonly success = new THREE.Group();
   private readonly preview = new SetupCameraPreviewView();
-  private readonly checkStrokes: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>[] = [];
   private localizationLayout: boolean | null = null;
   private markerGuide = false;
   private readonly console = new THREE.Group();
@@ -230,26 +229,14 @@ export class MainMenuView {
     label(this.success, COPY.appName, LEFT + 0.17, CONTROL_PANEL_LAYOUT.titleY, 0.32, 0.04, 28, C.ink, "left", "semibold");
     label(this.success, COPY.setupTitle, 0, CONTROL_PANEL_LAYOUT.titleY, 0.36, 0.04, 28, C.ink, "center", "semibold");
     const successRows = SETUP_LAYOUTS.success.rows;
-    const glyphOffset = successRows.glyph - SETUP_SUCCESS_STYLE.centerYM;
-    const successRing = new THREE.Mesh(new THREE.RingGeometry(SETUP_SUCCESS_STYLE.radiusM - SETUP_SUCCESS_STYLE.strokeM, SETUP_SUCCESS_STYLE.radiusM, SETUP_SUCCESS_STYLE.segments, 1, Math.PI / 2, -Math.PI * 2), new THREE.MeshBasicMaterial({ color: 0x30d158, transparent: true, depthWrite: false, side: THREE.DoubleSide }));
-    place(this.success, successRing, 0, successRows.glyph, DIMOS_AR_DESIGN.depth.surface); successRing.renderOrder = 13; successRing.raycast = () => {};
-    const points = SETUP_SUCCESS_STYLE.check;
-    for (let i = 0; i < 2; i++) {
-      const [x, y] = points[i], [x2, y2] = points[i + 1];
-      const length = Math.hypot(x2 - x, y2 - y);
-      const geometry = new THREE.PlaneGeometry(length, SETUP_SUCCESS_STYLE.glyphWidthM).translate(length / 2, 0, 0);
-      const stroke = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: 0x30d158, transparent: true, depthWrite: false }));
-      place(this.success, stroke, x, y + glyphOffset, DIMOS_AR_DESIGN.depth.text); stroke.renderOrder = 13; stroke.rotation.z = Math.atan2(y2 - y, x2 - x);
-      stroke.raycast = () => {}; this.checkStrokes.push(stroke);
-    }
-    const checkJoin = new THREE.Mesh(new THREE.CircleGeometry(SETUP_SUCCESS_STYLE.glyphWidthM / 2, STROKE_JOIN_SEGMENTS), new THREE.MeshBasicMaterial({ color: 0x30d158, depthWrite: false }));
-    place(this.success, checkJoin, points[1][0], points[1][1] + glyphOffset, DIMOS_AR_DESIGN.depth.text);
-    checkJoin.renderOrder = 13; checkJoin.raycast = () => {};
+    const successGlyph = place(this.success,
+      new AnimatedSuccessGlyph(13, DIMOS_AR_DESIGN.depth.text - DIMOS_AR_DESIGN.depth.surface),
+      0, successRows.glyph, DIMOS_AR_DESIGN.depth.surface);
     label(this.success, COPY.localizationComplete, 0, successRows.title, CONTENT, 0.05, 32, C.ink, "center", "semibold");
     const successDetail = label(this.success, "", 0, successRows.detail, CONTENT, 0.04, 20, C.muted, "center");
     this.success.visible = false;
 
-    return { successRing, checkJoin, successDetail };
+    return { successGlyph, successDetail };
   }
 
   private buildRuntimePage(handlers: MainMenuCallbacks) {
@@ -421,15 +408,7 @@ export class MainMenuView {
     this.wizard.visible = !snap.setupCompleted;
     this.success.visible = snap.setupCelebrating === true;
     setText(this.pageViews.success.successDetail, `${snap.robotName} is ready`);
-    const successProgress = snap.setupSuccessProgress ?? 0;
-    this.pageViews.success.successRing.geometry.setDrawRange(0, Math.floor(successProgress * SETUP_SUCCESS_STYLE.segments) * 6);
-    const checkProgress = [0, 1].map(index => THREE.MathUtils.clamp((successProgress - 0.25) / 0.75 * 2 - index, 0, 1));
-    const check = SETUP_SUCCESS_STYLE.check;
-    this.pageViews.success.checkJoin.visible = strokeJoints2D([[...check[0], ...check[1]], [...check[1], ...check[2]]], checkProgress).length > 0;
-    this.checkStrokes.forEach((stroke, index) => {
-      const progress = checkProgress[index];
-      stroke.scale.x = progress * progress * (3 - 2 * progress) / HEIGHT;
-    });
+    this.pageViews.success.successGlyph.draw(snap.setupSuccessProgress ?? 0);
     this.header.visible = !snap.setupCompleted;
     this.robotBadge.visible = this.panelShown;
     if (!snap.setupCompleted || !this.panelShown) { this.page = "main"; }
@@ -678,6 +657,7 @@ export class MainMenuView {
     if (this.disposed) return;
     this.disposed = true;
     this.preview.dispose(); this.preview.removeFromParent();
+    this.pageViews.success.successGlyph.dispose();
     const scrolls: ScrollableTextView[] = [];
     this.panel.traverse(node => { if (node instanceof ScrollableTextView) scrolls.push(node); });
     for (const view of scrolls) { view.dispose(); view.removeFromParent(); }

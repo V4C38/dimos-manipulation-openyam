@@ -2,6 +2,7 @@ import { getRobotActivityState, type RobotActivityState, type RobotSelection } f
 
 import { OperatingModeController, availableFeatures, localizationGuidance, localizationProviderLabel, localizationKind, localizationCaptureStatus, deriveSessionLinkPhase, robotConnectionLabel, Go2RecoveryReview, sessionLinkStatus, sessionLinkTransitionLog, type SessionLinkPhase, type StatusTone } from "@dimos-ar-client/presentation/ControlPanelPresentation";
 export { availableFeatures } from "@dimos-ar-client/presentation/ControlPanelPresentation";
+import { SETUP_SUCCESS_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
 import { SetupFlow, type SetupStep } from "@dimos-ar-client/presentation/SetupFlow";
 import { LidarDisplayController, type LidarDisplayPreferences, type LidarDisplayMode } from "@dimos-ar-client/sensors/LidarDisplay";
 import { readLidarPreferences, saveLidarPreferences } from "../sensors/BrowserLidarPreferences";
@@ -188,7 +189,7 @@ export class WebXRUIPresenter {
       connectComplete: view.connection === "ready",
       localizationKind: kind,
       setupCelebrating: this.setupCelebrating,
-      setupSuccessProgress: this.successElapsedS === null ? 0 : Math.min(1, this.successElapsedS / 0.65),
+      setupSuccessProgress: this.successElapsedS === null ? 0 : Math.min(1, this.successElapsedS / SETUP_SUCCESS_STYLE.durationS),
       wizardCardTitle: card.title,
       wizardCardBody: card.body,
       localizationIssue: issue,

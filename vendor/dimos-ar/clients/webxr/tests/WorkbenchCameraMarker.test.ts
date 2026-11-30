@@ -8,7 +8,7 @@ import "./fixtures/xrEnvironment";
 import { WorkbenchCameraMarker } from "../src/presentation/WorkbenchCameraMarker";
 import { ROBOT_MINI_MARKER_STYLE } from "../src/presentation/RobotMiniPanel";
 import type { RobotMarkerLabel } from "../src/presentation/RobotMarkerLabel";
-import { clientTrackingToWebxrQuat } from "../src/utilities/WebXRCoordinates";
+import { clientTrackingToWebxrPoint, clientTrackingToWebxrQuat } from "../src/utilities/WebXRCoordinates";
 
 vi.mock("../src/presentation/SceneResources", () => ({
   UI_FONT_REGULAR: "", UI_FONT_SEMIBOLD: "", syncText: () => {},
@@ -55,6 +55,8 @@ it("streams depth on camera hover even when only the frustum is available", () =
   expect(hover).toHaveBeenLastCalledWith(true);
   expect(frustum.visible).toBe(true);
   expect(cloud.visible).toBe(false);
+  const lens = new THREE.Vector3(...clientTrackingToWebxrPoint(view.camera_optical_pose!.position));
+  expect(indicator.getWorldPosition(new THREE.Vector3()).distanceTo(lens)).toBeLessThan(1e-6);
   camera.apply(mount, base, origin, [0, 1, 0], timer, view, true);
   expect(cloud.visible).toBe(true);
   camera.hover([], true);
@@ -73,6 +75,14 @@ it("streams depth on camera hover even when only the frustum is available", () =
   )))).toBeLessThan(1e-6);
   expect(cloud.getWorldPosition(new THREE.Vector3()).length()).toBeLessThan(1e-6);
   expect(cloud.geometry.drawRange.count).toBe(2);
+  const liveView: WorkbenchCameraView = {
+    ...view, camera_optical_pose: { position: [.23, -.08, .41], orientation: [0, 0, 0, 1] },
+  };
+  camera.apply(mount, base, origin, [0, 1, 0], timer, view, true, liveView, true);
+  const liveLens = new THREE.Vector3(...clientTrackingToWebxrPoint(liveView.camera_optical_pose!.position));
+  expect(indicator.getWorldPosition(new THREE.Vector3()).distanceTo(liveLens)).toBeLessThan(1e-6);
+  expect(frustum.getWorldPosition(new THREE.Vector3()).distanceTo(liveLens)).toBeLessThan(1e-6);
+  expect(cloud.getWorldPosition(new THREE.Vector3()).length()).toBeLessThan(1e-6);
   const depthGeometry = cloud.geometry;
   camera.apply(mount, base, origin, [0, 1, 0], { ...timer, elapsedS: 5 }, { ...view }, false, view, true);
   expect(gizmo.visible).toBe(false);

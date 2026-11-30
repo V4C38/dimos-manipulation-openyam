@@ -9,11 +9,12 @@
   stage timings, and paths to relevant evidence. Give reviewers and subagents
   the summary and a specific question. Filter logs locally by task or event
   and share the relevant records. Keep raw logs and RGB-D recordings on disk.
-- Keep [bench findings and verification status](../ToDo/ToDo.md) current. Record shared changes that must reach the main ARModule in the [main ARModule fix tracker](MAIN_ARMODULE_FIXES.md), including the owning component, reproduction evidence, and upstream validation status.
+- Keep [bench findings and verification status](todo/bench-findings.md) current. Record shared changes that must reach the main ARModule in the [main ARModule fix tracker](MAIN_ARMODULE_FIXES.md), including the owning component, reproduction evidence, and upstream validation status.
 - Follow the [review evidence policy](../vendor/dimos-ar/tools/integration-tests/README.md#review-evidence) for output, retention, and publication.
 
 ## Protect shared behavior
 
+- Treat expected physical changes, such as a dropped object rolling across the bench, as new input to the next checked action. Reacquire from fresh observations and evaluate reachability and collision at the current position. Distance from the previous observation is irrelevant to retrying a uniquely identified object.
 - Reuse the project's shaders, materials, UI components, and interaction patterns. Extend the shared implementation first. Document why a new implementation is needed when the existing one cannot meet the requirement. Exercise the normal browser or host entry point for changes visible to users and capture screenshots for visual changes.
 - Show only Idle, Executing, Planning, or Stopped as robot states. Navigation following a path is Executing. Keep task steps, agent voice activity, telemetry availability, and error messages separate from robot state.
 - Use supported dimOS interfaces with one owner per concern. Import the installed dimOS dependency and keep this integration's changes in this checkout. Add safeguards, fallbacks, or restart requirements only for a requested behavior or concrete dependency. Keep native navigation independent of advisory AR localization and keep mode and telemetry reports accurate.

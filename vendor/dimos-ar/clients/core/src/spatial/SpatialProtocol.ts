@@ -9,6 +9,7 @@ export interface SpatialObject {
   position: Vec3; orientation: Quat; size: Vec3; timestamp: number;
   state: "observed" | "held" | "uncertain";
   confidence?: number;
+  display_bottom_extension_m?: number;
 }
 export interface SpatialObjectPoint {
   object_id: string; position: Vec3; height_m: number;
@@ -77,6 +78,7 @@ export function validateSpatialObject(v: unknown): SpatialObject {
   const q = vector(r.orientation, 4); if (Math.abs(Math.hypot(...q) - 1) > 1e-3) throw new Error("Spatial quaternion must be normalized");
   if (vector(r.size, 3).some(n => n <= 0)) throw new Error("Spatial size must be positive"); num(r.timestamp);
   if (r.confidence !== undefined && (num(r.confidence) < 0 || num(r.confidence) > 1)) throw new Error("Invalid detection confidence");
+  if (r.display_bottom_extension_m !== undefined && num(r.display_bottom_extension_m) < 0) throw new Error("Invalid display bottom extension");
   if (!["observed", "held", "uncertain"].includes(String(r.state))) throw new Error("Invalid spatial state");
   return r as unknown as SpatialObject;
 }

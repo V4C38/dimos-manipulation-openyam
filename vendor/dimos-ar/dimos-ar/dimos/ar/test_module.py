@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from dimos.ar.localization.types import Intrinsics
+from dimos.ar.manipulation.model import ReferencePose
 from dimos.ar.manipulation.protocol import ManipulationRequest
 from dimos.ar.module import (
     ARModule,
@@ -41,6 +42,8 @@ from dimos.ar.websocket.protocol import (
 )
 from dimos.core.global_config import GlobalConfig
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+from dimos.msgs.geometry_msgs.Transform import Transform
+from dimos.msgs.geometry_msgs.Vector3 import Vector3
 from dimos.msgs.nav_msgs.Path import Path
 from test_support.module import (
     _arm_grab,
@@ -723,6 +726,31 @@ async def test_handle_camera_streams_noop_without_extrinsic() -> None:
     await module.handle_camera_info(SimpleNamespace())  # type: ignore[arg-type]
     await module.handle_color_image(SimpleNamespace())  # type: ignore[arg-type]
     assert called is False
+
+
+@pytest.mark.asyncio
+async def test_workbench_camera_view_publishes_optical_pose_before_scanning() -> None:
+    module = _module_with_localization([], profile=_anvil_openyam_profile())
+    module.config.workbench_camera = ReferencePose(position=(0.2, -0.1, 0.5))
+    optical = Transform(translation=Vector3(0, 0.015, 0))
+    module._tf = Mock()
+    module._tf.get.side_effect = [None, optical, optical]
+    publish = Mock()
+    module._broadcast_workbench_camera_view = publish
+    info = SimpleNamespace(
+        K=[600, 0, 320, 0, 600, 240, 0, 0, 1], width=640, height=480,
+        frame_id="camera_color_optical_frame", ts=1.0,
+    )
+
+    await module.handle_camera_info(info)
+    assert "camera_optical_pose" not in publish.call_args.args[0]
+    await module.handle_camera_info(info)
+    view = publish.call_args.args[0]
+    assert view["camera_optical_pose"]["position"] == pytest.approx([0.2, -0.085, 0.5])
+    assert view["camera_optical_pose"]["orientation"] == [0, 0, 0, 1]
+    assert "depth_points" not in view
+    await module.handle_camera_info(info)
+    assert publish.call_count == 2
 
 
 @pytest.mark.asyncio

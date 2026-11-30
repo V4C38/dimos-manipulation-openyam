@@ -3,6 +3,8 @@ import * as THREE from "three";
 import { Text } from "troika-three-text";
 import type { ClientNotification } from "@dimos-ar-client/presentation/NotificationCenter";
 import { GlassSurface } from "./SurfaceMaterials";
+import { AnimatedSuccessGlyph } from "./AnimatedSuccessGlyph";
+import { SETUP_SUCCESS_STYLE } from "@dimos-ar-client/presentation/WorldPresentation";
 import { syncText, UI_FONT_REGULAR, disposeTextResources } from "./SceneResources";
 
 const LINE_HEIGHT_EM = 1.16;
@@ -14,6 +16,7 @@ export class NotificationPill {
   private readonly plate: GlassSurface;
   private readonly iconX: number;
   private readonly text = new Text();
+  private readonly success = new AnimatedSuccessGlyph(1000);
   private readonly ring = new THREE.Mesh(
     new THREE.RingGeometry(0.012, 0.015, 64),
     new THREE.MeshBasicMaterial({
@@ -62,6 +65,7 @@ export class NotificationPill {
     this.object.add(
       this.plate,
       this.text,
+      this.success,
       this.ring,
       ...this.strokes,
       ...this.dots,
@@ -89,6 +93,8 @@ export class NotificationPill {
     const textHalfHeight = layout.heightM / 2 - 0.006;
     this.text.clipRect = [-0.003, -textHalfHeight, this.text.maxWidth + 0.003, textHalfHeight];
     this.ring.position.set(this.iconX, 0, 0.009);
+    this.success.position.copy(this.ring.position);
+    this.success.scale.setScalar(0.015 / SETUP_SUCCESS_STYLE.radiusM);
     this.object.traverse((node) => {
       node.raycast = () => {};
       node.renderOrder = 1000;
@@ -110,6 +116,8 @@ export class NotificationPill {
       if (typeof Worker !== "undefined") this.text.sync(() => this.fitText(current.text, message));
     }
     this.plate.setOpacity(opacity);
+    this.success.visible = current.glyph === "check";
+    if (this.success.visible) this.success.draw(elapsed / SETUP_SUCCESS_STYLE.durationS, opacity);
     for (const material of Array.isArray(this.text.material)
       ? this.text.material
       : [this.text.material])
@@ -148,18 +156,14 @@ export class NotificationPill {
     const segments =
       current.glyph === "stop"
         ? [[-0.01, 0.01, 0.01, -0.01]]
-        : current.glyph === "check"
+        : current.glyph === "cross"
           ? [
-              [-0.012, 0, -0.003, -0.009],
-              [-0.003, -0.009, 0.014, 0.012],
-            ]
-          : [
               [-0.011, -0.011, 0.011, 0.011],
               [-0.011, 0.011, 0.011, -0.011],
-            ];
+            ]
+          : [];
     this.strokes.forEach((stroke, i) => {
-      stroke.visible =
-        current.glyph !== "warning" && current.glyph !== "busy" && !!current.glyph && i < segments.length;
+      stroke.visible = i < segments.length;
       if (!stroke.visible) return;
       const [x, y, ex, ey] = segments[i];
       const progress = THREE.MathUtils.clamp(
@@ -207,6 +211,7 @@ export class NotificationPill {
     this.triangle.material.dispose();
     disposeTextResources(this.bang);
     this.plate.dispose();
+    this.success.dispose();
     disposeTextResources(this.text);
     for (const mesh of [this.ring, ...this.strokes, ...this.dots]) {
       mesh.geometry.dispose();
