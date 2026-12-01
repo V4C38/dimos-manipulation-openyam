@@ -217,7 +217,8 @@ class ARManipulationModule(ManipulationModule):  # type: ignore[misc]
 
     @rpc
     def ar_manipulation_controlled_stop(self, epoch: str, revision: int) -> dict[str, Any]:
-        return self._runtime.cancel(None, epoch=epoch, revision=revision)
+        # The control-plane stop RPC serves last-client disconnect.
+        return self._runtime.cancel(None, epoch=epoch, revision=revision, preserve_idle=True)
 
     @rpc
     def ar_manipulation_revoke(

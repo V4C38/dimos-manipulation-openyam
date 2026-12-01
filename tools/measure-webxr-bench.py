@@ -22,6 +22,49 @@ def union_duration(intervals):
     return total
 
 
+def measure_handoffs(events, start, intervals):
+    """Measure handoffs within the task's Execute-to-terminal interval."""
+    motion_ended = close_started = release_started = None
+    endpoint_waits = []
+    closes = []
+    releases = []
+    release_at = None
+    for stamp, event in events:
+        name = event.get("event", "")
+        if TRAJECTORY.match(name):
+            motion_ended = None
+        elif name == "Trajectory completed":
+            motion_ended = stamp
+        elif name == "Arm operation finished" and event.get("phase") == "motion":
+            if motion_ended is not None and event.get("status") == "completed":
+                endpoint_waits.append(stamp - motion_ended)
+            motion_ended = None
+        elif name == "OpenYAM close requested":
+            close_started = stamp
+        elif name == "OpenYAM close completed" and close_started is not None:
+            closes.append(stamp - close_started)
+            close_started = None
+        elif name == "OpenYAM measured release pose":
+            release_started = stamp
+        elif name == "OpenYAM full-scene clearance after release" and release_started is not None:
+            releases.append(stamp - release_started)
+            release_at = stamp
+            release_started = None
+    motion_to_release = [
+        (dispatch, min(finish, release_at))
+        for dispatch, finish in intervals
+        if release_at is not None and dispatch < release_at
+    ]
+    return {
+        "endpoint_wait_s": sum(endpoint_waits) if endpoint_waits else None,
+        "endpoint_wait_legs": len(endpoint_waits),
+        "close_s": sum(closes) if closes else None,
+        "release_handoff_s": sum(releases) if releases else None,
+        "commanded_motion_to_release_s": union_duration(motion_to_release) if motion_to_release else None,
+        "execute_to_release_check_s": release_at - start if release_at is not None else None,
+    }
+
+
 def measure(attempt):
     control = read(attempt / "control.jsonl")
     backend = read(attempt / "backend.jsonl")
@@ -37,23 +80,35 @@ def measure(attempt):
     start = execute["at"] / 1000 if execute else None
     end = terminal["at"] / 1000 if terminal else None
     intervals = []
+    events = []
     if start is not None and end is not None:
         for event in backend:
-            match = TRAJECTORY.match(event.get("event", ""))
-            if not match:
+            if "timestamp" not in event:
                 continue
             stamp = datetime.fromisoformat(event["timestamp"]).timestamp()
             if start <= stamp < end:
-                intervals.append((stamp, min(end, stamp + float(match[1]))))
+                events.append((stamp, event))
+                match = TRAJECTORY.match(event.get("event", ""))
+                if match:
+                    intervals.append((stamp, min(end, stamp + float(match[1]))))
     commanded = union_duration(intervals) if intervals else None
+    stamps = {
+        event["event"]: stamp for stamp, event in events
+        if task_id is not None and event.get("task_id") == task_id and "event" in event
+    }
+    release = stamps.get("OpenYAM placement release verified")
+    ready = stamps.get("OpenYAM Ready settled")
     return {
         "attempt": attempt.name,
         "outcome": terminal["outcome"] if terminal else "incomplete",
         "preview_compute_s": (payload["at"] - preview["at"]) / 1000 if payload else None,
         "execute_to_first_motion_s": min(a for a, _ in intervals) - start if intervals else None,
         "execute_to_terminal_s": end - start if end is not None else None,
+        "execute_to_verified_release_s": release - start if release is not None else None,
+        "release_to_ready_s": ready - release if ready is not None and release is not None else None,
         "commanded_motion_s": commanded,
         "execute_wait_s": end - start - commanded if commanded is not None else None,
+        **measure_handoffs(events, start, intervals),
     }
 
 
@@ -116,7 +171,12 @@ def main():
     for outcome in sorted({attempt["outcome"] for attempt in attempts}):
         rows = [attempt for attempt in attempts if attempt["outcome"] == outcome]
         by_outcome[outcome] = {"attempt_count": len(rows)}
-        for field in ("preview_compute_s", "execute_to_first_motion_s", "execute_wait_s"):
+        for field in (
+            "preview_compute_s", "execute_to_first_motion_s", "execute_to_terminal_s",
+            "execute_to_verified_release_s", "release_to_ready_s",
+            "commanded_motion_s", "execute_wait_s", "endpoint_wait_s", "close_s",
+            "release_handoff_s", "execute_to_release_check_s", "commanded_motion_to_release_s",
+        ):
             values = [row[field] for row in rows if row[field] is not None]
             by_outcome[outcome][field] = median(values) if values else None
     cycles = [cycle for path in args.paths if (cycle := measure_cycles(path))]

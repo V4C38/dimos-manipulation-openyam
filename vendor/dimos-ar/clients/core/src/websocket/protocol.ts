@@ -8,6 +8,7 @@ import { decodeSpatial } from "../spatial/SpatialProtocol";
 // accepted keyframes with navigation_map_grid_ack on the bulk connection.
 import { utf8Bytes, validatedBulkArray } from "./BulkTransfer";
 import { decodeManipulation, decodeFollowingTail } from "../manipulation/ManipulationProtocol";
+import type { ManipulationRestPhase } from "../manipulation/ManipulationTypes";
 import { type InteractionState, type InteractionResult, type InteractionAuthority, type InteractionTarget, type InteractionCredentials, CAPABILITY_NAMES, type Capabilities, type Capability, type CapturePolicy, type DistortionModel, type Intrinsics, type Lidar, type LidarSettings, type LocalizationObservation, type LocalizationObservations, type LocalizationObservationsRequest, type LocalizationResult, type SharedFrameContext, type LocalizationStatus, type NavGoal, type NavState, type Outbound, type Pose, type Quat, type RobotDescription, type State, type TimeSync, type Vec3, type YawPose, type Hello, type HelloRequest, type AgentMessage, type AgentSkill, type NavigationCapability } from "../ClientContracts";
 
 
@@ -24,6 +25,9 @@ const CAPTURE_POLICIES: readonly CapturePolicy[] = [
   "robot_los_preferred",
   "any_angle",
 ];
+const MANIPULATION_REST_PHASES: ReadonlySet<unknown> = new Set<ManipulationRestPhase>([
+  "ready", "holding", "returning", "resting", "manual_idle",
+]);
 
 export function encodeNavigationMapRequest(
   subscriptionId: string,
@@ -234,6 +238,8 @@ export function decodeOutboundObject(data: Record<string, unknown>): Exclude<Out
     case "motion_preview": return decodeSpatial(data);
     case "manipulation_state":
       if (data.source_generation !== undefined) decodeSourceGeneration(data);
+      if (data.rest_phase !== undefined && !MANIPULATION_REST_PHASES.has(data.rest_phase))
+        throw new Error("Invalid manipulation rest phase");
       return decodeManipulation(data);
     case "manipulation_result": return decodeManipulation(data);
     case "presence_state": return decodePresenceState(data);

@@ -748,3 +748,142 @@ cycle was 28.17 s at 75% arm speed, a 1.33× improvement against the
 37.34 s reference. It meets the success-count target and remains above
 the 12.45 s cycle target. The hottest between-cycle sample was 38 °C.
 Final Reset and all seven motor-disable commands were verified.
+
+### Placement handoff timing
+
+The [resumed five-placement recording](../../tests/recordings/run-id-20261130T210910Z-apple5-resumed/summary.md)
+at 75% arm speed provides the baseline for the next comparison.
+
+| Recorded interval | Median |
+| --- | ---: |
+| Full cycle through Reset, resting verification and thermal check | 28.17 s |
+| Execute to the full-scene check after verified release | 18.98 s |
+| Commanded motion through the release check | 7.97 s |
+| Execute to terminal, including Reset | 25.96 s |
+| Commanded motion through Reset | 13.00 s |
+| Execute elapsed time outside commanded trajectory intervals | 12.96 s |
+| Controller trajectory complete to operation complete, summed across legs | 4.10 s |
+| Request close to verified clamp | 2.38 s |
+| Measured release pose to the full-scene clearance check | 1.14 s |
+
+The endpoint interval is part of the time outside commanded motion. It
+includes actual tracking settlement. Four cycles used a separate measured
+contact correction, and all five required a retreat before Reset. Gripper
+travel and planning also contribute to the interval outside commanded motion.
+Halving the latest full cycle would require 14.09 s, leaving 1.08 s for
+all work outside the recorded arm trajectories. The 2× threshold versus
+the earlier 37.34 s full-cycle reference is 18.67 s. Execute to release
+would need to reach 9.49 s at 2× against the latest placement baseline.
+The recorded motion through release, clamp, and release handoff together
+accounted for a median 11.32 s per cycle.
+
+Task motion can now hand off after 200 ms of contiguous encoder feedback
+with no more than 0.004 rad full-window span per joint. The same check
+can certify a native completion if endpoint hold was already observed.
+OpenYAM's phase-level check uses the shorter window and also checks
+full-window encoder span. The apple jaw can advance from its precontact
+waypoint as soon as fresh feedback confirms arrival while closing.
+The contact stage, final clamp, and release still verify jaw settling.
+The identical synthetic jaw trace advanced in 50 ms versus 150 ms.
+
+Replay the handoff breakdown with `tools/measure-webxr-bench.py` against
+the recorded `batch` directory. The offline checks exercise the new
+feedback conditions. Whole-cycle improvement and grip repeatability
+at the shorter handoffs remain unmeasured on the bench.
+
+An offline rerun of edge trial 02's route grid with 1.5× the Cartesian
+linear speed cap reduced the shortest checked route from 11.58 s to
+10.85 s at the same 75% arm speed scale. The best replay used a 25 mm
+standoff and 45 mm lift. These are trajectory timing estimates from the
+archived geometry. The live speed profile and route settings retain their
+existing values.
+
+The follow-up uses a single checked 45 mm lift for an accepted placement.
+Pickup-only actions keep their configured lift. A rejected route enters
+the existing retry flow with the same lift height. The bench profile
+uses a 25 mm fitted-apple standoff and a 60 mm/s Cartesian linear speed
+cap, with the same acceleration limit and 75% arm speed scale.
+
+On reconstructed routes from all five successful resumed placements,
+the native offline planner accepted every route through Reset. Median
+commanded motion fell from 12.64 s to 10.97 s through Reset and from
+7.51 s to 6.42 s through the release pose. The geometry replay used
+the archived measured Reset starts and modeled payload and release
+poses. It does not measure optical correction, jaw travel, or tracking
+on the revised route.
+
+Lift hold verification now carries its continuous jaw sample interval
+across the arrival timestamp. A simulated 750 ms lift needed 400 ms
+after arrival to reach the existing evidence threshold, compared with
+the old full 1 s wait. The latest 9.49 s Execute-to-release target
+remains open.
+
+### Ten-iteration short-lift hardware validation
+
+The batch completed with zero verified placements. Iteration 01 grasped the
+apple and reached about 29 mm of its 45 mm loaded lift. The 16 mm residual
+exceeded the 11.25 mm arrival tolerance and the task went to Reset without
+retrying lift. The apple then disappeared from the work-area view and the
+remaining nine iterations exhausted their detection retries without motion.
+No successful placement timing is available for comparison with the prior
+18.98 s Execute-to-release median. Final Reset and seven CAN disable commands
+were recorded.
+
+[Batch summary](../../tests/recordings/run-id-20261201T144002Z-apple10-pace/summary.md)
+
+The lift servo returned `EXECUTION_FAILED` before jaw verification ran.
+Pickup recovery handled `HOLD_VERIFICATION_FAILED` and selected planning and
+perception errors, so the lift arrival miss escaped without a retry. Keep
+retry ownership at the loaded-lift step, use fresh attained pose and grip
+feedback, and retry the original lift target up to twice. Treat a lost grip
+as fresh pickup recovery. Exercise the recorded 16 mm miss in simulation
+and assert that a held object is placed on supported bench surface and the
+gripper is open before any routine Reset or shutdown after exhaustion.
+
+Offline recovery replay from the recorded 29 mm lift found 74 camera-clear
+footprints out of 374 candidates. With a fitted attachment proxy and
+approximate recorded object bounds, the nearest camera-clear footprint was
+134 mm laterally from the held apple. RoboPlan accepted the loaded set-down,
+vertical retreat, and return to Reset from the first camera-clear candidate.
+The modeled motion durations were 2.68 s, 1.40 s, and 2.94 s. This replay used
+the archived RGB-D and joint data and did not dispatch hardware.
+
+### Physical baseline with supported Reset
+
+Four placements passed in ten iterations, with six motion-bearing iterations.
+The verified-placement medians were 16.36 s from Execute through release
+clearance and 24.19 s for the full cycle through Reset. Iterations 01 and 06
+exhausted both loaded-lift retries with 12.05–12.39 mm stationary errors
+against 11.25 mm tolerance. WebXR set the apple down before returning with
+open jaws on both failures. The second set-down left the apple center
+5–6 mm outside the batch’s configured source X minimum. Iterations 07–10
+detected it but rejected staging before motion. The post-shutdown photo
+confirms the apple remained supported on the workbench.
+
+[Baseline report](../../tests/recordings/run-id-20261201T150408Z-apple10-supported-reset/summary.md)
+
+### Ready and idle return simulation
+
+The offline calibration compared 47 paired 50 mm pickup targets at 75% speed.
+Three checked plans per target included transit and insertion. The selected
+provisional preset, in arm joint order, was
+`[-0.60, 0.05236, 0.616318, -0.407101, 0, 0]` radians. Modeled pickup median
+and p90 were 3.625 s and 4.356 s from Ready, versus 3.739 s and 4.358 s from
+Reset. The p90 margin was 1.43 ms. Checked post-release routes to Ready
+were 2.344–2.971 s across four recorded placements. Ready to Reset modeled
+1.300 s with the released object retained. Predicted shoulder and elbow
+holding load magnitudes were 2.452 and 6.553 Nm.
+
+The recorded failed lift replay found checked set-down, retreat and Reset
+legs of 2.678 s, 1.400 s and 2.938 s. See the [offline commands](../simulated-tests.md).
+Validation was offline as requested. The live profile leaves `ready_joints`
+unset pending physical effort, temperature and clearance validation. The
+16.36 s Execute-to-release clearance baseline still needs a measured
+comparison on the revised workflow.
+
+Ten modeled apple placements passed on archived geometry using the checked
+planner and 100 mm shifts. Median commanded motion through retreat was
+9.301 s and the median separate Ready leg was 2.718 s. Ten WebXR placement
+fixture runs also passed with a simulated peer. The fixture exercises browser
+drag, Preview and Execute with a cup. Fake-clock native tests exercise Ready
+and held-object expiry, manual takeover, Stop and thermal cooldown.

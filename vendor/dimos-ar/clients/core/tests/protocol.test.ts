@@ -801,3 +801,14 @@ it("includes the selected headset name in the hello request", () => {
   expect(JSON.parse(encodeHelloRequest({ ts_client: 1, client_name: "Quest 3S" })))
     .toMatchObject({ client_name: "Quest 3S" });
 });
+
+it("decodes the optional manipulation rest phase as a snapshot fact", () => {
+  const message = { type: "manipulation_state", shared_frame_id: "fixture-map", available: false };
+  expect(decodeOutbound(JSON.stringify(message))).not.toHaveProperty("rest_phase");
+  for (const rest_phase of ["ready", "holding", "returning", "resting", "manual_idle"]) {
+    expect(decodeOutbound(JSON.stringify({ ...message, rest_phase }))).toMatchObject({ rest_phase });
+  }
+  for (const rest_phase of ["executing", null, ["ready"]]) {
+    expect(() => decodeOutbound(JSON.stringify({ ...message, rest_phase }))).toThrow(/rest phase/);
+  }
+});

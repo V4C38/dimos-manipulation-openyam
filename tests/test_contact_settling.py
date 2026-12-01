@@ -327,9 +327,10 @@ def test_feedback_before_motion_cannot_certify_its_endpoint(monkeypatch):
 def test_completed_motion_reports_a_stationary_miss_before_full_timeout(monkeypatch):
     failure, arm = _settle(
         monkeypatch, [0.0] * 30, motion_started=100.0,
-        position_error_m=.011, position_tolerance_m=.01,
+        position_error_m=.016, position_tolerance_m=.01125,
     )
     assert failure is not None and failure.message.startswith("Arm missed target")
+    assert failure.metadata["stationary_arrival_miss"] is True
     assert arm.clock.now < 100.20
     assert not arm.cancelled
 
@@ -512,6 +513,7 @@ def test_lift_requalifies_one_obstructed_excursion(monkeypatch, tail, expected_p
 
 @pytest.mark.parametrize(("mode", "expected_error"), [
     ("covered", None),
+    ("short_lift", None),
     ("gap", None),
     ("no_history", None),
     ("no_arrival_sample", "HOLD_VERIFICATION_FAILED"),
@@ -523,13 +525,15 @@ def test_lift_hold_reuses_history_only_with_endpoint_confirmation(monkeypatch, m
     clock = Clock()
     monkeypatch.setattr(pick_module, "time", clock)
     endpoint = clock.now
-    before_lift = endpoint - 2
+    before_lift = endpoint - (0.75 if mode == "short_lift" else 2)
     baseline = .61
     # The last recorded sample precedes the measured endpoint. Fresh
     # confirmation at the achieved pose must come from the live feedback.
     history = [(endpoint - .05 - .1 * index, baseline) for index in reversed(range(19))]
     if mode == "gap":
         history = [sample for sample in history if not endpoint - .6 < sample[0] < endpoint - .3]
+    elif mode == "short_lift":
+        history = [sample for sample in history if sample[0] > before_lift]
     elif mode == "no_history":
         history = []
     elif mode == "loss_in_motion":
@@ -559,8 +563,12 @@ def test_lift_hold_reuses_history_only_with_endpoint_confirmation(monkeypatch, m
         module, "manipulator", baseline, lift_started=before_lift, attained_at=endpoint,
     )
     assert (result.error_code if result is not None else None) == expected_error
-    if mode in {"gap", "no_history", "no_arrival_sample"}:
+    if mode == "short_lift":
+        assert clock.now - endpoint == pytest.approx(.4)
+    elif mode in {"no_history", "no_arrival_sample"}:
         assert clock.now - endpoint >= 1
+    elif mode == "gap":
+        assert .7 <= clock.now - endpoint <= 1.
     else:
         assert clock.now == endpoint
 
@@ -654,11 +662,14 @@ def test_apple_closure_stages_keep_attachment_uncertain_until_final_clamp(
     sent = []
     reading = 1.
 
-    def settle(target, _group, _tolerance, baseline, *, settled_reference=None):
+    def settle(
+        target, _group, _tolerance, baseline, *, settled_reference=None, continue_on_arrival=False,
+    ):
         nonlocal reading
         assert engine._held_context.state == "uncertain"
         assert baseline[1] == reading
         assert settled_reference == (.63 if target == 0. and mode == "normal" else None)
+        assert continue_on_arrival == (target == .8)
         reading = {
             .8: .88 if mode == "early_obstruction" else .8,
             .55: {"contact_obstruction": .74, "unobstructed_contact_stage": .55}.get(mode, .63),
@@ -683,3 +694,39 @@ def test_apple_closure_stages_keep_attachment_uncertain_until_final_clamp(
             assert result.elapsed == pytest.approx(.3)
     assert events[0] == ("context", "uncertain")
     assert sent == targets
+
+
+@pytest.mark.parametrize("outcomes, jaw, expected_calls, expected_error", [
+    (("miss", "miss", "success"), .62, 3, None),
+    (("miss", "miss", "miss"), .62, 3, "EXECUTION_FAILED"),
+    (("miss",), .01, 1, "HOLD_VERIFICATION_FAILED"),
+    (("unknown",), .62, 1, "EXECUTION_FAILED"),
+])
+def test_loaded_lift_retries_same_target_from_attained_pose(
+    monkeypatch, outcomes, jaw, expected_calls, expected_error,
+):
+    engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
+    engine.config = SimpleNamespace(
+        max_joint_state_age_s=.3, max_hold_aperture_change=.05,
+        grasp_verification=SimpleNamespace(held_low=.1, held_high=.9),
+    )
+    engine._manipulation = SimpleNamespace(effect_uncertain=False)
+    monkeypatch.setattr(pick_module.time, "time", lambda: 10.)
+    engine._hold_feedback = Mock(return_value=(9.9, jaw))
+    attained = PoseStamped(frame_id="world", position=(0, 0, .029))
+    engine._fresh_group_pose = Mock(return_value=attained)
+    miss = WorkflowOutcome.fail("EXECUTION_FAILED", "Arm missed target by 16.0 mm, 1.7°")
+    miss.metadata["stationary_arrival_miss"] = True
+    statuses = {
+        "miss": miss, "success": None,
+        "unknown": WorkflowOutcome.fail("EXECUTION_FAILED", "Arm feedback unavailable"),
+    }
+    engine._servo = Mock(side_effect=[statuses[outcome] for outcome in outcomes])
+    source = PoseStamped(frame_id="world")
+    target = PoseStamped(frame_id="world", position=(0, 0, .045))
+    result = engine._execute_loaded_lift(source, target, "manipulator", .01125, .62)
+    assert (result.error_code if result else None) == expected_error
+    assert engine._servo.call_count == expected_calls
+    for i, call in enumerate(engine._servo.call_args_list):
+        assert call.args == (source if i == 0 else attained, target, "manipulator")
+        assert call.kwargs == {"position_tolerance_m": .01125}

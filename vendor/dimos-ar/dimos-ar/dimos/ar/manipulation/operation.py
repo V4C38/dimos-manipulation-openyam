@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 logger = setup_logger()
 
 _TASK_ENDPOINT_HOLD_GRACE_S = 1.5
-_TASK_ENDPOINT_SAMPLE_INTERVAL_S = 0.4
+_TASK_ENDPOINT_SAMPLE_INTERVAL_S = 0.2
 _TASK_ENDPOINT_SAMPLE_MAX_GAP_S = 0.05
 _TASK_STATIONARY_ENDPOINT_RADIUS_M = 0.025
 _TASK_STATIONARY_ENDPOINT_ANGLE_RAD = math.radians(8)
@@ -45,6 +45,8 @@ def _stationary_endpoint_failure(
     reason = "stationary window too short"
     settled_at = None
     previous: JointState | None = None
+    lower: list[float] = []
+    upper: list[float] = []
     for joints, pose in samples:
         if previous is not None and joints.ts <= previous.ts:
             if joints.ts < previous.ts:
@@ -70,21 +72,24 @@ def _stationary_endpoint_failure(
         if invalid is not None:
             reason = invalid
             settled_at = None
-        elif settled_at is None:
-            settled_at = joints.ts
-        elif previous is not None:
-            if (
-                previous.name != joints.name or len(previous.position) != len(joints.position)
-                or joints.ts - previous.ts > _TASK_ENDPOINT_SAMPLE_MAX_GAP_S
-            ):
-                reason = "feedback gap"
+        else:
+            if settled_at is not None and previous is not None:
+                if (
+                    previous.name != joints.name
+                    or joints.ts - previous.ts > _TASK_ENDPOINT_SAMPLE_MAX_GAP_S
+                ):
+                    reason = "feedback gap"
+                    settled_at = None
+                else:
+                    lower = [min(a, b) for a, b in zip(lower, joints.position, strict=True)]
+                    upper = [max(a, b) for a, b in zip(upper, joints.position, strict=True)]
+                    if any(high - low > 0.004 for low, high in zip(lower, upper, strict=True)):
+                        reason = "joint position span too large"
+                        settled_at = None
+            if settled_at is None:
                 settled_at = joints.ts
-            elif any(
-                abs(value - before) > 0.004
-                for value, before in zip(joints.position, previous.position, strict=True)
-            ):
-                reason = "joint position step too large"
-                settled_at = joints.ts
+                lower = list(joints.position)
+                upper = list(joints.position)
         previous = joints
     if previous is not None and not measurement_is_fresh(
         previous.ts, now, _TASK_ENDPOINT_SAMPLE_MAX_GAP_S,
@@ -336,7 +341,7 @@ class ManipulationOperation:
                     operation.endpoint_hold_since = endpoint_observed_at
                     operation.endpoint_hold_wall_since = time.time() - (now - endpoint_observed_at)
                 operation.last_endpoint_observed_at = endpoint_observed_at
-            else:
+            elif execution != "COMPLETED":
                 operation.endpoint_hold_since = None
                 operation.endpoint_hold_wall_since = None
                 operation.last_endpoint_observed_at = None
@@ -388,7 +393,42 @@ class ManipulationOperation:
             and now - operation.settled_at >= 0.5
         )
         completed = execution == "COMPLETED"
-        if task_timed_out and operation.phase == "motion" and completed and not pose_settled:
+        stationary_endpoint = False
+        hold_since = operation.endpoint_hold_since
+        hold_age = None if hold_since is None else now - hold_since
+        within_endpoint_range = (
+            distance is not None and distance <= _TASK_STATIONARY_ENDPOINT_RADIUS_M
+            and angle is not None and angle <= _TASK_STATIONARY_ENDPOINT_ANGLE_RAD
+        )
+        if (
+            task_motion and operation.phase == "motion" and eligible and new_measurement
+            and (active or completed) and hold_age is not None
+            and hold_age >= _TASK_ENDPOINT_SAMPLE_INTERVAL_S
+            and operation.group is not None and target is not None
+            and within_endpoint_range and task_endpoint_samples is not None
+        ):
+            wall_now = time.time()
+            after = wall_now - min(hold_age, feedback_max_age_s)
+            read_started = time.monotonic()
+            try:
+                samples = task_endpoint_samples(operation.group, after)
+                operation.stationary_read_ms = (time.monotonic() - read_started) * 1000
+                failure = _stationary_endpoint_failure(
+                    samples, target, time.time(), feedback_max_age_s, after,
+                )
+            except EndpointSamplesUnavailableError as exc:
+                failure = str(exc)
+            except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
+                # Native completion and its watchdog remain available.
+                failure = "invalid measured history"
+            stationary_endpoint = failure is None
+            if failure is not None:
+                operation.stationary_failure = failure
+        elif task_motion and hold_age is not None and pose_settled and not within_endpoint_range:
+            operation.stationary_failure = "endpoint outside range"
+
+        arrived = stationary_endpoint or pose_settled
+        if task_timed_out and operation.phase == "motion" and completed and not arrived:
             return self.finish("failed", "Endpoint feedback did not confirm arrival")
 
         final_phase = endpoint_holding or completed
@@ -423,57 +463,17 @@ class ManipulationOperation:
             operation.phase == "motion"
             and completed
             and (target is not None or task_motion)
-            and not pose_settled
+            and not arrived
         ):
             return False
         if operation.phase == "motion":
             if active:
                 if task_motion:
-                    hold_since = operation.endpoint_hold_since
-                    hold_age = None if hold_since is None else now - hold_since
-                    near_pose_fallback = (
+                    near_pose_fallback = stationary_endpoint or (
                         pose_settled
                         and hold_age is not None
                         and hold_age >= _TASK_ENDPOINT_HOLD_GRACE_S
                     )
-                    stationary_endpoint = False
-                    within_endpoint_range = (
-                        distance is not None and distance <= _TASK_STATIONARY_ENDPOINT_RADIUS_M
-                        and angle is not None and angle <= _TASK_STATIONARY_ENDPOINT_ANGLE_RAD
-                    )
-                    if (
-                        # The raw endpoint window proves stationary arrival
-                        # independently of the legacy near-pose timer.
-                        eligible and new_measurement and not near_pose_fallback
-                        and hold_age is not None and hold_age >= _TASK_ENDPOINT_SAMPLE_INTERVAL_S
-                        and operation.group is not None and target is not None
-                        and within_endpoint_range
-                        and task_endpoint_samples is not None
-                    ):
-                        wall_now = time.time()
-                        after = wall_now - min(hold_age, feedback_max_age_s)
-                        read_started = time.monotonic()
-                        try:
-                            samples = task_endpoint_samples(operation.group, after)
-                            operation.stationary_read_ms = (time.monotonic() - read_started) * 1000
-                            failure = _stationary_endpoint_failure(
-                                samples, target, time.time(), feedback_max_age_s, after,
-                            )
-                        except EndpointSamplesUnavailableError as exc:
-                            failure = str(exc)
-                        except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
-                            # Optional history must never interrupt the native
-                            # completion watchdog or discard its hold state.
-                            failure = "invalid measured history"
-                        stationary_endpoint = failure is None
-                        if failure is not None:
-                            operation.stationary_failure = failure
-                        near_pose_fallback = stationary_endpoint
-                    elif (
-                        not near_pose_fallback and hold_age is not None
-                        and pose_settled and not within_endpoint_range
-                    ):
-                        operation.stationary_failure = "endpoint outside range"
                     if stopped or (not near_pose_fallback and not task_timed_out):
                         return False
                     receipt = backend.cancel()

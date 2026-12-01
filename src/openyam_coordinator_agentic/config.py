@@ -82,6 +82,7 @@ class OpenYamWorkspaceConfig(BaseConfig, BenchProfile):
     gripper: SweepVolumeGripperConfig
     grasp_frame_to_tcp: RigidTransform
     home_joints: ArmJoints
+    ready_joints: ArmJoints | None = None
     bench_center_m: Vector3Values
     bench_size_m: BoxSize
     bench_quaternion_xyzw: QuaternionValues

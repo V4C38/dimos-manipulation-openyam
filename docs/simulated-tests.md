@@ -67,3 +67,37 @@ the terminal hold rejection:
 ```bash
 .venv-integration/bin/python tools/replay-apple-lift.py tests/recordings/run-id-20261130T072924Z-source-check-iwrl/replay
 ```
+
+## Replay Ready calibration and loaded-lift recovery
+
+The Ready evaluator uses measured retreat joints and reconstructed released-object
+boxes from four verified placements. It checks each candidate's collision
+geometry against the camera's view of the recorded work area, then checks
+retreat-to-Ready and Ready-to-Reset routes with each released box in the scene.
+The timing comparison uses checked pickup transit and insertion on the same
+50 mm grid at 75% arm speed. The report ranks qualifying candidates by maximum
+predicted shoulder or elbow gravity load and records their route timings.
+
+```bash
+.venv-integration/bin/python tools/evaluate-openyam-ready.py \
+  --recording tests/recordings/run-id-20261201T150408Z-apple10-supported-reset \
+  --placements 02 03 04 05 --replay-count 10 \
+  --output .cache/openyam-ready-calibration.json
+```
+
+The optional replay count checks full placement paths against the recorded
+scenes and reports each iteration separately. The first cycle starts from
+Reset and later cycles start from the selected Ready joints. Timing covers
+commanded trajectory duration through retreat, then separate Ready and Reset
+routes.
+
+The lift replay pairs the attained lift joints with the aligned RGB-D frame
+to find a camera-clear support footprint and plan the loaded set-down,
+open-jaw retreat, and Reset. The attachment proxy is fitted from the recorded
+contact TCP and observed object bounds.
+
+```bash
+.venv-integration/bin/python tools/replay-openyam-lift-recovery.py \
+  --recording tests/recordings/run-id-20261201T144002Z-apple10-pace \
+  --attempt 01 --frame 1796136099.915806.npz
+```

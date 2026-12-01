@@ -33,9 +33,14 @@ class SpatialScenePresenterSpec(Spec, Protocol):
     def ar_publish_workbench_camera_view(self, view: dict[str, Any]) -> None: ...
 
 
+class ReleasedSceneReconciliationSpec(Spec, Protocol):
+    def ar_reconcile_released_scene(self) -> None: ...
+
+
 class SpatialScanModule(Module):
     _observed_scene: ObservedSceneSpec
     _scene_presenter: SpatialScenePresenterSpec
+    _released_scene: ReleasedSceneReconciliationSpec
 
     @rpc
     def ar_publish_observed_scene(self) -> None:
@@ -52,6 +57,7 @@ class SpatialScanModule(Module):
             objects = self._observed_scene.scan_workbench(issued_at)
         else:
             objects = self._observed_scene.scan_workbench(issued_at, label)
+        self._released_scene.ar_reconcile_released_scene()
         self.ar_publish_observed_scene()
         camera_view = self._observed_scene.get_workbench_camera_view()
         if camera_view is not None:

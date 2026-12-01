@@ -17,6 +17,7 @@ from dimos.msgs.geometry_msgs.Transform import Transform
 from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
 from openyam_coordinator_agentic import dense_scene_registration as scene
 from openyam_coordinator_agentic.dense_scene_registration import DenseObjectSceneRegistrationModule
+from openyam_coordinator_agentic.manipulation_intent import rigid_matrix
 from openyam_coordinator_agentic.observation_registry import ObservationRegistry
 
 
@@ -33,6 +34,39 @@ def test_scan_request_rejects_invalid_labels(data):
 def test_scan_request_decodes_an_optional_literal_label():
     assert SpatialScanRequest.decode({"request_id": "scan-1"}).label is None
     assert SpatialScanRequest.decode({"request_id": "scan-1", "label": "apple"}).label == "apple"
+
+
+@pytest.mark.parametrize(("released_at", "visible", "registered", "height", "replaced"), [
+    (9.0, True, True, 0.02, True),
+    (9.0, True, False, 0.0, True),
+    (9.0, True, False, 0.02, False),
+    (9.0, False, True, 0.02, False),
+    (9.0, True, True, 0.09, False),
+    (10.0, True, True, 0.02, False),
+])
+def test_release_proxy_requires_new_covered_camera_evidence(
+    released_at, visible, registered, height, replaced,
+):
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    snapshot = (SimpleNamespace(ts=10.0), None, None)
+    module._latest_scene_snapshot = snapshot
+    pose = np.eye(4)
+    pose[2, 3] = 0.03
+    if registered:
+        cloud = SimpleNamespace(points_f32=lambda: np.tile(pose[:3, 3], (12, 1)))
+        module.registry.replace_labels(
+            None, [("apple", (0.0, 0.0, 0.03), 10.0, SimpleNamespace(pointcloud=cloud))],
+            scene_snapshot=snapshot,
+        )
+    module._support_patch_residuals = Mock(
+        return_value=np.full(49, height) if visible else None,
+    )
+
+    confirmed = module.corroborate_released_footprints([
+        ("placed:apple", rigid_matrix(pose), (0.06, 0.06, 0.06), released_at),
+    ])
+
+    assert confirmed == (["placed:apple"] if replaced else [])
 
 
 @pytest.mark.parametrize("names", [[], ["otter"], ["apple", "apple"]])

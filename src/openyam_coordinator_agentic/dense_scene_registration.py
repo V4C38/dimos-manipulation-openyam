@@ -35,6 +35,7 @@ from dimos.perception.experimental.object import Object, aggregate_pointclouds, 
 from dimos.protocol.service.spec import BaseConfig
 from dimos.utils.logging_config import setup_logger
 from openyam_coordinator_agentic.grasp_quality import AppleShell, fit_apple_shell
+from openyam_coordinator_agentic.manipulation_intent import Matrix
 from openyam_coordinator_agentic.observation_registry import Observation, ObservationRegistry
 
 logger = setup_logger()
@@ -1062,6 +1063,38 @@ class DenseObjectSceneRegistrationModule(Module):
         snapshot = self._live_depth_snapshot()
         if snapshot is None:
             return False
+        return self._support_patch_clear(snapshot, source, size, lateral_margin_m)
+
+    @rpc
+    def clear_support_locations(
+        self, targets: list[Any], size: tuple[float, float, float], margin: float,
+    ) -> list[int]:
+        """Check candidate workbench footprints against one fresh depth snapshot."""
+        snapshot = self._live_depth_snapshot()
+        if snapshot is None:
+            return []
+        return [
+            index for index, target in enumerate(targets)
+            if self._support_patch_clear(snapshot, target, size, margin)
+        ]
+
+    def _support_patch_clear(
+        self, snapshot: tuple[Any, Any, Any], source: Any, size: tuple[float, float, float],
+        lateral_margin_m: float,
+    ) -> bool:
+        residuals = self._support_patch_residuals(snapshot, source, size, lateral_margin_m)
+        if residuals is None:
+            return False
+        band = PICKUP_DEPTH_TOLERANCE_M
+        return bool(
+            np.count_nonzero(np.abs(residuals) <= band) >= PICKUP_MIN_MATCH_FRACTION * len(residuals)
+            and not np.any(residuals > band)
+        )
+
+    def _support_patch_residuals(
+        self, snapshot: tuple[Any, Any, Any], source: Any, size: tuple[float, float, float],
+        lateral_margin_m: float,
+    ) -> np.ndarray | None:
         depth, world_from_optical, info = snapshot
         pose = np.asarray(source)
         half = np.abs(pose[:2, :3]) @ (np.asarray(size) / 2) + lateral_margin_m
@@ -1074,20 +1107,64 @@ class DenseObjectSceneRegistrationModule(Module):
         transform = world_from_optical.to_matrix()
         optical = (points - transform[:3, 3]) @ transform[:3, :3]
         if np.any(optical[:, 2] <= 0):
-            return False
+            return None
         rows = np.rint(info.K[4] * optical[:, 1] / optical[:, 2] + info.K[5]).astype(int)
         cols = np.rint(info.K[0] * optical[:, 0] / optical[:, 2] + info.K[2]).astype(int)
         if np.any((rows < 0) | (rows >= info.height) | (cols < 0) | (cols >= info.width)):
-            return False
+            return None
         readings = depth.data[rows, cols]
         valid = np.isfinite(readings) & (readings > 0)
         heights = _measured_world_rays(depth, info, transform, rows[valid], cols[valid])[:, 2]
-        residuals = heights - self.config.support_plane_z_m
-        band = PICKUP_DEPTH_TOLERANCE_M
-        return bool(
-            np.count_nonzero(np.abs(residuals) <= band) >= PICKUP_MIN_MATCH_FRACTION * len(points)
-            and not np.any(residuals > band)
-        )
+        residuals = np.full(len(points), np.nan)
+        residuals[valid] = heights - self.config.support_plane_z_m
+        return residuals
+
+    @rpc
+    def corroborate_released_footprints(
+        self, proxies: list[tuple[str, Matrix, tuple[float, float, float], float]],
+    ) -> list[str]:
+        """Find release proxies superseded by a newer registered bench snapshot."""
+        with self._scene_commit_lock:
+            snapshot = self._latest_scene_snapshot
+            if snapshot is None:
+                return []
+            depth_ts = snapshot[0].ts
+            observations = [
+                o.geometry.pointcloud.points_f32() for o in self.registry.snapshot()
+                if o.state == "observed" and o.scene_snapshot is snapshot
+            ]
+        confirmed = []
+        for name, pose, size, released_at in proxies:
+            if depth_ts <= released_at:
+                continue
+            transform = np.asarray(pose)
+            half_size = np.asarray(size) / 2 + PICKUP_DEPTH_TOLERANCE_M
+            matches = [
+                points for points in observations
+                if np.count_nonzero(np.all(
+                    np.abs((points - transform[:3, 3]) @ transform[:3, :3]) <= half_size,
+                    axis=1,
+                )) >= max(10, PICKUP_MIN_MATCH_FRACTION * len(points))
+            ]
+            residuals = self._support_patch_residuals(snapshot, pose, size, 0)
+            if residuals is None:
+                continue
+            band = PICKUP_DEPTH_TOLERANCE_M
+            minimum = PICKUP_MIN_MATCH_FRACTION * len(residuals)
+            ceiling = transform[2, 3] + np.abs(transform[2, :3]) @ half_size
+            ceiling -= self.config.support_plane_z_m
+            occupied = (
+                len(matches) == 1 and np.count_nonzero(np.isfinite(residuals)) >= minimum
+                and not np.any(residuals > ceiling)
+            )
+            clear = (
+                not matches and np.count_nonzero(np.abs(residuals) <= band) >= minimum
+                and not np.any(residuals > band)
+            )
+            if occupied or clear:
+                confirmed.append(name)
+        with self._scene_commit_lock:
+            return confirmed if self._latest_scene_snapshot is snapshot else []
 
     def _refresh_live_apple(
         self, verified: PointCloud2, snapshot: tuple[Any, Any, Any],

@@ -301,3 +301,29 @@ def test_task_deadline_retires_confirmed_idle_without_resolving_uncertain_io(tas
     assert operation.completed_id is None
     assert (operation.id == "move") is not confirmed
     backend.cancel.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["EXECUTING", "COMPLETED"])
+@pytest.mark.parametrize("drifting", [False, True])
+def test_task_uses_short_endpoint_window_only_when_encoders_hold(task_motion, status, drifting):
+    operation, backend, advance = task_motion
+
+    def history(group, after):
+        return [
+            (
+                JointState(
+                    name=["joint"], position=[i * .00035 if drifting else .032],
+                    velocity=[.035 if drifting else 0], ts=after + i * .01,
+                ),
+                PoseStamped(position=[.009, 0, 0]),
+            )
+            for i in range(1, 25)
+        ]
+
+    assert not advance(1.0, task_endpoint_samples=history)
+    assert not advance(1.19, task_endpoint_samples=history)
+    assert advance(
+        1.25, holding=status == "EXECUTING", status=status, task_endpoint_samples=history,
+    ) is (not drifting)
+    assert (operation.completed_id == "move") is (not drifting)
+    assert backend.cancel.call_count == int(not drifting and status == "EXECUTING")

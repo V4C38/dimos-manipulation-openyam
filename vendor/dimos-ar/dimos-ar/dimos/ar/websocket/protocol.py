@@ -66,6 +66,10 @@ def decode_navigation_map_grid_ack(data: dict[str, Any]) -> tuple[str, str]:
     return subscription_id, grid_id
 
 
+# Optional read-only rest_phase field in manipulation_state.
+ManipulationRestPhase = Literal["ready", "holding", "returning", "resting", "manual_idle"]
+
+
 class ManipulationProtectionState(TypedDict, total=False):
     """Additive, read-only motor protection facts in manipulation_state."""
 

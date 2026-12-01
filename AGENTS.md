@@ -24,11 +24,15 @@ fresh image directly from the bench camera before starting the powered blueprint
 
 The reset position is the supported position for routine torque shutdown.
 **WebXR Reset is the only arm reset command.** Reset must remain available
-with a held or uncertain payload. If a failure or interruption leaves the arm
-away from Reset, stop placements and send WebXR Reset immediately.
-If a controlled stop blocks it, use WebXR Resume when permitted,
-then send WebXR Reset. No on-site operator is available. Wait for Reset
-to complete before routine shutdown through the launcher. Honor emergency
+with a held or uncertain payload. Start recovery immediately after a failure
+or interruption away from Reset. Before routine Reset, set any held object down
+at the nearest reachable, collision-checked location on the workbench that can
+support it, when possible. Open the gripper at the supported location and
+confirm it is open before starting Reset. If no supported release is possible,
+report recovery as blocked and keep WebXR recovery available. If a controlled
+stop blocks recovery, use WebXR Resume when permitted, then continue recovery.
+No on-site operator is available. Wait for Reset to complete before routine
+shutdown through the launcher. Honor emergency
 stops and controller protection immediately. Follow the shutdown
 procedure in [Arm safety](docs/safety.md#supported-shutdown).
 

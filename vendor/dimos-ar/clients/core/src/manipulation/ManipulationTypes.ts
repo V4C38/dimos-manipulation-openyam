@@ -61,6 +61,8 @@ export interface ManipulationObservation {
 }
 export interface FollowingTail { generation: number; group_id: string; target_revision: number; status: "finishing"; position?: Vec3; orientation?: Quat; speed_scale?: number; joints?: Record<string, number>; }
 export interface ManipulationEvaluation { group_id: string; target_revision: number; joints: Record<string, number>; pose: ManipulationPose | null; }
+export type ManipulationRestPhase = "ready" | "holding" | "returning" | "resting" | "manual_idle";
+
 export interface ManipulationState {
   source_generation?: number;
   evaluation?: ManipulationEvaluation | null;
@@ -81,6 +83,7 @@ export interface ManipulationState {
   owner?: string | null;
   following?: boolean;
   following_at_target?: boolean;
+  readonly rest_phase?: ManipulationRestPhase;
   following_goal?: ManipulationPose | null;
   stopped?: boolean;
   stop_confirmed?: boolean;

@@ -120,30 +120,59 @@ export function validatePlacement(policy, source, destination) {
   }
 }
 
-export function verifiedHome(state, group, joints, now, allowThermalDerate = false) {
+function settledSample(state, group, names, now, allowThermalDerate) {
   const observed = state?.observations?.[group];
   if (!observed || !Number.isFinite(observed.measured_at) ||
       !finiteNumbers(observed.joints) || !finiteNumbers(observed.joint_velocities) ||
-      Object.keys(observed.joints).length !== Object.keys(joints).length ||
-      Object.keys(observed.joint_velocities).length !== Object.keys(joints).length) return null;
-  const names = Object.keys(joints);
+      Object.keys(observed.joints).length !== names.length ||
+      Object.keys(observed.joint_velocities).length !== names.length) return null;
   if (!names.every(name => Object.hasOwn(observed.joints, name) &&
                           Object.hasOwn(observed.joint_velocities, name))) return null;
   const age = now - observed.measured_at;
-  const error = Math.max(...names.map(name => Math.abs(observed.joints[name] - joints[name])));
   const speed = Math.max(...names.map(name => Math.abs(observed.joint_velocities[name])));
   const jaws = observed.gripper;
   const protection = state.protection;
   const thermallyDerated = allowThermalDerate && protection?.state === "derated" &&
     protection.reason === "Motor temperature";
-  if (age < 0 || age >= .3 || error >= .04 || speed >= .04 ||
+  if (age < 0 || age >= .3 || speed >= .04 ||
       !["idle", "completed"].includes(state.execution) || state.operation ||
+      state.rest_phase === "returning" || state.following || state.following_tail ||
       state.stopped || (protection?.state !== "normal" && !thermallyDerated)) return null;
   return {
-    ts: now, error_rad: error, speed_rad_s: speed, feedback_age_s: age, jaws,
+    ts: now, speed_rad_s: speed, feedback_age_s: age, jaws,
     execution: state.execution, operation: state.operation, protection: state.protection,
     stopped: state.stopped, joints: observed.joints,
   };
+}
+
+export function verifiedHome(state, group, joints, now, allowThermalDerate = false) {
+  const names = Object.keys(joints);
+  const pose = settledSample(state, group, names, now, allowThermalDerate);
+  if (!pose) return null;
+  const error_rad = Math.max(...names.map(name => Math.abs(pose.joints[name] - joints[name])));
+  return error_rad < .04 ? { ...pose, error_rad } : null;
+}
+
+export const gripperIsOpen = jaws => Number.isFinite(jaws) && jaws >= .95 && jaws <= 1;
+
+export function verifiedReady(state, group, joints, now) {
+  if (state?.rest_phase !== "ready") return null;
+  const pose = settledSample(state, group, Object.keys(joints), now, false);
+  return pose && gripperIsOpen(pose.jaws) ? pose : null;
+}
+
+export function verifiedPickupStart(state, group, joints, now) {
+  const ready = verifiedReady(state, group, joints, now);
+  if (ready) return { ...ready, position: "ready" };
+  const reset = verifiedRoutineHome(state, group, joints, now);
+  return reset && { ...reset, position: "reset" };
+}
+
+export function verifiedRoutineHome(state, group, joints, now, allowThermalDerate = false,
+  feedbackNotBefore = -Infinity) {
+  const pose = verifiedHome(state, group, joints, now, allowThermalDerate);
+  return pose && gripperIsOpen(pose.jaws) &&
+    state.observations[group].measured_at >= feedbackNotBefore ? pose : null;
 }
 
 export function motorCooldown(state, group, now, cooling = false) {
@@ -198,8 +227,10 @@ export class PoweredHoldMonitor {
 export class ResetReceipt {
   observe(direction, record, now) {
     if (record.action !== "reset_joints") return;
-    if (direction === "framesent" && record.type === "manipulation_request")
+    if (direction === "framesent" && record.type === "manipulation_request") {
       this.requestId = record.request_id;
+      this.sentAt = now;
+    }
     if (direction === "framereceived" && record.type === "manipulation_result" &&
         this.requestId && record.request_id === this.requestId && record.status !== "accepted")
       this.result = { ...record, received_at: now };
@@ -262,16 +293,21 @@ export class ExecutionTrace {
     // Ignore encoder noise and a reset inside the verified home envelope.
     if (away <= .04 || delta <= .02) return null;
     active.arm_moved = true;
+    if (Number.isFinite(active.execute_sent_at)) {
+      active.execute_to_first_motion_s = now - active.execute_sent_at;
+    }
     return { task_id: active.task_id, operation_id: record.operation_id, measured_at: sample.measured_at,
-      joint_delta_rad: delta, home_error_rad: away };
+      joint_delta_rad: delta, home_error_rad: away,
+      execute_to_first_motion_s: active.execute_to_first_motion_s };
   }
 
-  observe(direction, record) {
+  observe(direction, record, now) {
     const active = this.active;
     if (direction === "framesent" && record.type === "spatial_intent_request" &&
         Object.entries(this.target).every(([key, value]) => record[key] === value)) {
       if (record.action === "execute" && !active.request_id) {
         active.request_id = record.request_id;
+        if (Number.isFinite(now)) active.execute_sent_at = now;
         return true;
       }
       if (record.action === "status") this.queries.add(record.request_id);
@@ -426,6 +462,7 @@ async function run(config, execute, resetOnly) {
   let batchError;
   let stop = new AbortController();
   let interruptReset;
+  let resetBlocked = false;
   const interrupt = reason => stop.abort(Error(reason));
   const interrupts = new Map(["SIGINT", "SIGTERM"].map(signal => [
     signal, () => interrupt(`Runner received ${signal}`),
@@ -466,6 +503,9 @@ async function run(config, execute, resetOnly) {
   let ending = false;
   const holdMonitor = execute ? new PoweredHoldMonitor(config.group, config.home_joints) : null;
   let lastArmState;
+  let observedRestPhase;
+  let returningAt;
+  let latestReady;
   const holdTimer = holdMonitor && setInterval(() => {
     if (lastArmState) holdMonitor.observe(lastArmState, Date.now() / 1000, report);
   }, 1000);
@@ -516,10 +556,23 @@ async function run(config, execute, resetOnly) {
           for (const line of payload.trim().split("\n")) {
             try {
               const record = JSON.parse(line);
+              const now = Date.now() / 1000;
               if (direction === "framereceived" && record.type === "manipulation_state") {
                 lastArmState = record;
-                holdMonitor?.observe(record, Date.now() / 1000, report);
-                const motion = execution?.observeMotion(record, Date.now() / 1000);
+                holdMonitor?.observe(record, now, report);
+                if (execute && observedRestPhase !== record.rest_phase) {
+                  observedRestPhase = record.rest_phase;
+                  if (observedRestPhase === "returning") returningAt = now;
+                  const resetAfter = observedRestPhase === "resting" && returningAt !== undefined
+                    ? now - returningAt : undefined;
+                  if (observedRestPhase !== "returning") returningAt = undefined;
+                  const ready = verifiedReady(record, config.group, config.home_joints, now);
+                  if (ready) latestReady = ready;
+                  report({ type: "rest-phase", rest_phase: observedRestPhase ?? null,
+                    measured_at: record.observations?.[config.group]?.measured_at,
+                    reset_after_s: resetAfter, motors: record.protection?.motors });
+                }
+                const motion = execution?.observeMotion(record, now);
                 if (motion) {
                   report({ type: "arm-motion-verified", ...motion });
                   checkpoint();
@@ -527,7 +580,7 @@ async function run(config, execute, resetOnly) {
                 continue;
               }
               if (!tracked.has(record.type)) continue;
-              reset?.observe(direction, record, Date.now() / 1000);
+              reset?.observe(direction, record, now);
               scan?.observe(direction, record);
               delete record.trajectory;
               if (record.type === "spatial_held_object") {
@@ -535,7 +588,7 @@ async function run(config, execute, resetOnly) {
                 continue;
               }
               report({ direction, ...record });
-              if (execution?.observe(direction, record)) {
+              if (execution?.observe(direction, record, now)) {
                 checkpoint();
                 if (execution.result?.task_id) snapshotColor("terminal");
               }
@@ -624,25 +677,59 @@ async function run(config, execute, resetOnly) {
                                               && c.originStore.T_map_tracking), "live fiducial localization", 35000);
       report({ type: "localized", origin, execute });
     }
-    const home = async (allowThermalDerate = false) => verifiedHome(
-      await get(c => c.session.view().manipulation),
-      config.group, config.home_joints, Date.now() / 1000, allowThermalDerate,
+    const readArm = () => get(c => c.session.view().manipulation);
+    const home = async (allowThermalDerate = false, feedbackNotBefore) => (execute
+      ? verifiedRoutineHome : verifiedHome)(
+      await readArm(),
+      config.group, config.home_joints, Date.now() / 1000, allowThermalDerate, feedbackNotBefore,
     );
+    const pickupStart = async () => {
+      const state = await readArm();
+      return verifiedPickupStart(state, config.group, config.home_joints, Date.now() / 1000);
+    };
+    const waitForAutomaticReturn = () => wait(async () => (await readArm())?.rest_phase !== "returning",
+      "backend supported return to settle", 90_000);
     const ensureHome = async () => {
+      if (execute && (await readArm())?.rest_phase === "returning") await waitForAutomaticReturn();
       const verified = await home(true);
       if (verified || !execute) return verified;
       reset = new ResetReceipt();
       try {
+        const available = await wait(() => get(c => {
+          const state = c.manipulation.interaction.snapshot();
+          return state.canReset || state.canResume ? state : null;
+        }), "WebXR Reset or Resume available", 7000);
+        if (available.stopped) {
+          await get(c => c.manipulation.action("resume"));
+          await wait(() => get(c => {
+            const state = c.manipulation.interaction.snapshot();
+            return !state.stopped && state.canReset;
+          }), "WebXR Reset available after Resume", 20_000);
+        }
         await get(c => {
           c.manipulation.interaction.setSpeedScale(0.75);
           c.manipulation.action("reset");
         });
         await wait(() => reset.requestId, "WebXR to send Reset", 3000);
         report({ type: "webxr-reset-requested", request_id: reset.requestId });
-        const result = await wait(() => reset.result, "WebXR Reset reply", 60_000);
-        if (result.status !== "completed")
-          throw Error(result.message || result.reason || `WebXR Reset ${result.status}`);
-        const reached = await wait(() => home(true), "fresh Reset joint feedback", 3000);
+        const result = await wait(() => reset.result, "WebXR Reset reply", 90_000);
+        if (result.status !== "completed") {
+          if (result.code === "busy" && (await readArm())?.rest_phase === "returning") {
+            await waitForAutomaticReturn();
+            const recovered = await home(true);
+            if (recovered) return recovered;
+          }
+          const reason = result.message || result.reason || `WebXR Reset ${result.status}`;
+          if (result.code === "supported_release_blocked") {
+            resetBlocked = true;
+            report({ type: "routine-reset-blocked", reason, request_id: reset.requestId });
+          }
+          throw Error(reason);
+        }
+        const reached = await wait(() => home(true, reset.sentAt),
+          "fresh Reset feedback with gripper open", 3000);
+        report({ type: "reset-settled", request_id: reset.requestId,
+          reset_to_settled_s: reached.ts - reset.sentAt, motors: reached.protection.motors });
         if (!resetOnly) {
           try {
             const latest = readJson(config.live_color_file);
@@ -660,10 +747,9 @@ async function run(config, execute, resetOnly) {
       let recovered = await home(true);
       if (!recovered) {
         const state = await get(c => c.manipulation.interaction.snapshot());
-        if (!state.canReset && !state.stopped && state.executing)
+        if ((await readArm())?.rest_phase !== "returning" &&
+            !state.canReset && !state.stopped && state.executing)
           await get(c => c.manipulation.action("stop"));
-        await wait(() => get(c => c.manipulation.interaction.snapshot().canReset),
-          "WebXR Reset available after interruption", 7000);
         recovered = await ensureHome();
         report({ type: "interruption-reset-completed", error_rad: recovered.error_rad });
       }
@@ -681,9 +767,10 @@ async function run(config, execute, resetOnly) {
       }
     }
     const coolAtReset = async () => {
-      const current = motorCooldown(lastArmState, config.group, Date.now() / 1000);
-      report({ type: "thermal-check", temperature_c: current?.temperature_c ?? null });
-      if (!current?.wait) return;
+      const current = await wait(() => motorCooldown(lastArmState, config.group, Date.now() / 1000),
+        "fresh motor temperatures", 3000);
+      report({ type: "thermal-check", temperature_c: current.temperature_c });
+      if (!current.wait) return;
       await ensureHome();
       if (!await home(true)) throw Error("Reset feedback unavailable for cooldown");
       report({ type: "thermal-cooldown-started", temperature_c: current.temperature_c });
@@ -790,15 +877,18 @@ async function run(config, execute, resetOnly) {
         prefix = join(config.output, "attempts", evidenceId);
         fs.mkdirSync(prefix, { recursive: true });
         active = undefined;
-        const before = await wait(() => home(execute), "reset before attempt", 5000);
+        const before = execute
+          ? await wait(pickupStart, "Ready or Reset before attempt", 90_000)
+          : await wait(home, "Reset before preview", 5000);
         active = { evidence_id: evidenceId, try_number: tryNumber, outcome: "started",
-          home_verified: false, arm_moved: false };
+          home_verified: false, ready_verified: false, arm_moved: false };
         slot.tries.push(active);
         execution = undefined;
         checkpoint();
         cycleStartedAt ??= performance.now();
         report({ type: "bench-test", execute });
-        fs.writeFileSync(join(prefix, "home-before.json"), JSON.stringify(before) + "\n");
+        const beforeFile = before.position === "ready" ? "ready-before.json" : "home-before.json";
+        fs.writeFileSync(join(prefix, beforeFile), JSON.stringify(before) + "\n");
 
         try {
           const carriedObservation = lastResting;
@@ -850,13 +940,15 @@ async function run(config, execute, resetOnly) {
               fs.unlinkSync(permit);
             }
             if (controlCount !== 1) throw Error("Bench client connection changed");
-            const dispatchHome = await wait(home, "verified home before physical Execute", 5000);
+            await coolAtReset();
+            const dispatchStart = await wait(pickupStart, "Ready or Reset before physical Execute", 90_000);
+            active.execute_start_position = dispatchStart.position;
             execution = new ExecutionTrace(active, {
               object_id: observed.object_id, observation_revision: observed.observation_revision,
               target_revision: staged.target_revision,
             }, {
-              group: config.group, home: config.home_joints, start: dispatchHome.joints,
-              before: dispatchHome.ts - dispatchHome.feedback_age_s,
+              group: config.group, home: config.home_joints, start: dispatchStart.joints,
+              before: dispatchStart.ts - dispatchStart.feedback_age_s,
             });
             active.outcome = "dispatched";
             checkpoint();
@@ -904,12 +996,30 @@ async function run(config, execute, resetOnly) {
           report({ type: "attempt_result", outcome: active.outcome, reason: active.reason, arm_moved: false });
         }
 
-        const after = execute ? await ensureHome() : await wait(home, "verified home after attempt", 5000);
-        fs.writeFileSync(join(prefix, "home-after.json"), JSON.stringify(after) + "\n");
-        active.home_verified = true;
-        checkpoint();
-        report({ type: "verified-home", error_rad: after.error_rad, jaws: after.jaws });
-        if (execute) snapshotColor("after-reset");
+        const recordHome = async () => {
+          const after = execute ? await ensureHome() : await wait(home, "verified Reset after preview", 5000);
+          fs.writeFileSync(join(prefix, "home-after.json"), JSON.stringify(after) + "\n");
+          active.home_verified = true;
+          checkpoint();
+          report({ type: "verified-home", error_rad: after.error_rad, jaws: after.jaws });
+          if (execute) snapshotColor("after-reset");
+        };
+        if (execute && active.outcome === "completed") {
+          const after = await wait(pickupStart, "settled Ready or Reset after placement", 90_000);
+          if (after.position === "ready") {
+            const arrival = latestReady?.ts >= active.execute_sent_at ? latestReady : after;
+            active.ready_verified = true;
+            active.execute_to_ready_s = arrival.ts - active.execute_sent_at;
+            fs.writeFileSync(join(prefix, "ready-after.json"), JSON.stringify(arrival) + "\n");
+            report({ type: "verified-ready", jaws: arrival.jaws, motors: arrival.protection.motors,
+              execute_to_ready_s: active.execute_to_ready_s });
+            snapshotColor("after-ready");
+          } else {
+            await recordHome();
+          }
+        } else {
+          await recordHome();
+        }
         if (active.outcome === "completed") {
           try {
             const resting = await detect(attempt, { timeout: 8_000, step: "resting-detection" });
@@ -924,6 +1034,7 @@ async function run(config, execute, resetOnly) {
             active.controller_outcome = active.outcome;
             active.outcome = "failed";
             active.reason = active.placement.reason || "Resting position missed the target";
+            if (!active.home_verified) await recordHome();
           }
           checkpoint();
         }
@@ -943,12 +1054,14 @@ async function run(config, execute, resetOnly) {
       checkpoint();
     }
     if (execute) {
-      const recovered = await home(true);
-      if (recovered) report({ type: "shutdown-ready", recovered });
+      await ensureHome();
+      const recovered = await wait(() => home(true), "fresh Reset feedback with gripper open at batch end", 3000);
+      fs.writeFileSync(join(config.output, "final-reset.json"), JSON.stringify(recovered) + "\n");
+      report({ type: "shutdown-ready", recovered });
     }
   } catch (error) {
     batchError = error.message;
-    if (interruptReset && browser?.isConnected()) {
+    if (interruptReset && !resetBlocked && browser?.isConnected()) {
       stop = new AbortController();
       try {
         await interruptReset();
@@ -981,7 +1094,7 @@ async function run(config, execute, resetOnly) {
   }
   return attempts.every(slot => {
     const result = slot.tries.at(-1);
-    return execute ? result?.outcome === "completed" && result.home_verified &&
+    return execute ? result?.outcome === "completed" && (result.ready_verified || result.home_verified) &&
         result.arm_moved && result.placement?.verified
       : result?.outcome === "previewed";
   });

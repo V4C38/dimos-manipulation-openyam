@@ -1326,6 +1326,13 @@ replayed on connection. Model and checked trajectory data travel by revision on
 the bulk lane and are reconstructed by ClientCore. Available snapshots include the model descriptor,
 `root_pose`, planning `groups`, measured group `observations`, `execution`,
 `operation_id`, `plan`, `following`, `owner`, `stopped`, and `stop_confirmed`.
+The optional read-only `rest_phase` reports the arm's rest policy. `ready`
+means the arm settled at Ready after placement. `holding` means the arm is
+holding a verified standalone pickup. `returning` covers the checked
+set-down when needed and motion to Reset. `resting` means the arm settled at
+Reset. `manual_idle` means the manual pose has no pending idle return.
+The field may be absent during other states or on arms without this policy.
+It is independent of robot status and confers no motion authority.
 The optional `following_tail` summary is independent of editing ownership and
 does not set `motion_busy`; a new grab supersedes it. An unavailable snapshot contains `available=false` and a message. Accepted,
 executing, uncertain, or faulted native motion blocks new motion interaction and

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 import hashlib
@@ -37,6 +38,7 @@ from dimos.ar.replication.manipulation_authority import (
     ManipulationAdmission,
     ManipulationAuthorityFence,
 )
+from dimos.ar.websocket.protocol import ManipulationRestPhase
 from dimos.core.global_config import global_config
 from dimos.manipulation.manipulation_spec import ManipulationSnapshot, PlanningGroupState
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
@@ -48,7 +50,9 @@ logger = setup_logger()
 
 
 class ManipulationRuntime:
-    def __init__(self, adapter: ManipulationBackend) -> None:
+    def __init__(
+        self, adapter: ManipulationBackend, *, clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.adapter = adapter
         self.config = adapter.config
         self.session = ManipulationSession()
@@ -76,11 +80,150 @@ class ManipulationRuntime:
         self._retired_control_epochs: set[str] = set()
         self._estop_admission: tuple[str, int] | None = None
 
+        self._clock = clock
+        self._rest_phase: ManipulationRestPhase | None = None
+        self._rest_deadline: float | None = None
+        self._return_group: str | None = None
+        self._return_thread: threading.Thread | None = None
+        self._return_cancelled = False
+        self._return_failure: str | None = None
+        self._cooling = False
+
+    def _admit_rest_motion(self, *, phase: ManipulationRestPhase | None = None) -> None:
+        """Check admission and retire the idle window while holding the native lock."""
+        if self._return_thread is threading.current_thread():
+            if self._return_cancelled:
+                raise ManipulationError("retired", "Reset was interrupted")
+            return
+        if self._return_thread is not None or (
+            self._rest_deadline is not None and self._clock() >= self._rest_deadline
+        ):
+            raise ManipulationError("busy", "Arm is returning to Reset")
+        if self.tasks.current is not None:
+            raise ManipulationError("busy", "trusted task owns manipulation")
+        if self._cooling:
+            raise ManipulationError("busy", "Arm is cooling at Reset")
+        self._rest_deadline = None
+        self._return_failure = None
+        if self._return_group is not None:
+            self._rest_phase = phase
+
+    def _interrupt_rest(self) -> None:
+        self._rest_deadline = None
+        self._rest_phase = None
+        self._return_cancelled = True
+
+    def _checked_return(
+        self, client_id: str, group: str, speed: float, shutdown: bool, *, automatic: bool,
+    ) -> dict[str, Any]:
+        try:
+            with self.lock:
+                if self._return_cancelled:
+                    raise ManipulationError("retired", "Reset was interrupted")
+                epoch = self._control_epoch
+            result = self.adapter.module.prepare_routine_zero(
+                client_id, group, epoch,
+                lambda: self.zero.run(client_id, group, speed, shutdown),
+            )
+            with self.lock:
+                if not self._return_cancelled and result.get("status") == "completed":
+                    self._rest_phase = "resting"
+                    self._return_failure = None
+            return cast("dict[str, Any]", result)
+        except Exception as exc:
+            if not automatic:
+                if isinstance(exc, ManipulationError) and exc.code == "reset_workflow_retiring":
+                    raise ManipulationError("busy", str(exc)) from exc
+                raise
+            with self.lock:
+                if not self._return_cancelled:
+                    if isinstance(exc, ManipulationError) and exc.code == "reset_workflow_retiring":
+                        self._rest_deadline = self._clock()
+                        return {"status": "busy", "message": str(exc)}
+                    self._return_failure = str(exc)
+            logger.exception("Automatic return to Reset blocked", group=group)
+            return {"status": "rejected", "message": str(exc)}
+        finally:
+            with self.lock:
+                if self._rest_phase == "returning":
+                    self._rest_phase = None
+                self._return_thread = None
+
+    def _fresh_motor_temperature(self, protection: dict[str, Any]) -> float | None:
+        measured_at = protection.get("observed_at")
+        if not isinstance(measured_at, (int, float)) or not (
+            0 <= self._clock() - measured_at <= self.config.feedback_max_age_s
+        ):
+            return None
+        temperatures: list[float] = []
+        for motor in protection.get("motors", []):
+            for key in ("temperature_mos", "temperature_rotor"):
+                value = motor.get(key)
+                if not isinstance(value, (int, float)) or not math.isfinite(value):
+                    return None
+                temperatures.append(value)
+        return max(temperatures, default=None)
+
+    def _temperatures_cool(self, protection: dict[str, Any]) -> bool:
+        temperature = self._fresh_motor_temperature(protection)
+        return temperature is not None and temperature <= 55
+
+    def _observe_rest(self, protection: dict[str, Any]) -> None:
+        group = getattr(getattr(self.adapter, "module", None), "idle_return_group", None)
+        if group is None:
+            return
+        temperature = self._fresh_motor_temperature(protection)
+        hot = (
+            protection.get("state") in {"derated", "paused"}
+            and protection.get("reason") == "Motor temperature"
+        ) or (temperature is not None and temperature >= 62)
+        with self.lock:
+            self._return_group = group
+            active_following = self.session.token is not None or self.following_tail is not None
+            following_generation = (
+                self.session.generation if hot and active_following and not self.session.stopped else None
+            )
+            if hot:
+                self._cooling = True
+            if (
+                self._cooling and self._rest_phase == "resting"
+                and protection.get("state") == "normal"
+                and temperature is not None and temperature <= 55
+            ):
+                self._cooling = False
+        if following_generation is not None:
+            self.retire_following(following_generation)
+        with self.lock:
+            expired = self._rest_deadline is not None and self._clock() >= self._rest_deadline
+            needs_cooling_return = (
+                self._cooling and self._rest_phase != "resting" and self._return_failure is None
+            )
+            if (
+                not self.started or not (expired or needs_cooling_return)
+                or self._return_thread is not None
+                or self.session.stopped or self.session.cancelling or self.session.shutdown
+                or self.tasks.current is not None or self.operation.id is not None
+                or self._pending_native is not None or self.session.owner is not None
+                or self.following_tail is not None or self.planning.locked()
+            ):
+                return
+            worker = threading.Thread(
+                target=self._checked_return,
+                args=("idle-return", group, getattr(self.config, "default_speed_scale", 1.0), False),
+                kwargs={"automatic": True}, name="ar-idle-return", daemon=True,
+            )
+            self._rest_deadline = None
+            self._rest_phase = "returning"
+            self._return_thread = worker
+            self._return_cancelled = False
+            worker.start()
+
     def reserve_task(self, context: TaskContext) -> None:
         with self.lock:
             self.require_owner(context.actor_session, context.group_id)
             if self.operation.id is not None or self._pending_native is not None:
                 raise ManipulationError("busy", "native operation pending")
+            self._admit_rest_motion()
             self.tasks.reserve(context)
             self._last_reset = None
         try:
@@ -229,7 +372,26 @@ class ManipulationRuntime:
             raise ManipulationError("busy", "task command still pending")
         try:
             self.tasks.require(context)
-            if action in ("set_payload", "release_payload"):
+            if action == "arm_idle_return":
+                phase = body.get("phase")
+                if phase not in {"ready", "holding"}:
+                    raise ValueError("Expected Ready or holding after pickup")
+                with self.lock:
+                    self.tasks.require(context)
+                    if self.operation.id is not None or self._pending_native is not None:
+                        raise ManipulationError("busy", "Native operation pending")
+                    if phase == "ready":
+                        self.adapter.module.require_reset_release(context.group_id)
+                    elif self.adapter.payload is None:
+                        raise ValueError("Verified pickup attachment is unavailable")
+                    if self._rest_deadline is None:
+                        self._return_group = context.group_id
+                        self._rest_phase = phase
+                        self._rest_deadline = self._clock() + 30.0
+                    elif self._rest_phase != phase:
+                        raise ValueError("This task already armed idle return")
+                result = {"status": "completed"}
+            elif action in ("set_payload", "release_payload"):
                 with self.tasks.lock:
                     self.tasks.require(context)
                     if action == "release_payload":
@@ -465,7 +627,7 @@ class ManipulationRuntime:
     ) -> None:
         retire_generation = None
         with self.lock:
-            resetting = self.operation.kind in {"resetting", "parking"}
+            resetting = self._return_thread is not None or self.operation.kind in {"resetting", "parking"}
             if reason == "superseded":
                 # An editing lease can retire pending drafts and following.
                 # Reset and parking own native motion until completion or Stop.
@@ -645,7 +807,13 @@ class ManipulationRuntime:
 
     def require_owner(self, client_id: str, group: str) -> None:
         task = self.tasks.current
-        if task is not None and (task.actor_session != client_id or task.group_id != group):
+        task_owner = task is not None and (task.actor_session, task.group_id) == (client_id, group)
+        if (
+            self._return_thread is not None and self._return_thread is not threading.current_thread()
+            and not task_owner
+        ):
+            raise ManipulationError("busy", "Arm is returning to Reset")
+        if task is not None and not task_owner:
             raise ManipulationError("busy", "trusted task owns manipulation")
         if (
             self.session.shutdown
@@ -724,6 +892,13 @@ class ManipulationRuntime:
     def begin_zero(self, client_id: str, group: str, shutdown: bool) -> int:
         self.fresh(group)
         with self.lock:
+            require_release = getattr(getattr(self.adapter, "module", None), "require_reset_release", None)
+            if callable(require_release):
+                if self.tasks.current is not None or self._pending_native is not None:
+                    raise ManipulationError("busy", "Another arm command is pending")
+                if self._return_thread is threading.current_thread() and self._return_cancelled:
+                    raise ManipulationError("retired", "Reset was interrupted")
+                require_release(group)
             if not shutdown:
                 self.require_owner(client_id, group)
                 if self.operation.id is not None:
@@ -794,6 +969,7 @@ class ManipulationRuntime:
         with self.lock:
             self.started = False
             self.session.stopped = True
+            self._interrupt_rest()
             self.retire()
 
     def dispatch(self, client_id: str, request: dict[str, Any]) -> dict[str, Any]:
@@ -811,16 +987,24 @@ class ManipulationRuntime:
         # Validate again at the domain boundary, including direct RPC callers.
         message = decode_request({**request, "request_id": "domain"})
         action, group, body = message.action, message.group_id, message.payload
-        if getattr(self.adapter, "payload", None) is not None and action in {"acquire", "update", "gripper"}:
-            raise ManipulationError("rejected", "Use checked placement while holding an object")
-        if self.tasks.current is not None and action not in {"cancel"}:
-            raise ManipulationError("busy", "trusted task owns manipulation")
         with self.lock:
             if "authority_epoch" in request and (
                 request["authority_epoch"] != self._control_epoch
                 or time.monotonic() >= self._control_deadline
             ):
                 raise ManipulationError("retired", "control plane retired")
+            if action != "cancel" and (
+                self._return_thread is not None
+                or (
+                    action in {"acquire", "update", "gripper", "execute", "reset_joints", "prepare_shutdown"}
+                    and self._rest_deadline is not None and self._clock() >= self._rest_deadline
+                )
+            ):
+                raise ManipulationError("busy", "Arm is returning to Reset")
+            if self.tasks.current is not None and action != "cancel":
+                raise ManipulationError("busy", "trusted task owns manipulation")
+            if getattr(self.adapter, "payload", None) is not None and action in {"acquire", "update", "gripper"}:
+                raise ManipulationError("rejected", "Use checked placement while holding an object")
             prior_lease = self.authority().lease
             admission = self.authority().admit(request)
             handover = admission is not None and (
@@ -831,9 +1015,26 @@ class ManipulationRuntime:
         if handover and not self.retire_following(generation):
             raise ManipulationError("retired", "handover retired")
         if action in {"reset_joints", "prepare_shutdown"}:
-            return self.zero.run(
-                client_id, group, body["speed_scale"], action == "prepare_shutdown"
-            )
+            shutdown = action == "prepare_shutdown"
+            prepare = getattr(getattr(self.adapter, "module", None), "prepare_routine_zero", None)
+            if callable(prepare) and not (shutdown and (self.session.stopped or self.session.cancelling)):
+                with self.lock:
+                    self.require_owner(client_id, group)
+                    if (
+                        self._return_thread is not None or self.tasks.current is not None
+                        or self.operation.id is not None or self._pending_native is not None
+                    ):
+                        raise ManipulationError("busy", "Another arm command is pending")
+                    if self._rest_deadline is not None and self._clock() >= self._rest_deadline:
+                        raise ManipulationError("busy", "Arm is returning to Reset")
+                    self._rest_deadline = None
+                    self._rest_phase = "returning"
+                    self._return_thread = threading.current_thread()
+                    self._return_cancelled = False
+                return self._checked_return(
+                    client_id, group, body["speed_scale"], shutdown, automatic=False,
+                )
+            return self.zero.run(client_id, group, body["speed_scale"], shutdown)
         if action == "update":
             return self.update(client_id, group, body, admission=admission)
         if action == "cancel":
@@ -859,17 +1060,32 @@ class ManipulationRuntime:
         *,
         epoch: str | None = None,
         revision: int | None = None,
+        preserve_idle: bool = False,
     ) -> dict[str, Any]:
         with self.lock:
-            if client_id is not None and self.session.owner not in (None, client_id):
+            if (
+                client_id is not None and self.session.owner not in (None, client_id)
+                and self._return_thread is None
+            ):
                 raise ManipulationError("ownership", "cannot cancel another owner's operation")
             if epoch is not None and revision is not None:
                 if epoch != self._control_epoch or revision < self.authority().revision:
                     raise ManipulationError("retired", "controlled stop authority retired")
                 self.authority().stop(epoch, revision)
+            if (
+                preserve_idle and self._rest_deadline is not None
+                and self._return_thread is None and self.tasks.current is None
+                and self.operation.id is None and self._pending_native is None
+                and self.session.token is None and self.following_tail is None
+            ):
+                # Invalidate the editor's advisory work while preserving the robot's idle hold.
+                self.retire()
+                return {"status": "aborted", "message": "Arm already idle"}
             task = self.tasks.current
+            return_interrupted = self._return_thread is not None
             self.tasks.retire()
             self._retreat_contact = None
+            self._interrupt_rest()
             was_stopped = self.session.begin_cancel()
             self.retire()
             generation = self.session.generation
@@ -886,7 +1102,9 @@ class ManipulationRuntime:
                 generation,
                 # An explicit Stop during a spatial task keeps later commands
                 # disabled until the operator acknowledges the stopped state.
-                was_stopped=was_stopped or (client_id is not None and task is not None),
+                was_stopped=was_stopped or return_interrupted or (
+                    client_id is not None and (task is not None or self._cooling)
+                ),
                 confirmed=result.status.name not in {"UNCERTAIN", "FAULT"},
             )
         return {"status": result.status.name.lower(), "message": result.message}
@@ -1052,6 +1270,8 @@ class ManipulationRuntime:
                     raise ManipulationError(
                         "ownership", "resume requires stopped, unowned manipulation"
                     )
+                if self._cooling and not self._temperatures_cool(self.adapter.protection):
+                    raise ManipulationError("protection", "Wait for fresh motor readings at or below 55 °C")
                 if not self.session.stop_confirmed:
                     raise ManipulationError("stopped", "stop was not confirmed")
             else:
@@ -1072,6 +1292,10 @@ class ManipulationRuntime:
                 if action == "gripper":
                     self.operation.outcome = None
                     self.operation.plan = None
+            if self._return_thread is not None:
+                raise ManipulationError("busy", "Arm is returning to Reset")
+            if action != "resume":
+                self._admit_rest_motion(phase="manual_idle")
             self.session.generation += 1
             generation = self.session.generation
             self._pending_native = NativeAdmission(action, generation)
@@ -1083,6 +1307,8 @@ class ManipulationRuntime:
                 with self.lock:
                     if generation != self.session.generation:
                         raise ManipulationError("retired", "resume retired by stop")
+                    if self._cooling and self.adapter.protection.get("state") != "normal":
+                        raise ManipulationError("protection", "Wait for normal motor protection")
                     self.require_admission(admission)
                 if self.adapter.set_estop(False) is False:
                     self.adapter.set_estop(True)
@@ -1151,6 +1377,8 @@ class ManipulationRuntime:
                 )
             ):
                 raise ManipulationError("retired", "reviewed plan was retired or replaced")
+            if trajectory_task_context.get() is None:
+                self._admit_rest_motion(phase="manual_idle")
             self.session.generation += 1
             generation = self.session.generation
             self.operation.begin(uuid4().hex, "executing", admitting=True)
@@ -1476,6 +1704,7 @@ class ManipulationRuntime:
                 "execution_phase": self.operation.published_phase,
                 "message": self.operation.gripper_error
                 or self._following_failure
+                or self._return_failure
                 or (self.adapter.protection or {}).get("reason")
                 or state.error,
                 "owner": self.session.owner,
@@ -1499,6 +1728,14 @@ class ManipulationRuntime:
                 or self.operation.completed_id
                 or self.operation.failed_id,
             }
+
+            phase = self._rest_phase
+            manual_motion_pending = phase == "manual_idle" and (
+                self.operation.id is not None or self._pending_native is not None
+                or self.session.token is not None or self.following_tail is not None
+            )
+            if phase is not None and not manual_motion_pending:
+                result["rest_phase"] = phase
 
         if not include_bulk:
             model = result.pop("model")
@@ -1570,6 +1807,7 @@ class ManipulationRuntime:
                     self._estop_admission = (epoch, revision)
             self.tasks.retire()
             self._retreat_contact = None
+            self._interrupt_rest()
             self.session.latch_stop()
             self.retire()
             generation = self.session.generation
@@ -1637,8 +1875,11 @@ class ManipulationRuntime:
             )
         if protection_stop:
             self.emergency_stop()
+        else:
+            self.check_control_lease()
+        self._observe_rest(protection)
+        if protection_stop:
             return
-        self.check_control_lease()
         with self.lock:
             tail = copy(self.following_tail)
             generation = self.session.generation

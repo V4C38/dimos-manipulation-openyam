@@ -4,13 +4,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   ExecutionTrace, PoweredHoldMonitor, ResetReceipt, ScanReceipt, canCorrectRestingPlacement, motorCooldown, placementVerification, poll,
   BenchPreflightMiss, requiresAdvisoryPreview, retryMeasuredPlacement, retryPreflight,
-  placementForObservation, reusableRestingObservation, selectFreshScanTarget, selectPlacement, validateConfig, verifiedHome,
+  placementForObservation, reusableRestingObservation, selectFreshScanTarget, selectPlacement, validateConfig,
+  verifiedHome, verifiedPickupStart, verifiedRoutineHome,
 } from "./run-webxr-bench.mjs";
 
 test("Reset waits for the matching terminal controller reply", () => {
   const receipt = new ResetReceipt();
   const request = { action: "reset_joints", request_id: "reset-current" };
   receipt.observe("framesent", { ...request, type: "manipulation_request" }, 10);
+  assert.equal(receipt.sentAt, 10);
   receipt.observe("framereceived", { ...request, type: "manipulation_result", status: "accepted" }, 11);
   receipt.observe("framereceived", {
     ...request, type: "manipulation_result", request_id: "reset-previous", status: "completed",
@@ -212,7 +214,7 @@ test("a contradictory receipt stops the batch with uncertain effect", () => {
 });
 
 test("verified task motion ignores reset, planning, and stale samples", () => {
-  const active = { task_id: "pickup", arm_moved: false };
+  const active = { task_id: "pickup", arm_moved: false, execute_sent_at: 10 };
   const trace = new ExecutionTrace(active, {}, {
     group: "arm", before: 10, home: { elbow: .01 }, start: { elbow: .02 },
   });
@@ -230,7 +232,38 @@ test("verified task motion ignores reset, planning, and stale samples", () => {
   }, 10.2), null);
   assert.equal(trace.observeMotion(sample, 10.2).task_id, "pickup");
   assert.equal(active.arm_moved, true);
+  assert(Math.abs(active.execute_to_first_motion_s - .2) < 1e-9);
   assert.equal(trace.observeMotion(sample, 10.2), null);
+});
+
+test("the batch can start pickup at verified Ready or Reset", () => {
+  const observed = { measured_at: 10, joints: { elbow: .2 }, joint_velocities: { elbow: 0 }, gripper: 1 };
+  const state = {
+    stopped: false, execution: "idle", protection: { state: "normal" },
+    rest_phase: "ready", observations: { arm: observed },
+  };
+  const home = { elbow: 0 };
+  const start = () => verifiedPickupStart(state, "arm", home, 10.1);
+  assert.equal(start().position, "ready");
+  assert.equal(start().joints.elbow, .2);
+  assert.equal(verifiedPickupStart(state, "arm", home, 10.4), null);
+  assert.equal(verifiedRoutineHome(state, "arm", home, 10.1), null);
+  for (const phase of ["returning", "manual_idle", "holding", undefined]) {
+    state.rest_phase = phase;
+    assert.equal(start(), null);
+  }
+  state.rest_phase = "ready";
+  observed.gripper = .5;
+  assert.equal(start(), null);
+  observed.gripper = 1;
+  observed.joint_velocities.elbow = .05;
+  assert.equal(start(), null);
+  observed.joint_velocities.elbow = 0;
+  observed.joints.elbow = 0;
+  state.rest_phase = "returning";
+  assert.equal(start(), null);
+  state.rest_phase = "resting";
+  assert.equal(start().position, "reset");
 });
 
 test("each recoverable preflight step gets two retries independently", async () => {
@@ -321,4 +354,22 @@ test("only a thermal derate can qualify as reset while cooling", () => {
   assert.equal(verifiedHome(state, group, joints, 10.1, true), null);
   state.protection = { state: "paused", reason: "Motor temperature" };
   assert.equal(verifiedHome(state, group, joints, 10.1, true), null);
+});
+
+test("routine Reset requires a fresh open jaw observation alongside home joints", () => {
+  const joints = { joint: 0 };
+  const state = {
+    stopped: false, execution: "idle", protection: { state: "normal" },
+    observations: { arm: {
+      measured_at: 10, joints, joint_velocities: joints, gripper: 0.6243331164606377,
+    } },
+  };
+  assert(verifiedHome(state, "arm", joints, 10.1));
+  assert.equal(verifiedRoutineHome(state, "arm", joints, 10.1), null);
+  const observation = state.observations.arm;
+  observation.gripper = undefined;
+  assert.equal(verifiedRoutineHome(state, "arm", joints, 10.1), null);
+  observation.gripper = 1;
+  assert.equal(verifiedRoutineHome(state, "arm", joints, 10.1, false, 10.05), null);
+  assert(verifiedRoutineHome(state, "arm", joints, 10.1, false, 10));
 });

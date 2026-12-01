@@ -345,7 +345,7 @@ class ManipulationService:
                 "ar_manipulation_command",
                 client_id,
                 body,
-                timeout=57 if request.action in {"reset_joints", "prepare_shutdown"} else 20,
+                timeout=87 if request.action in {"reset_joints", "prepare_shutdown"} else 20,
             )
             if request.action == "prepare_shutdown":
                 self._quiescent = result.get("quiescent") is True

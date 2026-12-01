@@ -201,6 +201,43 @@ def test_reset_planning_failure_never_executes():
     assert module.session.owner is None
 
 
+def test_reset_preparation_precedes_zero_and_rejection_prevents_motion():
+    from dimos.ar.manipulation.protocol import ManipulationError
+
+    module = runtime()
+    attempts = []
+
+    def prepare(client_id, group, control_epoch, reset):
+        assert (client_id, group, control_epoch) == ("a", "arm", "robot-reference")
+        attempts.append("prepare")
+        if len(attempts) == 1:
+            raise ManipulationError("supported_release_blocked", "No clear workbench support")
+        return reset()
+
+    module.adapter.module = SimpleNamespace(prepare_routine_zero=prepare)
+    module.zero.run = Mock(return_value={"status": "completed"})
+    assert module.dispatch("a", {"action": "reset_joints", "group_id": "arm"}) == {
+        "status": "rejected", "code": "supported_release_blocked",
+        "message": "No clear workbench support",
+    }
+    module.zero.run.assert_not_called()
+    assert command(module, "reset_joints")["status"] == "completed"
+    module.zero.run.assert_called_once_with("a", "arm", 0.5, False)
+
+
+def test_zero_rechecks_open_gripper_before_planning():
+    from dimos.ar.manipulation.protocol import ManipulationError
+
+    module = runtime()
+    confirm = Mock(side_effect=ManipulationError("supported_release_blocked", "Jaws are closed"))
+    module.adapter.module = SimpleNamespace(require_reset_release=confirm)
+    result = module.dispatch("a", {"action": "reset_joints", "group_id": "arm"})
+    assert result["code"] == "supported_release_blocked"
+    confirm.assert_called_once_with("arm")
+    module.adapter.reset.assert_not_called()
+    module.adapter.execute.assert_not_called()
+
+
 def test_follow_speed_scales_the_solver_envelope_without_mutating_limits(monkeypatch):
     from dimos.ar.manipulation.following import SpeedScaledPoseTargetSolver
     from dimos.control.tasks.pose_target_ik import PinkPoseTargetSolver
@@ -1709,3 +1746,196 @@ def test_editing_retirement_cannot_invalidate_a_robot_owned_reset(monkeypatch, r
     assert module.session.owner is None
     assert not module.session.stopped
     module.adapter.execute.assert_called_once()
+
+
+def idle_return_fixture():
+    from dimos.ar.manipulation.protocol import ManipulationError
+
+    module = runtime()
+    ticks = [100.0]
+    module._clock = lambda: ticks[0]
+    events = []
+    release_entered = threading.Event()
+    release_allowed = threading.Event()
+    group = "arm"
+
+    def prepare(client_id, planning_group, epoch, reset):
+        assert (planning_group, epoch) == (group, "robot-reference")
+        events.append("prepare")
+        release_entered.set()
+        assert release_allowed.wait(3)
+        if module._return_cancelled:
+            raise ManipulationError("retired", "Reset interrupted")
+        if module.adapter.payload == "blocked":
+            raise ManipulationError("supported_release_blocked", "No reachable support")
+        if module.adapter.payload:
+            events.append("supported release")
+            module.adapter.payload = None
+        return reset()
+
+    def zero(client_id, planning_group, speed, shutdown):
+        assert module.adapter.payload is None
+        events.append("Reset settled")
+        return {"status": "completed"}
+
+    module.adapter.payload = None
+    module.adapter.module = SimpleNamespace(
+        idle_return_group=group,
+        prepare_routine_zero=prepare,
+        require_reset_release=Mock(),
+        _control_coordinator=SimpleNamespace(task_reserve=Mock(), task_retire=Mock()),
+    )
+    module.zero.run = Mock(side_effect=zero)
+    return module, ticks, events, release_entered, release_allowed
+
+
+def arm_test_return(module, phase):
+    task = TaskContext("pickup", 1, "a", "arm", "robot-reference", time.monotonic() + 60)
+    module.reserve_task(task)
+    if phase == "holding":
+        module.adapter.payload = "apple"
+    assert module.task_command(task, "arm_idle_return", {"phase": phase})["status"] == "completed"
+    module.retire_task(task)
+    return task
+
+
+@pytest.mark.parametrize("phase", ["ready", "holding"])
+def test_idle_return_expires_with_exclusive_native_ownership(phase):
+    module, ticks, events, entered, allowed = idle_return_fixture()
+    arm_test_return(module, phase)
+    from dimos.ar.manipulation.module import ARManipulationModule
+
+    module.disconnect("a")
+    owner = SimpleNamespace(_runtime=module)
+    result = ARManipulationModule.ar_manipulation_controlled_stop(owner, "robot-reference", 1)
+    assert result["status"] == "aborted"
+    module.adapter.cancel.assert_not_called()
+    assert module._rest_deadline == 130.0
+    ticks[0] = 129.999
+    module.advance()
+    assert module._rest_phase == phase
+    ticks[0] = 130.0
+    assert module.dispatch("b", {"action": "acquire", "group_id": "arm"})["code"] == "busy"
+    module.advance()
+    assert entered.wait(1)
+    worker = module._return_thread
+    try:
+        assert module._rest_phase == "returning"
+        for client in ["b", "c"]:
+            assert module.dispatch(client, {"action": "reset_joints", "group_id": "arm"})["code"] == "busy"
+    finally:
+        allowed.set()
+        worker.join(3)
+    assert module._rest_phase == "resting"
+    assert events == ["prepare", *(["supported release"] if phase == "holding" else []), "Reset settled"]
+
+
+def test_manual_motion_wins_before_deadline_and_retired_task_cannot_rearm():
+    module, ticks, events, _, _ = idle_return_fixture()
+    retired = arm_test_return(module, "ready")
+    module.evaluate_pose = Mock(return_value={"status": "infeasible"})
+    command(module, "evaluate", position=[0, 0, 0.3], orientation=[0, 0, 0, 1])
+    assert module._rest_deadline == 130.0
+    ticks[0] = 129.999
+    token = command(module, "acquire", client="b")["token"]
+    command(module, "release", client="b", token=token)
+    with pytest.raises(ValueError, match="retired"):
+        module.task_command(retired, "arm_idle_return", {"phase": "ready"})
+    ticks[0] = 200
+    module.advance()
+    assert module._rest_phase == "manual_idle"
+    assert events == []
+
+
+def test_blocked_supported_release_leaves_explicit_reset_available():
+    module, ticks, events, entered, allowed = idle_return_fixture()
+    arm_test_return(module, "holding")
+    module.adapter.payload = "blocked"
+    ticks[0] = 130
+    module.advance()
+    assert entered.wait(1)
+    worker = module._return_thread
+    allowed.set()
+    worker.join(3)
+    assert module._return_failure == "No reachable support"
+    assert module.adapter.payload == "blocked"
+    module.zero.run.assert_not_called()
+    module.adapter.payload = "apple"
+    assert command(module, "reset_joints")["status"] == "completed"
+    assert module._rest_phase == "resting"
+    assert events == ["prepare", "prepare", "supported release", "Reset settled"]
+
+
+@pytest.mark.parametrize("emergency", [False, True])
+def test_stop_preempts_a_return_and_clears_its_deadline(emergency):
+    module, ticks, events, entered, allowed = idle_return_fixture()
+    arm_test_return(module, "ready")
+    ticks[0] = 130
+    module.advance()
+    assert entered.wait(1)
+    worker = module._return_thread
+    if emergency:
+        module.emergency_stop()
+    else:
+        module.cancel(None, epoch="robot-reference", revision=1)
+    allowed.set()
+    worker.join(3)
+    assert module.session.stopped
+    assert module._rest_phase is None
+    assert events == ["prepare"]
+    module.advance()
+    module.zero.run.assert_not_called()
+
+
+@pytest.mark.parametrize("temperature,state", [(62, "normal"), (60, "derated")])
+def test_thermal_return_independent_of_idle_window(temperature, state):
+    module, ticks, events, entered, allowed = idle_return_fixture()
+    temperatures = {"temperature_mos": temperature, "temperature_rotor": temperature}
+    module.adapter.protection = {
+        "state": state,
+        "reason": "Motor temperature" if state == "derated" else "",
+        "motors": [temperatures],
+        "observed_at": ticks[0],
+    }
+    module.advance()
+    assert entered.wait(1)
+    worker = module._return_thread
+    allowed.set()
+    worker.join(3)
+    assert events == ["prepare", "Reset settled"]
+    assert module.dispatch("b", {"action": "acquire", "group_id": "arm"})["code"] == "busy"
+    temperatures.update(temperature_mos=55, temperature_rotor=55)
+    ticks[0] += 1
+    module.adapter.protection["state"] = "normal"
+    module.advance()
+    assert module.dispatch("b", {"action": "acquire", "group_id": "arm"})["code"] == "busy"
+    module.adapter.protection["observed_at"] = ticks[0]
+    module.advance()
+    assert command(module, "acquire", client="b")["status"] == "acquired"
+
+
+def test_thermal_protection_stop_requires_cool_feedback_before_resume_and_return():
+    module, ticks, events, entered, allowed = idle_return_fixture()
+    arm_test_return(module, "holding")
+    temperatures = {"temperature_mos": 70, "temperature_rotor": 70}
+    module.adapter.protection = {
+        "state": "paused", "reason": "Motor temperature",
+        "motors": [temperatures], "observed_at": ticks[0],
+    }
+    module.advance()
+    assert module.session.stopped and module._rest_deadline is None
+    assert command(module, "cancel")["status"] == "aborted"
+    assert module.dispatch("b", {"action": "resume", "group_id": "arm"})["code"] == "protection"
+    assert events == []
+    temperatures.update(temperature_mos=55, temperature_rotor=55)
+    module.adapter.protection["state"] = "derated"
+    assert module.dispatch("b", {"action": "resume", "group_id": "arm"})["code"] == "protection"
+    module.adapter.protection["state"] = "normal"
+    assert command(module, "resume", client="b")["status"] == "resumed"
+    module.advance()
+    assert entered.wait(1)
+    worker = module._return_thread
+    allowed.set()
+    worker.join(3)
+    assert module._rest_phase == "resting"
+    assert events == ["prepare", "supported release", "Reset settled"]

@@ -15,7 +15,7 @@ function logFixture(t, lines) {
 
 test("only fresh explicit WebXR Reset proof authorizes launcher stop", t => {
   const recovered = {
-    ts: 100, feedback_age_s: .1, error_rad: .02, execution: "idle",
+    ts: 100, feedback_age_s: .1, error_rad: .02, speed_rad_s: .01, jaws: .95, execution: "idle",
     protection: { state: "normal" },
   };
   const log = logFixture(t, [
@@ -30,6 +30,15 @@ test("only fresh explicit WebXR Reset proof authorizes launcher stop", t => {
   assert.equal(resetProof(logFixture(t, [{ type: "recovery-reset" }]), 100000), null);
   const stopped = { ...recovered, protection: { state: "paused", reason: "Motor temperature" } };
   assert.equal(resetProof(logFixture(t, [{ type: "recovery-reset", recovered: stopped }]), 100000), null);
+  for (const jaws of [undefined, .6243331164606377, 1.1]) {
+    const closedJawLog = logFixture(t, [{ type: "shutdown-ready", recovered: { ...recovered, jaws } }]);
+    assert.equal(resetProof(closedJawLog, 100000), null);
+  }
+  const blocked = logFixture(t, [
+    { type: "shutdown-ready", recovered },
+    { type: "routine-reset-blocked", reason: "No checked supported set-down" },
+  ]);
+  assert.equal(resetProof(blocked, 100000), null);
 });
 
 test("CAN shutdown evidence lists missing motor IDs", t => {

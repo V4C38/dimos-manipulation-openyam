@@ -38,6 +38,7 @@ class MotorProtection:
         self.healthy_since: float | None = None
         self.derate_clear_since: float | None = None
         self.last: list[dict[str, Any]] = []
+        self.observed_at: float | None = None
 
     @property
     def scale(self) -> float:
@@ -53,10 +54,12 @@ class MotorProtection:
             and self.healthy_since is not None
             and time.monotonic() - self.healthy_since >= self.policy.recovery,
             "motors": self.last,
+            "observed_at": self.observed_at,
         }
 
     def observe(self, rows: list[dict[str, Any]], now: float) -> None:
         self.last = rows
+        self.observed_at = now
         warning = False
         paused = False
         affected: list[str] = []

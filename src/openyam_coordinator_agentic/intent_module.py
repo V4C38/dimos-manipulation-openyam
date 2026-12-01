@@ -26,6 +26,7 @@ from openyam_coordinator_agentic.manipulation_intent import (
     AcceptedIntent,
     HeldObject,
     IntentLedger,
+    Matrix,
     PreviewIdentity,
     PublicationNotStarted,
     StagedTarget,
@@ -293,6 +294,29 @@ class ManipulationIntentModule(Module):
         with self._lock:
             self._held = held
             self._held_revision += 1
+        self._emit_snapshot()
+
+    @rpc
+    def ar_reset_held_object(self) -> tuple[HeldObject | None, Matrix | None]:
+        """Read attachment geometry for an exclusively reserved Reset recovery."""
+        with self._lock:
+            held = self._held
+        if held is None:
+            return None, None
+        intents = (self.ledger.resolve(task.task_id) for task in reversed(self.ledger.snapshot()))
+        source = next((intent.frozen_box_pose for intent in intents
+                       if intent.object_id == held.object_id), None)
+        return held, source
+
+    @rpc
+    def ar_record_reset_release(self, held: HeldObject) -> None:
+        """Retire the matching attachment after verified Reset preparation."""
+        with self._lock:
+            if self._held != held:
+                return
+            self._held = None
+            self._held_revision += 1
+            self._resume_confirmed = False
         self._emit_snapshot()
 
     @rpc

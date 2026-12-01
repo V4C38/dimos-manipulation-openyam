@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { validateConfig } from "./run-webxr-bench.mjs";
+import { gripperIsOpen, validateConfig } from "./run-webxr-bench.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const runnerTool = join(root, "tools/run-webxr-bench.mjs");
@@ -22,10 +22,14 @@ function records(path) {
 
 export function resetProof(path, now = Date.now()) {
   const entry = records(path).findLast(record =>
-    ["shutdown-ready", "recovery-reset"].includes(record.type));
+    ["shutdown-ready", "recovery-reset", "routine-reset-blocked"].includes(record.type));
+  if (entry?.type === "routine-reset-blocked") return null;
   const data = entry?.recovered;
   if (!Number.isFinite(data?.ts) || !Number.isFinite(data.feedback_age_s) ||
       data.feedback_age_s < 0 || data.feedback_age_s >= .3 ||
+      !Number.isFinite(data.error_rad) || data.error_rad < 0 || data.error_rad >= .04 ||
+      !Number.isFinite(data.speed_rad_s) || data.speed_rad_s < 0 || data.speed_rad_s >= .04 ||
+      !gripperIsOpen(data.jaws) ||
       data.stopped || data.operation ||
       !["idle", "completed"].includes(data.execution)) return null;
   const protection = data.protection;
@@ -263,6 +267,8 @@ async function runPhysicalBench(inputPath, launcherUrl) {
         if (!owned(state)) throw Error("Launcher is not running this supervisor's blueprint");
         let proof = resetProof(runnerLog);
         if (!proof) {
+          const blocked = records(runnerLog).findLast(row => row.type === "routine-reset-blocked");
+          if (blocked) throw Error(blocked.reason);
           const webxr = await waitFor(async () => {
             const current = await status();
             if (!owned(current)) throw Error("Launcher session changed during recovery");
@@ -279,10 +285,10 @@ async function runPhysicalBench(inputPath, launcherUrl) {
           const result = await recovery.done;
           proof = result.code === 0 ? resetProof(recoveryLog) : null;
         }
-        if (!proof) throw Error("Fresh WebXR Reset feedback unavailable. Recovery controls remain open.");
+        if (!proof) throw Error("Fresh WebXR Reset feedback with gripper open unavailable. Recovery controls remain open.");
         writeJson(join(directory, "shutdown-reset.json"), proof);
         const stopRequested = Date.now() / 1000;
-        report("launcher-stop-requested", { reset_error_rad: proof.error_rad });
+        report("launcher-stop-requested", { reset_error_rad: proof.error_rad, jaws: proof.jaws });
         await clickLauncher("#stopBtn", "stop");
         await waitFor(async () => readyState(await status()), "launcher shutdown", 35_000);
         shutdown = true;

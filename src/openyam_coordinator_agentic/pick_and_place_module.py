@@ -81,8 +81,9 @@ class GraspExecutionConfig(PickAndPlaceModuleConfig):
     hold_verification_s: float = Field(default=1.0, gt=0)
     max_hold_aperture_change: float = Field(default=0.05, gt=0)
     home_joint_tolerance_rad: float = Field(default=0.04, gt=0)
+    fitted_apple_standoff_m: float = Field(default=0.04, gt=0, le=0.1)
     pregrasp_fallback_offset_m: float = Field(default=0.06, gt=0, le=0.1)
-    stationary_interval_s: float = Field(default=0.4, gt=0)
+    stationary_interval_s: float = Field(default=0.2, gt=0)
     max_feedback_gap_s: float = Field(default=0.05, gt=0)
     max_stationary_step_rad: float = Field(default=0.004, gt=0)
     max_stationary_velocity_rad_s: float = Field(default=0.04, gt=0)
@@ -216,7 +217,6 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         stable_since: float | None = None
         stable_lower: np.ndarray | None = None
         stable_upper: np.ndarray | None = None
-        verify_encoder_span = False
         distance, angle = float("inf"), float("inf")
         first_error: tuple[float, float] | None = None
         best_distance = float("inf")
@@ -226,6 +226,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         last_joints = None
         minimum_positions: np.ndarray | None = None
         maximum_positions: np.ndarray | None = None
+        stationary_miss = False
         while time.monotonic() < deadline:
             if not getattr(self, "_task_current", lambda: True)():
                 return WorkflowOutcome.fail("CANCELLED", "Task retired during feedback wait")
@@ -276,8 +277,8 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 # After acknowledged motion, a small velocity discrepancy is
                 # admissible only when encoder positions independently stay
                 # within one allowed step for the entire settling interval.
-                encoder_speed = step_limit / self.config.stationary_interval_s
-                borderline = motion_started is not None and speed <= speed_limit + encoder_speed
+                # Keep the velocity allowance independent of wait duration.
+                borderline = motion_started is not None and speed <= speed_limit + 0.01
                 slow = (speed <= speed_limit or borderline) and step <= step_limit
                 outside_tolerance += int(not at_target)
                 missing_velocity += int(not velocity_valid)
@@ -288,12 +289,10 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                         stable_since = joints.ts
                         stable_lower = positions.copy()
                         stable_upper = positions.copy()
-                        verify_encoder_span = False
                     assert stable_lower is not None and stable_upper is not None
                     np.minimum(stable_lower, positions, out=stable_lower)
                     np.maximum(stable_upper, positions, out=stable_upper)
-                    verify_encoder_span |= speed > speed_limit or not at_target
-                    if verify_encoder_span and np.max(stable_upper - stable_lower) > step_limit:
+                    if np.max(stable_upper - stable_lower) > step_limit:
                         stable_since = None
                     else:
                         longest_stationary_s = max(longest_stationary_s, joints.ts - stable_since)
@@ -309,6 +308,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                     return None
                 # The controller already completed this leg and the measured
                 # arm is stationary. Replan from where it stopped immediately.
+                stationary_miss = motion_started is not None
                 break
             # Transport delay can deliver several contiguous samples together.
             # The sample timestamps detect a gap, and the check above still
@@ -350,7 +350,10 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             reason = f"Arm missed target by {distance * 1000:.1f} mm, {angle:.1f}°"
         else:
             reason = "Arm did not settle at target"
-        return WorkflowOutcome.fail("EXECUTION_FAILED", reason)
+        failure = WorkflowOutcome.fail("EXECUTION_FAILED", reason)
+        if stationary_miss:
+            failure.metadata["stationary_arrival_miss"] = True
+        return failure
 
     def _fresh_group_pose(self, group: str) -> PoseStamped | None:
         observations = self._manipulation.measured_group_samples(
@@ -623,7 +626,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             return (
                 attained_at is not None and post_arrival_samples > 0
                 and samples >= 3 and continuous_since is not None
-                and attained_at - continuous_since >= self.config.hold_verification_s
+                and previous_ts - continuous_since >= self.config.hold_verification_s
                 and time.time() - previous_ts <= self.config.max_joint_state_age_s
             )
 
@@ -665,7 +668,9 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         )
         return None
 
-    def _await_home(self, target: JointState, group: str) -> WorkflowOutcome | None:
+    def _await_home(
+        self, target: JointState, group: str, *, pose_name: Literal["Home", "Ready"] = "Home",
+    ) -> WorkflowOutcome | None:
         deadline = time.monotonic() + self.config.settle_timeout_s
         previous_ts = time.time()
         stable = 0
@@ -707,13 +712,14 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
             time.sleep(0.1)
         self._manipulation.cancel()
         failure = WorkflowOutcome.fail(
-            "EXECUTION_FAILED", "Home position did not settle"
+            "EXECUTION_FAILED", f"{pose_name} position did not settle"
         )
         failure.metadata.update(
-            phase="retry_home", joint_names=list(target.name), absolute_joint_errors_rad=errors,
+            phase="retry_home" if pose_name == "Home" else "ready",
+            joint_names=list(target.name), absolute_joint_errors_rad=errors,
             tolerance_rad=self.config.home_joint_tolerance_rad,
         )
-        logger.info("OpenYAM home settling failed", **failure.metadata)
+        logger.info("OpenYAM joint preset settling failed", preset=pose_name, **failure.metadata)
         return failure
 
     @staticmethod
@@ -982,7 +988,7 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
         started = time.monotonic()
         seed, report = self._grasp_quality.apple_candidates(
             cloud, scene, support_z=self.config.support_plane_z_m,
-            approach_distance=self.config.pregrasp_fallback_offset_m,
+            approach_distance=self.config.fitted_apple_standoff_m,
             failed_grasps=failed_grasps,
             fitted_shell=apple_shell,
         )
@@ -1113,6 +1119,47 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
 
     def _pickup_lift_distance_m(self) -> float:
         return self.config.lift_distance_m
+
+    def _execute_loaded_lift(
+        self, start: PoseStamped, target: PoseStamped, group: str,
+        tolerance: float, closed_reading: float | None,
+    ) -> WorkflowOutcome | None:
+        """Retry a stationary lift miss from fresh feedback with the same target."""
+        for attempt in range(1, 4):
+            failure = self._servo(start, target, group, position_tolerance_m=tolerance)
+            if failure is None:
+                return None
+            if (
+                not failure.metadata.get("stationary_arrival_miss")
+                or getattr(self._manipulation, "effect_uncertain", False)
+                or not getattr(self, "_task_current", lambda: True)()
+            ):
+                return failure
+            feedback = self._hold_feedback(group)
+            reached = self._fresh_group_pose(group)
+            if (
+                reached is None or feedback is None or feedback[1] is None
+                or not -0.1 <= time.time() - feedback[0] <= self.config.max_joint_state_age_s
+            ):
+                return failure
+            reading = feedback[1]
+            cfg = self.config.grasp_verification
+            if (
+                closed_reading is None or not np.isfinite(closed_reading)
+                or not cfg.held_low < reading < cfg.held_high
+                or abs(reading - closed_reading) > self.config.max_hold_aperture_change
+            ):
+                return WorkflowOutcome.fail(
+                    "HOLD_VERIFICATION_FAILED", "Grip changed during the loaded lift",
+                )
+            if attempt == 3:
+                return failure
+            logger.info(
+                "OpenYAM retrying loaded lift", planning_group=group,
+                lift_retry=attempt, reason=failure.message,
+            )
+            start = reached
+        raise AssertionError("Loaded lift retry budget exhausted")
 
     def _pick_once(self, object_id: str, planning_group: str | None) -> WorkflowOutcome:
         """Generate, gate, and execute one grasp for the selected observation."""
@@ -1399,10 +1446,10 @@ class OpenYamPickAndPlaceModule(PickAndPlaceModule):
                 # Require at least three quarters of the commanded lift before
                 # checking sustained grip. The next leg starts from feedback.
                 lift_started = time.time()
-                if failure := self._servo(
-                    grasp, lift, group, position_tolerance_m=min(
-                        self.config.transit_position_tolerance_m, lift_distance / 4,
-                    ),
+                if failure := self._execute_loaded_lift(
+                    grasp, lift, group,
+                    min(self.config.transit_position_tolerance_m, lift_distance / 4),
+                    closed_reading,
                 ):
                     return failure
                 if failure := self._verify_lift(

@@ -14,6 +14,8 @@
 
 ## Protect shared behavior
 
+- Use a single motion policy for each attempt. When a step fails, use its
+  existing retry budget and plan from fresh feedback with the same policy.
 - Treat expected physical changes, such as a dropped object rolling across the bench, as new input to the next checked action. Reacquire from fresh observations and evaluate reachability and collision at the current position. Distance from the previous observation is irrelevant to retrying a uniquely identified object.
 - Reuse the project's shaders, materials, UI components, and interaction patterns. Extend the shared implementation first. Document why a new implementation is needed when the existing one cannot meet the requirement. Exercise the normal browser or host entry point for changes visible to users and capture screenshots for visual changes.
 - Show only Idle, Executing, Planning, or Stopped as robot states. Navigation following a path is Executing. Keep task steps, agent voice activity, telemetry availability, and error messages separate from robot state.

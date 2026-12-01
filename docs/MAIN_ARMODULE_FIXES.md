@@ -5,7 +5,9 @@ Use this tracker for shared changes developed or diagnosed in the OpenYAM integr
 | Area | What to verify or port | Evidence in this integration |
 | --- | --- | --- |
 | Manipulation task leases | Use the latest renewed reservation when slow planning returns. Preserve cancellation, task identity, and the dispatch fence. | Native task regression tests and a physical WebXR lift. Before the fix the cold payload planner expired the original deadline despite live renewals. |
+| Application preparation before routine Reset | Run application-specific supported-release preparation before native Reset, then recheck the release precondition at motion admission. Keep emergency stop independent. | OpenYAM reproduced a loaded-lift failure that returned with a partly closed gripper. The OpenYAM set-down and bench geometry stay in the integration. |
 | Native endpoint completion | Prefer the native trajectory's final joint hold in task-bound execution. Bound the wait and allow an acknowledged near-pose stop when the remaining error is usable. | Ten of eleven recorded contacts ended in under 0.5 s after spline completion, with three joint-2 errors above the native arrival band. Vendor runtime tests reproduce early cancellation. |
+| Task endpoint handoff | Reuse a 200 ms contiguous stationary encoder window for task-bound motion. Check the full joint position span and accept it for both active final hold and acknowledged native completion. | Offline runtime regressions cover both paths and reject gradual drift. The five-placement recording spent a median 4.10 s across endpoint handoffs per cycle before the change. |
 | Planning worker startup | Send the worker the base AR manipulation config and explicit planner specification when its subprocess has no need for application-side config subclasses. Check serialization, model identity, and trajectory equivalence. | OpenYAM preview replay produced identical samples and fell from 6.10 s to 3.46 s. Main repo verification is pending. |
 | Execute status and control | Keep Execute in Planning until dispatch and Executing between legs, even when presenting retained plans. Keep manual arm control and mini panels available in agent mode. | Live WebXR task trace and browser agent-mode regression. |
 | Reset after grip loss | Keep WebXR Reset available with a held or uncertain payload. Include attached geometry in the Reset plan and track unconfirmed motion separately from grip confidence. | Live native state showed Idle after Resume, while an uncertain apple attachment continued to reject Reset. |
@@ -102,3 +104,14 @@ Start comparisons in `dimos-ar/dimos/ar/manipulation/` and `dimos-ar/dimos/ar/re
   Resume reconciliation waits for fresh evidence for the same attachment,
   and rejected shutdown admission leaves Reset available. Main ARModule
   validation remains pending for these follow-ups.
+
+### Ready and idle return
+
+- The native manipulation runtime owns the monotonic idle deadline and checks
+  it under the same lock as motion admission. The checked release and Reset
+  path serves both explicit recovery and automatic return.
+- The manipulation snapshot carries optional read-only `rest_phase` through
+  the Python and Core protocol. Motor protection reports the monotonic time
+  of its latest sample so native cooldown requires fresh telemetry.
+- Fake-clock tests cover expiry, concurrent admission, manual takeover,
+  disconnect, supported recovery and Stop. Main ARModule validation is pending.

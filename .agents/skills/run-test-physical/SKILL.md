@@ -50,16 +50,25 @@ again within the remaining grasp attempt. The
 pickup workflow allows an initial grasp and two grasp retries per Place request.
 Pregrasp planning has its own two retries before each grasp attempt. If the first
 scan misses, make a short checked retraction at the attained height and rescan.
-Detection, staging, pregrasp, grasp, preplace, placement approach, release,
-and resting-position verification each allow up to two retries. Continue at
+Detection, staging, pregrasp, grasp, loaded lift, preplace, placement approach,
+release, and resting-position verification each allow up to two retries.
+A recoverable loaded-lift arrival miss retries the same lift target from the
+fresh attained pose while the grip remains established. Continue at
 the failed substep from fresh feedback and keep the original destination.
 After a substep exhausts its recoverable retries,
-record one failure, use WebXR **Reset**, wait for completion and fresh home
-feedback, then advance. If interrupting a run triggers a controlled
+record one failure and begin recovery. Before routine Reset, set any held
+object down at the nearest reachable, collision-checked workbench location
+that supports it. The WebXR **Reset** handler opens the gripper at support
+and confirms release and opening before it starts the return. If the gripper
+is empty, the handler opens it as needed and confirms opening before returning.
+Wait for fresh home feedback before advancing. Report
+blocked recovery immediately if a supported release cannot be executed and
+keep the WebXR recovery controls available. If interrupting a run triggers a controlled
 disconnect stop, reconnect and use **Resume** when the controller allows it,
-then select **Reset**. WebXR Reset is the only arm reset command. Recovery is
+then continue the supported release and **Reset** sequence. WebXR Reset is
+the only arm reset command. Recovery is
 remote. No on-site operator is available. Keep the blueprint and WebXR
 recovery controls available until Reset completes.
-Send WebXR Reset immediately after an interruption away from Reset. A stationary powered hold lasting one minute or
+Start recovery immediately after an interruption away from Reset. A stationary powered hold lasting one minute or
 more requires explicit operator approval.
 Save per-iteration evidence and verify torque off after supported shutdown.

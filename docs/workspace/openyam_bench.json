@@ -399,7 +399,7 @@
   "approach_planning": {
     "endpoint_position_tolerance_m": 0.003,
     "endpoint_orientation_tolerance_deg": 2.0,
-    "approach_speed_m_s": 0.04,
+    "approach_speed_m_s": 0.06,
     "approach_acceleration_m_s2": 0.15,
     "approach_blend_deviation_rad": 0.005,
     "max_approach_duration_s": 8.0,
@@ -417,6 +417,7 @@
   "grasp_execution": {
     "initial_grasp_samples": 200,
     "pregrasp_offset": 0.06,
+    "fitted_apple_standoff_m": 0.025,
     "pregrasp_fallback_offset_m": 0.04,
     "contact_position_tolerance_m": 0.025,
     "contact_orientation_tolerance_deg": 8.0,
