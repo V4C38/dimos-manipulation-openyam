@@ -69,7 +69,7 @@ class ARSpatialIntentSpec(Spec, Protocol):  # type: ignore[misc]
 class ARSpatialScanSpec(Spec, Protocol):  # type: ignore[misc]
     def ar_scan_workbench(
         self, issued_at: float | None = None, label: str | None = None,
-    ) -> int: ...
+    ) -> int | dict[str, int]: ...
     def ar_clear_workbench(self) -> None: ...
     def ar_live_workbench_depth(self, after_ts: float) -> dict[str, Any] | None: ...
 
@@ -172,17 +172,21 @@ class SpatialIntentBridge:
                         await self._workbench_clear_worker.run(scanner.ar_clear_workbench)
                         result = {"status": "completed"}
                     else:
-                        count = await self._spatial_scan_worker.run_if_idle(
+                        observations = await self._spatial_scan_worker.run_if_idle(
                             lambda: scanner.ar_scan_workbench(issued_at, request.label)
                             if request.label is not None else scanner.ar_scan_workbench(issued_at)
                         )
-                        if count:
+                        if observations:
                             await self._reconcile_spatial_scan_after_reset()
-                        result = (
-                            {"status": "failed", "reason": "A workbench scan is already running"}
-                            if count is None
-                            else {"status": "completed", "count": count}
-                        )
+                        if observations is None:
+                            result = {"status": "failed", "reason": "A workbench scan is already running"}
+                        elif isinstance(observations, dict):
+                            result = {
+                                "status": "completed", "count": len(observations),
+                                "observations": observations,
+                            }
+                        else:
+                            result = {"status": "completed", "count": observations}
                 except (RemoteError, RuntimeError, ValueError, OSError) as exc:
                     result["reason"] = str(exc)[:256] or "Workbench scan failed"
             self._ws_server.schedule_send_to_client(
@@ -368,7 +372,7 @@ class SpatialIntentBridge:
             if self._spatial_held_object is not None:
                 return
             observed = self._spatial_objects.get(object_id)
-        if observed is None or observed["label"].casefold() != "apple":
+        if observed is None:
             return
         revision = observed["observation_revision"]
         self._placement_prepare_actor = client_id

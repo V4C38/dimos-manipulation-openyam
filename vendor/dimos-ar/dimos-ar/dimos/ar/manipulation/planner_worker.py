@@ -144,6 +144,11 @@ class PlanningWorker:
         if self._closed:
             return
         self._closed = True
+        # Wake a different thread blocked on a retired planning reply.
+        try:
+            self.channel.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.channel.close()
         self.process.terminate()
         try:

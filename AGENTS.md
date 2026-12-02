@@ -22,15 +22,19 @@ A direct request or goal to run physical tests authorizes the bench runs needed
 for that request. If workspace clearance is uncertain, capture and inspect a
 fresh image directly from the bench camera before starting the powered blueprint.
 
+Never add or tighten an application-level gate that refuses, delays, or
+disables an arm action unless the repository owner explicitly requests that
+specific gate. Audit existing gates for a recovery path. Preserve the native
+controller's emergency stops, motor protection, and collision checks.
+
 The reset position is the supported position for routine torque shutdown.
-**WebXR Reset is the only arm reset command.** Reset must remain available
-with a held or uncertain payload. Start recovery immediately after a failure
-or interruption away from Reset. Before routine Reset, set any held object down
-at the nearest reachable, collision-checked location on the workbench that can
-support it, when possible. Open the gripper at the supported location and
-confirm it is open before starting Reset. If no supported release is possible,
-report recovery as blocked and keep WebXR recovery available. If a controlled
-stop blocks recovery, use WebXR Resume when permitted, then continue recovery.
+**WebXR Reset is the only arm reset command.** A commanded Reset supersedes
+active work, opens the gripper in place regardless of payload state, confirms
+the opening, then requests the native return to Reset. Payload status,
+workbench visibility, and set-down planning must never block commanded Reset.
+Start recovery immediately after a failure or interruption away from Reset.
+If a controlled stop blocks movement, use WebXR Resume when permitted and
+continue the pending recovery.
 No on-site operator is available. Wait for Reset to complete before routine
 shutdown through the launcher. Honor emergency
 stops and controller protection immediately. Follow the shutdown

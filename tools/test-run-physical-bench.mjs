@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { canShutdownEvidence, resetProof } from "./run-physical-bench.mjs";
+import { canShutdownEvidence, nativeSessionIdentity, resetProof } from "./run-physical-bench.mjs";
 
 function logFixture(t, lines) {
   const directory = fs.mkdtempSync(join(tmpdir(), "openyam-supervisor-"));
@@ -12,6 +12,14 @@ function logFixture(t, lines) {
   fs.writeFileSync(path, lines.map(line => JSON.stringify(line)).join("\n"));
   return path;
 }
+
+test("launcher-loss recovery requires one previously observed native session", t => {
+  const identity = odom_reference_id => ({ type: "native-session", odom_reference_id });
+  assert.equal(nativeSessionIdentity(logFixture(t, [{type: "runner-started"}])), null);
+  assert.equal(nativeSessionIdentity(logFixture(t, [identity("")])), null);
+  assert.equal(nativeSessionIdentity(logFixture(t, [identity("original"), identity("replacement")])), null);
+  assert.equal(nativeSessionIdentity(logFixture(t, [identity("original"), identity("original")])), "original");
+});
 
 test("only fresh explicit WebXR Reset proof authorizes launcher stop", t => {
   const recovered = {

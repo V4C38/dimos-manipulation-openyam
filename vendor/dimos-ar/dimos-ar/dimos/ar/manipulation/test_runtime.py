@@ -1,3 +1,4 @@
+import math
 import threading
 import time
 from types import SimpleNamespace
@@ -6,7 +7,11 @@ from unittest.mock import Mock
 import pytest
 
 from dimos.ar.manipulation.model import ReferencePose
-from dimos.ar.manipulation.operation import DeferredGripper, FollowingTarget
+from dimos.ar.manipulation.operation import (
+    DeferredGripper,
+    FollowingTarget,
+    limit_clamped_zero_target,
+)
 from dimos.ar.manipulation.runtime import ManipulationRuntime
 from dimos.ar.manipulation.task import TaskContext
 from test_support.manipulation import command, runtime
@@ -207,7 +212,7 @@ def test_reset_preparation_precedes_zero_and_rejection_prevents_motion():
     module = runtime()
     attempts = []
 
-    def prepare(client_id, group, control_epoch, reset):
+    def prepare(client_id, group, control_epoch, reset, *, speed_scale):
         assert (client_id, group, control_epoch) == ("a", "arm", "robot-reference")
         attempts.append("prepare")
         if len(attempts) == 1:
@@ -223,6 +228,18 @@ def test_reset_preparation_precedes_zero_and_rejection_prevents_motion():
     module.zero.run.assert_not_called()
     assert command(module, "reset_joints")["status"] == "completed"
     module.zero.run.assert_called_once_with("a", "arm", 0.5, False)
+
+
+def test_native_zero_target_clamps_against_urdf_limits_in_group_order():
+    xml = """<robot name="arm">
+      <joint name="negative"><limit lower="-2" upper="-0.1"/></joint>
+      <joint name="positive"><limit lower="0.1" upper="2"/></joint>
+      <joint name="free"/>
+    </robot>"""
+    target = limit_clamped_zero_target(xml, ["free", "positive", "negative"])
+    assert target.name == ["free", "positive", "negative"]
+    edge = .1 + math.radians(3)
+    assert target.position == pytest.approx([0, edge, -edge])
 
 
 def test_zero_rechecks_open_gripper_before_planning():
@@ -281,6 +298,8 @@ def test_shutdown_parking_caps_speed_and_times_out_without_claiming_success(monk
     assert module.adapter.plan_to_joints.call_args.kwargs["speed_scale"] == 0.2
     assert module.adapter.reset.call_count == 2
     assert module.session.owner is None
+    assert not module.session.shutdown
+    assert not module.session.quiesced
 
 
 @pytest.mark.parametrize(
@@ -418,6 +437,31 @@ def test_snapshot_places_the_model_base_in_wire_coordinates_once():
     module.adapter.list_planning_groups = Mock(return_value=[])
     snapshot = module.snapshot()
     assert snapshot["root_pose"]["position"] == pytest.approx([0.32, 0.04, 0.0])
+
+
+def test_nonresumable_fault_keeps_cached_pose_visible_without_a_fresh_measurement():
+    module = runtime()
+    module.adapter.ready = True
+    module.adapter.module = SimpleNamespace(priority_reset=True)
+    module.descriptor = {}
+    module.adapter.list_planning_groups = Mock(return_value=[])
+    observed = module.adapter.get_state().groups["arm"]
+    observed.joints.name, observed.joints.position = ["joint"], [.2]
+    observed.gripper_position = .96
+    module.adapter.get_state().error = None
+    module.adapter.protection = {"state": "fault", "reason": "CAN feedback failed", "resumable": False}
+
+    state = module.snapshot()
+    assert state["observations"]["arm"]["joints"] == {"joint": .2}
+    assert state["observations"]["arm"]["measured_at"] is None
+    assert state["priority_reset"] is True
+    assert state["protection"]["reason"] == "CAN feedback failed"
+    with pytest.raises(ValueError, match="joint feedback is stale or unavailable"):
+        module.fresh("arm")
+
+    module.adapter.protection = {"state": "normal"}
+    assert module.fresh("arm") is observed
+    assert module.snapshot()["observations"]["arm"]["measured_at"] is not None
 
 
 def zero_fixture(monkeypatch, *, position=0.015, duration=0.2, refresh=True):
@@ -1759,7 +1803,7 @@ def idle_return_fixture():
     release_allowed = threading.Event()
     group = "arm"
 
-    def prepare(client_id, planning_group, epoch, reset):
+    def prepare(client_id, planning_group, epoch, reset, *, speed_scale):
         assert (planning_group, epoch) == (group, "robot-reference")
         events.append("prepare")
         release_entered.set()
@@ -1845,6 +1889,36 @@ def test_manual_motion_wins_before_deadline_and_retired_task_cannot_rearm():
     module.advance()
     assert module._rest_phase == "manual_idle"
     assert events == []
+
+
+def test_last_disconnect_arms_reset_after_manual_motion():
+    from dimos.ar.manipulation.module import ARManipulationModule
+
+    module, ticks, events, entered, allowed = idle_return_fixture()
+    module.advance()
+    token = command(module, "acquire", client="a")["token"]
+    command(module, "release", client="a", token=token)
+    assert module._rest_phase == "manual_idle"
+    assert module._rest_deadline is None
+
+    module.disconnect("a")
+    owner = SimpleNamespace(_runtime=module)
+    result = ARManipulationModule.ar_manipulation_controlled_stop(owner, "robot-reference", 1)
+    assert result["status"] == "aborted"
+    assert module._rest_deadline == 130.0
+    ticks[0] = 129.999
+    module.advance()
+    assert events == []
+    ticks[0] = 130.0
+    module.advance()
+    worker = module._return_thread
+    try:
+        assert entered.wait(1)
+    finally:
+        allowed.set()
+        worker.join(3)
+    assert module._rest_phase == "resting"
+    assert events == ["prepare", "Reset settled"]
 
 
 def test_blocked_supported_release_leaves_explicit_reset_available():

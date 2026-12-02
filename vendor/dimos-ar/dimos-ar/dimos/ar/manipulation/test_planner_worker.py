@@ -7,6 +7,36 @@ import pytest
 from dimos.ar.manipulation.planner_worker import PlanningWorker, PlanningWorkerSpec, receive, send
 
 
+def test_retiring_worker_wakes_a_pending_reply_without_waiting_for_timeout():
+    worker = object.__new__(PlanningWorker)
+    worker.channel, child = socket.socketpair()
+    worker.channel.settimeout(30)
+    child.settimeout(2)
+    worker.lock = threading.Lock()
+    worker._closed = False
+    worker.process = Mock()
+    failures = []
+
+    def request():
+        try:
+            worker.call("plan_to_poses", None)
+        except (OSError, EOFError) as error:
+            failures.append(error)
+
+    thread = threading.Thread(target=request)
+    thread.start()
+    try:
+        receive(child)
+        worker.close()
+        thread.join(1)
+        assert not thread.is_alive()
+        assert len(failures) == 1
+        worker.process.terminate.assert_called_once()
+    finally:
+        child.close()
+        thread.join(2)
+
+
 def test_timeout_retires_worker_before_a_late_plan_can_satisfy_another_target():
     worker = object.__new__(PlanningWorker)
     worker.channel, child = socket.socketpair()
@@ -212,7 +242,8 @@ def test_changed_scene_retires_a_plan_before_execution():
 
 
 @pytest.mark.parametrize("changed", [None, "start", "scene", "retired"])
-def test_prechecked_transit_can_only_adopt_matching_current_native_plan(changed):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_prechecked_transit_can_only_adopt_matching_current_native_plan(changed, scoped, monkeypatch):
     import time
     from types import SimpleNamespace
 
@@ -229,6 +260,14 @@ def test_prechecked_transit_can_only_adopt_matching_current_native_plan(changed)
     )
     adapter = DimOSManipulationAdapter(module)
     adapter.scene_snapshot = Mock(return_value=b"scene")
+    options = {}
+    checked_scene = b"scene"
+    if scoped:
+        monkeypatch.setattr(
+            "dimos.ar.manipulation.adapter.retreat_contact_scene", lambda *_args, **_kw: b"scoped",
+        )
+        checked_scene = b"scoped"
+        options["retreat_contact"] = ("placed:object", ("finger",))
     sample = JointState(name=["joint"], position=[0.0], ts=time.time())
     adapter.feedback = sample
 
@@ -249,19 +288,20 @@ def test_prechecked_transit_can_only_adopt_matching_current_native_plan(changed)
             adapter.feedback = JointState(name=["joint"], position=[0.01], ts=time.time())
         if changed == "retired":
             adapter.clear_planned_path()
-        return result("checked"), sample, b"old" if changed == "scene" else b"scene"
+        return result("checked"), sample, b"old" if changed == "scene" else checked_scene
 
     if changed == "retired":
         with pytest.raises(ManipulationError, match="retired"):
-            adapter._plan("plan_grasp_transit", {}, checked_transit=checked)
+            adapter._plan("plan_absolute_cartesian", {}, checked_transit=checked, **options)
         worker.call.assert_not_called()
         return
-    plan = adapter._plan("plan_grasp_transit", {}, checked_transit=checked)
+    plan = adapter._plan("plan_absolute_cartesian", {}, checked_transit=checked, **options)
     if changed:
         assert plan.plan.plan_id == "fallback"
         worker.call.assert_called_once()
         return
     assert plan.plan.plan_id == "checked"
+    assert adapter._plan_scene == b"scene"
     worker.call.assert_not_called()
     module._finish.assert_called_once_with(1, message="", plan=plan.plan)
     adapter.feedback = JointState(name=["joint"], position=[0.01], ts=time.time())

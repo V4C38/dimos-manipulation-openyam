@@ -10,7 +10,12 @@ from uuid import uuid4
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dimos.ar.manipulation.payload import PayloadBox, retreat_contact_scene, split_finger_sweeps
+from dimos.ar.manipulation.model_config import soft_joint_limits
+from dimos.ar.manipulation.payload import (
+    PayloadBox,
+    retreat_contact_scene,
+    split_finger_sweeps,
+)
 from dimos.ar.manipulation.protocol import RECOVERABLE_CODES, spatial_error_code
 from dimos.manipulation.manipulation_spec import PlanResult
 from dimos.manipulation.planning.spec.enums import ObstacleType
@@ -40,6 +45,11 @@ class PreviewCandidatesExhausted(ValueError):
 
     def __str__(self) -> str:
         return str(self.args[0])
+
+    @property
+    def pickup_blocked(self) -> bool:
+        """Neither the approach nor grasp depends on the destination."""
+        return self.args[1] < 2
 
 
 def start_pose_in_collision(reason: str) -> bool:
@@ -80,6 +90,64 @@ def released_box(object_id: str, size: tuple[float, float, float], frame: str,
         ),
         dimensions=size,
     )
+
+
+
+def plan_release_exit(
+    worker: Any, model: Any, feedback: JointState, group: str, obstacle: Obstacle,
+    target: PoseStamped, scene: bytes, *, release_pose: PoseStamped, rest: JointState | None = None,
+    retain: Callable[[PlanResult, JointState, bytes], None] | None = None,
+    retain_return: Callable[[PlanResult, JointState, bytes], None] | None = None,
+    return_speed_scale: float | None = None,
+) -> tuple[PoseStamped, PlanResult, PlanResult | None]:
+    """Check withdrawal with only finger contact allowed and a fully clear endpoint."""
+    obstacles, _ = pickle.loads(scene)
+    if any(item.name == obstacle.name for item in obstacles):
+        obstacles = [obstacle if item.name == obstacle.name else item for item in obstacles]
+    else:
+        obstacles = [*obstacles, obstacle]
+    unloaded = pickle.dumps((obstacles, None), protocol=5)
+    split_model, contacts = split_finger_sweeps(model)
+    if split_model is not model or not contacts:
+        raise ValueError("Released object requires separate finger sweep links")
+    scoped = retreat_contact_scene(unloaded, obstacle.name, contacts)
+    reason = "Withdrawal does not clear the released object"
+    displacement = target.position - release_pose.position
+    distance = float(np.linalg.norm(displacement.to_list()))
+    if distance <= 0:
+        raise ValueError("Withdrawal has no separation distance")
+    offsets = (distance, distance - min(.025, distance / 2), distance + .025)
+    for offset in offsets:
+        goal = PoseStamped(
+            frame_id=target.frame_id, orientation=target.orientation,
+            position=release_pose.position + displacement * (offset / distance),
+        )
+        try:
+            result = worker.call(
+                "plan_absolute_cartesian", feedback, goal, group, scene=scoped,
+            )
+            if not result.succeeded or result.plan is None:
+                reason = result.message or reason
+                continue
+            endpoint = result.plan.path[-1]
+            if not worker.call("check_configuration", endpoint, scene=unloaded):
+                continue
+            returning = None
+            if rest is not None:
+                returning = worker.call(
+                    "plan_to_joints", endpoint, {group: rest}, scene=unloaded, speed_scale=return_speed_scale,
+                )
+                if not returning.succeeded or returning.plan is None:
+                    reason = returning.message or "Withdrawal has no checked return route"
+                    continue
+            if retain is not None:
+                retain(result, feedback, scoped)
+            if returning is not None and retain_return is not None:
+                retain_return(returning, endpoint, unloaded)
+            return goal, result, returning
+        except ValueError as error:
+            reason = str(error)
+    raise ValueError(reason)
 
 
 def join_checked_pickup(transit: PlanResult, insertion: PlanResult) -> PlanResult | None:
@@ -123,9 +191,25 @@ def join_checked_pickup(transit: PlanResult, insertion: PlanResult) -> PlanResul
     ))
 
 
+
+def withdrawal_joint_margin(
+    trajectory: JointTrajectory, limits: dict[str, tuple[float, float]],
+) -> float:
+    """Minimum spare travel to a soft joint limit along the checked withdrawal."""
+    return min(
+        (
+            min(position - limits[name][0], limits[name][1] - position)
+            for point in trajectory.points
+            for name, position in zip(trajectory.joint_names, point.positions, strict=True)
+            if name in limits
+        ),
+        default=0.0,
+    )
+
 def preview_placement_path(
     adapter: Any, group: str, paths: list[PlacementPath], *, fast_pregrasp: bool = False,
     retain_pickup: Callable[[PlanResult, JointState, bytes, bool], None] | None = None,
+    rest: JointState | None = None,
 ) -> dict[str, Any]:
     if fast_pregrasp and (len(paths) != 1 or paths[0].attachment_revision is not None):
         raise ValueError("Fast pregrasp requires one unladen pickup candidate")
@@ -138,7 +222,6 @@ def preview_placement_path(
     worker = adapter._get_worker(advisory=True)
     base_model = adapter.config.model
     current_model = base_model if payload is None else payload.model_config(base_model)
-    split_model, contacts = split_finger_sweeps(base_model)
     tip = next((item.tip_frame for item in adapter.list_planning_groups() if item.id == group), None)
     if not tip:
         raise ValueError("Planning group has no tool frame")
@@ -153,19 +236,12 @@ def preview_placement_path(
         completed_legs = 0
         pregrasp_plan = None
         insertion_plan = None
+        insertion_scene = scene
+        release_scene = scene
+        withdrawal_margin = None
 
-        def plan_leg(name, target, *, cartesian=False, snapshot=scene, model=current_model):
-            nonlocal duration, names, stage, completed_legs, pregrasp_plan, insertion_plan
-            stage = name
-            state = JointState(ts=time.time(), name=list(joints), position=list(joints.values()))
-            options = {"scene": snapshot, "planning_model": model}
-            if cartesian:
-                if name == "grasp" and retain_pickup is not None:
-                    options["verify_grasp_limits"] = True
-                result = worker.call("plan_absolute_cartesian", state, target, group, **options)
-            else:
-                action = "plan_to_poses_fast" if fast_pregrasp and name == "pregrasp" else "plan_to_poses"
-                result = worker.call(action, state, {group: target}, **options)
+        def append_leg(name, result):
+            nonlocal duration, names, completed_legs, pregrasp_plan, insertion_plan
             if not result.succeeded or result.plan is None:
                 raise ValueError(result.message or "Unable to plan a preview segment")
             if name == "pregrasp":
@@ -186,6 +262,20 @@ def preview_placement_path(
             joints.update(zip(names, trajectory.points[-1].positions, strict=True))
             completed_legs += 1
 
+        def plan_leg(name, target, *, cartesian=False, snapshot=scene, model=current_model):
+            nonlocal stage
+            stage = name
+            state = JointState(ts=time.time(), name=list(joints), position=list(joints.values()))
+            options = {"scene": snapshot, "planning_model": model}
+            if cartesian:
+                if name == "grasp" and retain_pickup is not None:
+                    options["verify_grasp_limits"] = True
+                result = worker.call("plan_absolute_cartesian", state, target, group, **options)
+            else:
+                action = "plan_to_poses_fast" if fast_pregrasp and name == "pregrasp" else "plan_to_poses"
+                result = worker.call(action, state, {group: target}, **options)
+            append_leg(name, result)
+
         try:
             transform = candidate.tcp_from_object
             if candidate.attachment_revision is not None:
@@ -199,21 +289,32 @@ def preview_placement_path(
                 if payload is not None:
                     raise ValueError("Finish the held-object task before previewing a pickup")
                 assert candidate.grasp and candidate.lift
+                source_name = f"observed:{candidate.object_id}"
+                carried_obstacles = [item for item in obstacles if item.name != source_name]
+                source_count = len(obstacles) - len(carried_obstacles)
+                if source_count > 1:
+                    raise ValueError("Pickup collision proxy is ambiguous")
                 if candidate.starts_at_contact:
                     # The measured start replaces the already completed approach
                     # and insertion. Keep stage indices aligned with pickup.
                     completed_legs = 2
                 else:
                     assert candidate.pregrasp is not None
-                    plan_leg("pregrasp", candidate.pregrasp)
-                    plan_leg("grasp", candidate.grasp, cartesian=True)
+                    if source_count:
+                        split_model, fingers = split_finger_sweeps(base_model)
+                        if split_model is not base_model or not fingers:
+                            raise ValueError("Pickup contact requires separate finger sweep links")
+                        insertion_scene = retreat_contact_scene(scene, source_name, fingers)
+                    plan_leg("pregrasp", candidate.pregrasp, snapshot=insertion_scene)
+                    plan_leg("grasp", candidate.grasp, cartesian=True, snapshot=insertion_scene)
                 carried = PayloadBox(
                     candidate.object_id, 1, tip, candidate.box_size,
                     tuple(transform[:3, 3]),
                     tuple(Rotation.from_matrix(transform[:3, :3]).as_euler("xyz")),
                     ("arm/tip_left", "arm/tip_right"),
                 )
-                carried_scene = pickle.dumps((obstacles, carried), protocol=5)
+                carried_scene = pickle.dumps((carried_obstacles, carried), protocol=5)
+                release_scene = carried_scene
                 carried_model = carried.model_config(base_model)
                 plan_leg("lift", candidate.lift, cartesian=True, snapshot=carried_scene, model=carried_model)
                 if candidate.preplace is not None and candidate.place is not None:
@@ -224,13 +325,20 @@ def preview_placement_path(
                     candidate.object_id, candidate.box_size, candidate.place.frame_id,
                     pose_matrix(candidate.place) @ transform,
                 )
-                unloaded_scene = pickle.dumps(([*obstacles, placed], None), protocol=5)
-                if split_model is base_model and contacts:
-                    unloaded_scene = retreat_contact_scene(unloaded_scene, placed.name, contacts)
-                plan_leg(
-                    "retreat", candidate.preplace, cartesian=True, snapshot=unloaded_scene,
-                    model=base_model,
+                stage = "retreat"
+                state = JointState(ts=time.time(), name=list(joints), position=list(joints.values()))
+                _, withdrawal, returning = plan_release_exit(
+                    worker, base_model, state, group, placed, candidate.preplace, release_scene,
+                    release_pose=candidate.place, rest=rest,
                 )
+                append_leg("retreat", withdrawal)
+                assert withdrawal.plan is not None
+                withdrawal_margin = withdrawal_joint_margin(
+                    withdrawal.plan.trajectory, soft_joint_limits(base_model),
+                )
+                if returning is not None:
+                    stage = "return"
+                    append_leg("return", returning)
         except (RuntimeError, ValueError) as exc:
             reason = str(exc)
             first_leg = "pregrasp" if candidate.attachment_revision is None else "preplace"
@@ -242,7 +350,7 @@ def preview_placement_path(
                 if scene != adapter.scene_snapshot():
                     raise ValueError("The planning scene changed during preview") from exc
                 raise PreviewPregraspDeferred(reason) from exc
-            if not grasp_path_unreachable(reason):
+            if stage != "retreat" and not grasp_path_unreachable(reason):
                 raise
             if completed_legs > deepest_failure:
                 deepest_failure = completed_legs
@@ -258,7 +366,10 @@ def preview_placement_path(
             raise ValueError("The planning scene changed during preview")
         if retain_pickup is not None and pregrasp_plan is not None:
             joined = join_checked_pickup(pregrasp_plan, insertion_plan) if insertion_plan else None
-            retain_pickup(joined or pregrasp_plan, feedback, scene, joined is not None)
+            retain_pickup(
+                joined or pregrasp_plan, feedback, insertion_scene if joined else scene,
+                joined is not None,
+            )
         plan_id = uuid4().hex
         logger.info(
             "OpenYAM preview trajectory planned",
@@ -271,6 +382,8 @@ def preview_placement_path(
             "joint_names": names,
             "trajectory": samples,
             "duration": duration,
+            "speed_scale": getattr(adapter.config, "default_speed_scale", None),
+            **({"withdrawal_joint_margin_rad": withdrawal_margin} if withdrawal_margin is not None else {}),
         }
     if scene != adapter.scene_snapshot():
         raise ValueError("The planning scene changed during preview")

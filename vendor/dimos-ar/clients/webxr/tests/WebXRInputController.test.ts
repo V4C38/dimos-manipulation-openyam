@@ -33,6 +33,25 @@ it("interrupts another source's capture with one emergency stop on press", () =>
   f.controller.dispose();
 });
 
+it("dispatches arm Reset from the main menu while another source owns a gesture", () => {
+  const f = fixture();
+  const left = new THREE.Group(), right = new THREE.Group();
+  left.userData.id = 1; right.userData.id = 2;
+  const reset = new THREE.Mesh();
+  f.controller.gestures.authorize(left, {});
+  f.controller.gestures.begin({ kind: "navigation", source: left, fromMarker: true });
+  f.internal.mainMenu.isEmergencyTarget = () => false;
+  f.internal.mainMenu.isArmResetTarget = (object: THREE.Object3D) => object === reset;
+  f.internal.interaction.hit.mockReturnValue({ object: reset, point: new THREE.Vector3() });
+
+  f.controller.onSelectStart({ target: right });
+  f.controller.onSelectEnd({ target: right });
+
+  expect(f.client.manipulation.action.mock.calls).toEqual([["reset"]]);
+  expect(f.client.emergencyStop).not.toHaveBeenCalled();
+  f.controller.dispose();
+});
+
 it("preserves native touch release ordering and retires authorization before a cancelled release", () => {
   const f = fixture();
   const events: string[] = [];

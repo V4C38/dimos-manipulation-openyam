@@ -24,7 +24,13 @@ export const shared = JSON.parse(
 export async function bootstrap(
   page: Page,
   mode: "hand" | "controller" = "hand",
-  options: { manipulation?: boolean; workbench?: boolean; navigationMap?: "live" | "recording"; onCommand?: (command: any, send: (value: object) => void) => void } = {},
+  options: {
+    manipulation?: boolean;
+    workbench?: boolean;
+    navigationMap?: "live" | "recording";
+    armState?: (state: object) => object;
+    onCommand?: (command: any, send: (value: object) => void) => boolean | void;
+  } = {},
 ) {
   const commands: any[] = [];
   const bulk = new V2BulkPeer(); await bulk.install(page);
@@ -32,7 +38,9 @@ export async function bootstrap(
   let armIdentity = false;
   const peer = new InteractionPeer("fixture-epoch", "integration");
   const arm = options.manipulation ? new GoldenArmPeer(
-    JSON.parse(readFileSync(new URL("./OpenYAM.json", import.meta.url), "utf8")), peer, value => send(value)) : null;
+    JSON.parse(readFileSync(new URL("./OpenYAM.json", import.meta.url), "utf8")), peer,
+    value => send(value.type === "manipulation_state" && options.armState ? options.armState(value) : value),
+  ) : null;
   const interactionState = () => send(peer.snapshot(arm?.interactionFacts()));
   page.once("close", () => arm?.dispose());
   let trackingReferenceId = "";
@@ -106,7 +114,7 @@ export async function bootstrap(
       }
       const command = JSON.parse(raw);
       commands.push(command);
-      options.onCommand?.(command, send);
+      if (options.onCommand?.(command, send)) return;
       if (command.type === "localization_tracking") trackingReferenceId = command.tracking_reference_id;
       const available = { available: true, reason: null };
       const unavailable = { available: false, reason: "Unavailable in this fixture" };

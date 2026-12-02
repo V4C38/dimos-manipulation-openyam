@@ -22,6 +22,16 @@ class Observation:
     scene_snapshot: tuple[Any, Any, Any] | None = None
 
 
+@dataclass(frozen=True)
+class ReleasedObservation:
+    object_id: str
+    revision: int
+    label: str
+    center: tuple[float, float, float]
+    size: tuple[float, float, float]
+    timestamp: float
+
+
 class ObservationRegistry:
     """Commit association atomically; ambiguous spatial matches fail closed."""
 
@@ -29,6 +39,7 @@ class ObservationRegistry:
         self.distance_threshold = distance_threshold
         self.revision = 0
         self._objects: dict[str, Observation] = {}
+        self._released: dict[str, ReleasedObservation] = {}
         self._lock = threading.RLock()
 
     def snapshot(self) -> tuple[Observation, ...]:
@@ -57,11 +68,55 @@ class ObservationRegistry:
             self._objects[object_id] = replace(self._objects[object_id], state=state)
             self.revision += 1
 
-    def discard(self, object_id: str) -> None:
-        """Retire released geometry without inventing a camera observation."""
+    def record_release(
+        self, object_id: str, center: tuple[float, float, float],
+        size: tuple[float, float, float], timestamp: float,
+    ) -> None:
+        """Hold release evidence outside the selectable catalog until a fresh scan."""
+        if (
+            len(center) != 3 or len(size) != 3 or not np.isfinite((*center, *size, timestamp)).all()
+            or any(value <= 0 for value in size)
+        ):
+            raise ValueError("Invalid measured release geometry")
         with self._lock:
-            self._objects.pop(object_id, None)
-            self.revision += 1
+            observation = self._objects.pop(object_id, None)
+            if observation is not None:
+                self._released[object_id] = ReleasedObservation(
+                    object_id, observation.revision, observation.label, center, size, timestamp,
+                )
+                self.revision += 1
+
+    def forget_release(self, object_id: str) -> None:
+        """Retire an unmatched release after its prior footprint is covered and empty."""
+        with self._lock:
+            self._released.pop(object_id, None)
+
+    def _release_matches(
+        self, detections: list[tuple[str, tuple[float, float, float], float, Any]],
+    ) -> dict[int, ReleasedObservation]:
+        by_detection: dict[int, list[ReleasedObservation]] = {}
+        unique_releases: set[str] = set()
+        for released in self._released.values():
+            matches = []
+            for index, (label, center, timestamp, geometry) in enumerate(detections):
+                if (
+                    label.casefold() != released.label.casefold()
+                    or timestamp <= released.timestamp
+                    or np.linalg.norm(np.asarray(center) - released.center) > self.distance_threshold
+                ):
+                    continue
+                measured = np.sort(geometry.size.to_numpy())
+                expected = np.sort(released.size)
+                if np.all((measured >= .5 * expected) & (measured <= 1.5 * expected)):
+                    matches.append(index)
+            for index in matches:
+                by_detection.setdefault(index, []).append(released)
+            if len(matches) == 1:
+                unique_releases.add(released.object_id)
+        return {
+            index: matches[0] for index, matches in by_detection.items()
+            if len(matches) == 1 and matches[0].object_id in unique_releases
+        }
 
     def refresh_pickup(
         self, previous: Observation, catalog_revision: int,
@@ -103,7 +158,9 @@ class ObservationRegistry:
             previous = tuple(self._objects.values())
             assigned: set[str] = set()
             updates = []
-            for label, center, timestamp, geometry in detections:
+            released_matches = self._release_matches(detections)
+            replaced_releases = []
+            for index, (label, center, timestamp, geometry) in enumerate(detections):
                 if (
                     (labels is not None and label not in labels)
                     or not np.isfinite(center).all()
@@ -119,7 +176,10 @@ class ObservationRegistry:
                 ]
                 if len(matches) > 1 or (matches and matches[0].object_id in assigned):
                     raise ValueError(f"Ambiguous identity association for {label!r}")
-                old = matches[0] if matches else None
+                released = released_matches.get(index) if not matches else None
+                old = matches[0] if matches else released
+                if released is not None:
+                    replaced_releases.append(released.object_id)
                 identifier = old.object_id if old else uuid.uuid4().hex
                 assigned.add(identifier)
                 updates.append(
@@ -141,5 +201,7 @@ class ObservationRegistry:
             if len(kept) + len(updates) > 256:
                 raise ValueError("Spatial object catalog exceeds 256 descriptors")
             self._objects = kept | {o.object_id: o for o in updates}
+            for object_id in replaced_releases:
+                del self._released[object_id]
             self.revision += 1
             return tuple(updates)

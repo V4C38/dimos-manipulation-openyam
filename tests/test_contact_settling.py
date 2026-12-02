@@ -22,7 +22,7 @@ def test_apple_correction_rechecks_measured_contact_after_one_motion():
     correction = np.eye(4)
     correction[1, 3] = .009
     engine._grasp_quality = SimpleNamespace(
-        apple_contact_corrections=Mock(return_value=[correction, correction]),
+        shell_contact_corrections=Mock(return_value=[correction, correction]),
     )
     engine._before_pick_effect = Mock(return_value=None)
     engine._observation_failure = Mock(return_value=None)
@@ -33,7 +33,7 @@ def test_apple_correction_rechecks_measured_contact_after_one_motion():
     shell = (np.zeros(3), np.ones(3), .004, np.zeros(2))
     cloud, scene = object(), object()
 
-    result = engine._correct_apple_contact(
+    result = engine._correct_shell_contact(
         "apple", actual, actual, "arm", cloud, scene, shell, raw_score=.8,
         historical_fallback=True, original_failure=unstable,
     )
@@ -49,7 +49,7 @@ def test_apple_correction_cannot_move_a_replaced_observation():
     engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
     engine.config = SimpleNamespace(support_plane_z_m=-.02)
     engine._grasp_quality = SimpleNamespace(
-        apple_contact_corrections=Mock(return_value=[np.eye(4)]),
+        shell_contact_corrections=Mock(return_value=[np.eye(4)]),
     )
     replaced = WorkflowOutcome.fail("CANCELLED", "Object observation changed")
     engine._before_pick_effect = Mock(return_value=replaced)
@@ -57,7 +57,7 @@ def test_apple_correction_cannot_move_a_replaced_observation():
     engine._servo = Mock()
     actual = PoseStamped(frame_id="world")
 
-    assert engine._correct_apple_contact(
+    assert engine._correct_shell_contact(
         "apple", actual, actual, "arm", object(), object(),
         (np.zeros(3), np.ones(3), .004, np.zeros(2)), raw_score=.8,
         historical_fallback=True, original_failure=replaced,
@@ -69,7 +69,7 @@ def test_optional_apple_correction_keeps_verified_contact_if_planner_rejects_mov
     engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
     engine.config = SimpleNamespace(support_plane_z_m=-.02)
     engine._grasp_quality = SimpleNamespace(
-        apple_contact_corrections=Mock(return_value=[np.eye(4)]),
+        shell_contact_corrections=Mock(return_value=[np.eye(4)]),
     )
     engine._before_pick_effect = Mock(return_value=None)
     engine._observation_failure = Mock(return_value=None)
@@ -77,7 +77,7 @@ def test_optional_apple_correction_keeps_verified_contact_if_planner_rejects_mov
     engine._validate_attained_contact = Mock()
     actual = PoseStamped(frame_id="world")
 
-    assert engine._correct_apple_contact(
+    assert engine._correct_shell_contact(
         "apple", actual, actual, "arm", object(), object(),
         (np.zeros(3), np.ones(3), .004, np.zeros(2)), raw_score=.8,
         historical_fallback=True, original_failure=None,
@@ -101,7 +101,7 @@ def test_off_center_contact_requires_clear_geometry_and_bilateral_bite(
         filter=Mock(side_effect=lambda batch, *_args, **_kwargs: (
             batch if clear else SimpleNamespace(candidates=[]), {},
         )),
-        apple_bite=lambda *_: (False, depth, balance),
+        shell_bite=lambda *_: (False, depth, balance),
     )
     engine = SimpleNamespace(
         config=SimpleNamespace(contact_orientation_tolerance_deg=3., support_plane_z_m=-.02),
@@ -111,11 +111,11 @@ def test_off_center_contact_requires_clear_geometry_and_bilateral_bite(
     cloud = SimpleNamespace(ts=100., frame_id="world")
     _, failure = pick_module.OpenYamPickAndPlaceModule._validate_attained_contact(
         engine, pose, "manipulator", cloud, cloud, .75,
-        stage="preclose", apple_shell=(np.zeros(3), np.ones(3), .004, np.zeros(2)),
+        stage="preclose", round_shell=(np.zeros(3), np.ones(3), .004, np.zeros(2)),
     )
 
     assert failure is not None
-    assert ("apple_recoverable_imbalance_m" in failure.metadata) is recoverable
+    assert ("shell_recoverable_imbalance_m" in failure.metadata) is recoverable
     assert quality.filter.call_args.kwargs["stationary_close"] is True
 
 
@@ -142,7 +142,7 @@ def test_one_sided_apple_fit_failure_requests_correction_without_authorizing_clo
     engine._servo = Mock(return_value=None)
     quality = SimpleNamespace(
         filter=Mock(return_value=(rejected, report)),
-        apple_contact_corrections=Mock(return_value=[corrected]),
+        shell_contact_corrections=Mock(return_value=[corrected]),
     )
     engine._grasp_quality = quality
     cloud = SimpleNamespace(ts=100., frame_id="world")
@@ -150,24 +150,24 @@ def test_one_sided_apple_fit_failure_requests_correction_without_authorizing_clo
 
     _, unrecognized = engine._validate_attained_contact(pose, "arm", cloud, cloud, .75)
     assert unrecognized is not None
-    assert "apple_contact_correction" not in unrecognized.metadata
+    assert "shell_contact_correction" not in unrecognized.metadata
 
     attained, failure = engine._validate_attained_contact(
-        pose, "arm", cloud, cloud, .75, stage="preclose", apple_shell=shell,
+        pose, "arm", cloud, cloud, .75, stage="preclose", round_shell=shell,
     )
     assert attained is pose and failure is not None
     assert failure.error_code == "CONTACT_NOT_SUPPORTED"
-    assert failure.metadata["apple_contact_correction"] is True
-    assert failure.metadata["apple_closing_fit_shift_m"] == pytest.approx(.00455)
-    assert "apple_recoverable_imbalance_m" not in failure.metadata
+    assert failure.metadata["shell_contact_correction"] is True
+    assert failure.metadata["shell_closing_fit_shift_m"] == pytest.approx(.00455)
+    assert "shell_recoverable_imbalance_m" not in failure.metadata
 
-    _, rechecked, correction_target = engine._correct_apple_contact(
+    _, rechecked, correction_target = engine._correct_shell_contact(
         "apple", attained, pose, "arm", cloud, cloud, shell,
         raw_score=.75, historical_fallback=True, original_failure=failure,
     )
     assert rechecked is not None and rechecked.error_code == "CONTACT_NOT_SUPPORTED"
     assert correction_target is engine._servo.call_args.args[1]
-    assert quality.apple_contact_corrections.call_args.kwargs["closing_fit_shift_m"] == .00455
+    assert quality.shell_contact_corrections.call_args.kwargs["closing_fit_shift_m"] == .00455
     engine._servo.assert_called_once()
     assert quality.filter.call_count == 3
     assert quality.filter.call_args.kwargs["stationary_close"] is True
@@ -194,17 +194,17 @@ def test_measured_apple_fit_inside_physical_opening_can_close_when_both_pads_rea
     engine._last_grasp_quality = {}
     engine._grasp_quality = SimpleNamespace(
         filter=Mock(side_effect=lambda batch, *_a, **_k: (batch, report)),
-        apple_bite=Mock(return_value=(False, .042, pad_difference_m)),
+        shell_bite=Mock(return_value=(False, .042, pad_difference_m)),
     )
     cloud = SimpleNamespace(ts=100., frame_id="world")
     shell = (np.zeros(3), np.ones(3), .004, np.zeros(2))
     reached, failure = engine._validate_attained_contact(
         PoseStamped(frame_id="world"), "arm", cloud, cloud, .75, stage="preclose",
-        apple_shell=shell,
+        round_shell=shell,
     )
     assert reached is measured
     assert (failure is None) == (pad_difference_m is not None)
-    assert bool(report.get("apple_contact_correction_preferred")) == (pad_difference_m is not None)
+    assert bool(report.get("shell_contact_correction_preferred")) == (pad_difference_m is not None)
     assert engine._grasp_quality.filter.call_args.kwargs["stationary_close"]
 
 
@@ -441,7 +441,7 @@ def test_preclose_apple_checks_measured_bite_even_with_clear_scene(monkeypatch, 
     cloud = SimpleNamespace(ts=100.0, frame_id="world")
     measured, failure = pick_module.OpenYamPickAndPlaceModule._validate_attained_contact(
         module, target, "manipulator", cloud, cloud, .75,
-        stage="preclose", apple_shell=(center, radii, .004, np.zeros(2)),
+        stage="preclose", round_shell=(center, radii, .004, np.zeros(2)),
     )
     assert measured is reached
     if shallow:
@@ -634,7 +634,7 @@ def test_gripper_settle_requires_distinct_post_dispatch_acquisitions(
     ("stale", [.8]),
     ("retired", [.8]),
 ])
-def test_apple_closure_stages_keep_attachment_uncertain_until_final_clamp(
+def test_measured_closure_stages_keep_attachment_uncertain_until_final_clamp(
     monkeypatch, mode, targets,
 ):
     from dimos.manipulation.grasp_verification import GraspVerificationConfig, GripperSettle
@@ -652,6 +652,8 @@ def test_apple_closure_stages_keep_attachment_uncertain_until_final_clamp(
         "task", 1, "actor", "arm", "control", "object", 1, 2, "map", "odom",
         identity, identity, (.08, .08, .07), label="apple",
     )
+    engine._grasp_quality = SimpleNamespace(contact_opening_fraction=lambda _report: .65)
+    engine._last_grasp_quality = {}
     events = []
     engine._task_presentation = SimpleNamespace(
         ar_record_held_object=lambda _, held: events.append(("context", held.state)),
@@ -696,24 +698,27 @@ def test_apple_closure_stages_keep_attachment_uncertain_until_final_clamp(
     assert sent == targets
 
 
-@pytest.mark.parametrize("outcomes, jaw, expected_calls, expected_error", [
-    (("miss", "miss", "success"), .62, 3, None),
-    (("miss", "miss", "miss"), .62, 3, "EXECUTION_FAILED"),
-    (("miss",), .01, 1, "HOLD_VERIFICATION_FAILED"),
-    (("unknown",), .62, 1, "EXECUTION_FAILED"),
+@pytest.mark.parametrize("outcomes, jaw, attained_xyz, expected_calls, expected_error", [
+    (("miss", "miss", "success"), .62, (0, 0, .029), 3, None),
+    (("miss", "miss", "miss"), .62, (0, 0, .029), 3, "EXECUTION_FAILED"),
+    (("miss",), .62, (.0157, 0, .043), 1, None),
+    (("miss", "miss", "miss"), .62, (.027, 0, .043), 3, "EXECUTION_FAILED"),
+    (("miss",), .01, (.0157, 0, .043), 1, "HOLD_VERIFICATION_FAILED"),
+    (("unknown",), .62, (0, 0, .029), 1, "EXECUTION_FAILED"),
 ])
 def test_loaded_lift_retries_same_target_from_attained_pose(
-    monkeypatch, outcomes, jaw, expected_calls, expected_error,
+    monkeypatch, outcomes, jaw, attained_xyz, expected_calls, expected_error,
 ):
     engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
     engine.config = SimpleNamespace(
         max_joint_state_age_s=.3, max_hold_aperture_change=.05,
+        transit_position_tolerance_m=.025, contact_orientation_tolerance_deg=8.,
         grasp_verification=SimpleNamespace(held_low=.1, held_high=.9),
     )
     engine._manipulation = SimpleNamespace(effect_uncertain=False)
     monkeypatch.setattr(pick_module.time, "time", lambda: 10.)
     engine._hold_feedback = Mock(return_value=(9.9, jaw))
-    attained = PoseStamped(frame_id="world", position=(0, 0, .029))
+    attained = PoseStamped(frame_id="world", position=attained_xyz)
     engine._fresh_group_pose = Mock(return_value=attained)
     miss = WorkflowOutcome.fail("EXECUTION_FAILED", "Arm missed target by 16.0 mm, 1.7°")
     miss.metadata["stationary_arrival_miss"] = True

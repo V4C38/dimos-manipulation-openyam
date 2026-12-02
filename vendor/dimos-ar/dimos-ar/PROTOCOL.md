@@ -1326,6 +1326,15 @@ replayed on connection. Model and checked trajectory data travel by revision on
 the bulk lane and are reconstructed by ClientCore. Available snapshots include the model descriptor,
 `root_pose`, planning `groups`, measured group `observations`, `execution`,
 `operation_id`, `plan`, `following`, `owner`, `stopped`, and `stop_confirmed`.
+When a native arm advertises `priority_reset: true`, an epoch-matched
+`reset_joints` request preempts arm motion and clears editing leases and the
+group draft. The native operation belongs to the robot across reconnects.
+Its receipt is available as `reset_operation` in the result and in subsequent
+snapshots. The receipt contains `id`, `group_id`, `stage`, and `reason`
+(a blocker message or null). Stages are `interrupt`, `recover`, `return`,
+`verify`, `blocked`, and `completed`. Repeated requests return the same
+pending operation. A stopped arm requires an explicit Resume before the
+operation can continue.
 The optional read-only `rest_phase` reports the arm's rest policy. `ready`
 means the arm settled at Ready after placement. `holding` means the arm is
 holding a verified standalone pickup. `returning` covers the checked
@@ -1958,7 +1967,9 @@ reconnects without issuing another motion request.
 Consumption of a staged revision is durable independently of request-cache
 retention. Retransmission resolves to the same task, never another pick.
 `spatial_task` publishes task identity, progress revision, phase, outcome,
-reason, and whether motion or holding remains uncertain. The revisioned
+reason, and whether motion or holding remains uncertain. Terminal placement
+receipts may carry separate booleans for `object_release_verified`,
+`placement_verified`, and `arm_recovery_verified`. The revisioned
 `spatial_held_object` message carries a nullable attachment outside the
 detection catalog, including object and group IDs, label, observation and
 attachment revisions, box size, and row-major homogeneous `tcp_from_object`.

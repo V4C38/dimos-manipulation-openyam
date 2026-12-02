@@ -28,6 +28,7 @@ from dimos.manipulation.manipulation_spec import (
     PlanningGroupState,
     PlanResult,
 )
+from dimos.manipulation.planning.spec.models import Obstacle
 from dimos.manipulation.visualization.operator import TargetEvaluationResult
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
@@ -156,6 +157,15 @@ class DimOSManipulationAdapter:
                 if self._worker_builds.get(advisory) is pending:
                     self._worker_builds.pop(advisory)
                 pending.set()
+
+    def interrupt_execution_planning(self) -> None:
+        """Wake a retired execution planner without closing future planning."""
+        with self._workers_lock:
+            worker = self.worker
+            if worker is None or worker.closed or not worker.lock.locked():
+                return
+            self._planning_generation += 1
+        worker.close()
 
     def close_workers(self) -> None:
         with self._workers_lock:
@@ -406,6 +416,7 @@ class DimOSManipulationAdapter:
         targets: Any,
         *,
         retreat_contact: tuple[str, tuple[str, ...]] | None = None,
+        retreat_geometry: Obstacle | None = None,
         checked_transit: Callable[[], tuple[PlanResult, JointState, bytes] | None] | None = None,
         **kwargs: Any,
     ) -> PlanResult:
@@ -415,7 +426,10 @@ class DimOSManipulationAdapter:
             if self._workers_closed or generation != self._planning_generation:
                 raise ManipulationError("retired", "Planning request retired")
             scene = self.scene_snapshot()
-            planning_scene = retreat_contact_scene(scene, *retreat_contact) if retreat_contact else scene
+            planning_scene = (
+                retreat_contact_scene(scene, *retreat_contact, expected=retreat_geometry)
+                if retreat_contact else scene
+            )
             epoch = self.module._begin(OperationStatus.PLANNING)
         if epoch is None:
             raise ManipulationError("busy", "The native planner cannot accept another request")
@@ -427,7 +441,7 @@ class DimOSManipulationAdapter:
                     start = dict(zip(sample.name, sample.position, strict=True))
                     trajectory = result.plan.trajectory if result.plan is not None else None
                     if (
-                        checked_scene == scene and start == self._fresh_start()
+                        checked_scene == planning_scene and start == self._fresh_start()
                         and result.succeeded and result.plan is not None and trajectory is not None
                         and trajectory.points
                         and all(

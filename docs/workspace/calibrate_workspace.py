@@ -191,6 +191,9 @@ def main() -> None:
     )
     parser.add_argument("--image", type=Path, help="Save a color frame for workspace inspection")
     parser.add_argument(
+        "--optical-pose", type=Path, help="Save the calibrated color optical pose for the WebXR runner"
+    )
+    parser.add_argument(
         "--apply", action="store_true", help="Write the aligned camera pose to the profile"
     )
     args = parser.parse_args()
@@ -229,6 +232,15 @@ def main() -> None:
     world_from_tag[:3, 3] = profile.calibration_tag_center_from_arm_axis_m
     world_from_camera_color = world_from_tag @ np.linalg.inv(camera_from_tag)
     world_from_camera_link = world_from_camera_color @ np.linalg.inv(link_from_color)
+
+    if args.optical_pose:
+        optical_pose = {
+            "position": world_from_camera_color[:3, 3].tolist(),
+            "orientation": Rotation.from_matrix(world_from_camera_color[:3, :3]).as_quat().tolist(),
+        }
+        with args.optical_pose.open("x") as stream:
+            json.dump(optical_pose, stream, indent=2)
+            stream.write("\n")
 
     config.update(
         camera_translation_m=world_from_camera_link[:3, 3].tolist(),

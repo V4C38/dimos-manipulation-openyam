@@ -113,7 +113,6 @@ def stage(owner):
 
 def test_staged_preparation_warms_observation_without_starting_a_path_plan():
     app, owner, sent, admitted, _ = bridge()
-    app._spatial_objects["cup"]["label"] = "apple"
     stage(owner)
     target = owner.target_for("object", "cup")
     prepared = []
@@ -141,7 +140,6 @@ def test_reset_detaches_running_geometry_preparation_without_publishing_a_plan()
     from threading import Event
 
     app, owner, _, _, _ = bridge()
-    app._spatial_objects["cup"]["label"] = "apple"
     request = stage(owner)
     target = owner.target_for("object", "cup")
     entered, finish = Event(), Event()
@@ -171,7 +169,6 @@ def test_reset_detaches_running_geometry_preparation_without_publishing_a_plan()
 
 def test_immediate_place_cancels_speculative_preview_geometry():
     app, owner, sent, admitted, _ = bridge()
-    app._spatial_objects["cup"]["label"] = "apple"
     request = stage(owner)
     target = owner.target_for("object", "cup")
 

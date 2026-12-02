@@ -431,3 +431,484 @@ def test_fresh_agent_mode_place_plans_without_manual_arm_control():
     assert isinstance(plan["scene_revision"], int)
     assert 0 <= plan["scene_revision"] <= 2**53 - 1
     assert plan["attachment_revision"] == 0
+
+
+def _priority_runtime():
+    value = task_runtime()
+    value.adapter.module.priority_reset = True
+    value.adapter.ready = True
+    value.adapter.feedback.ts = 0.0
+    value.adapter.list_planning_groups = Mock(return_value=[SimpleNamespace(id="arm")])
+    value.adapter.scene_snapshot = Mock(return_value=b"scene")
+    value.fresh_gripper = Mock(side_effect=lambda group: (time.time(), .98))
+    value.adapter.get_state().groups["arm"].joints.position = [0.2]
+    value._wait_for_reset_stop = Mock()
+    return value
+
+
+def test_priority_reset_retires_task_and_survives_disconnect(monkeypatch):
+    import threading
+
+    value = _priority_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    value.operation.begin("old", "executing")
+    old_generation = value.session.generation
+    entered = threading.Event()
+    release = threading.Event()
+    base = value.adapter.module._control_coordinator
+    finish = Mock(return_value={"status": "completed"})
+    monkeypatch.setattr(value.zero, "run", finish)
+
+    def prepare(actor, group, epoch, reset, *, speed_scale):
+        assert group == "arm"
+        assert speed_scale == .5
+        assert value.tasks.current is None
+        assert actor.startswith("reset:")
+        base.task_retire.assert_called_once_with()
+        value.adapter.cancel.assert_called_once()
+        entered.set()
+        assert release.wait(2)
+        return reset()
+
+    value.adapter.module.prepare_routine_zero = Mock(side_effect=AssertionError("routine set-down on commanded Reset"))
+    value.adapter.module.prepare_commanded_zero = prepare
+    accepted = command(value, "reset_joints")
+    assert accepted["status"] == "accepted"
+    worker = value._return_thread
+    assert entered.wait(1)
+    value.disconnect("a")
+    value._control_deadline = time.monotonic() - 1
+    value.check_control_lease()
+    value.adapter.set_estop.assert_not_called()
+    repeated = command(value, "reset_joints", client="reconnected")
+    assert repeated["operation_id"] == accepted["operation_id"]
+    assert repeated["reset_operation"]["stage"] == "recover"
+    with pytest.raises(ValueError, match="retired"):
+        value.task_command(context, "set_gripper_position", {"value": 1})
+    delayed = Mock()
+    with pytest.raises(ValueError, match="retired"):
+        value.dispatch_motion(old_generation, delayed)
+    delayed.assert_not_called()
+    release.set()
+    worker.join(2)
+    assert value.snapshot()["reset_operation"] == {
+        "id": accepted["operation_id"], "stage": "completed",
+        "group_id": "arm", "reason": None,
+    }
+
+
+def test_priority_reset_waits_for_inflight_dispatch_before_controlled_stop():
+    import threading
+
+    value = _priority_runtime()
+    value.reserve_task(task_context())
+    generation = value.session.generation
+    entered = threading.Event()
+    dispatched = threading.Event()
+    retiring = threading.Event()
+    events = []
+    value.adapter.module._control_coordinator.task_retire.side_effect = lambda *_: retiring.set()
+    value.adapter.cancel.side_effect = lambda: (
+        events.append("controlled stop") or SimpleNamespace(status=SimpleNamespace(name="ABORTED"))
+    )
+    value.adapter.module.prepare_routine_zero = Mock(return_value={"status": "completed"})
+
+    def in_flight():
+        entered.set()
+        if dispatched.wait(2):
+            events.append("first effect returned")
+
+    effect = threading.Thread(target=lambda: value.dispatch_motion(generation, in_flight))
+    effect.start()
+    try:
+        assert entered.wait(1)
+        accepted = command(value, "reset_joints")
+        assert accepted["status"] == "accepted"
+        worker = value._return_thread
+        assert not retiring.is_set()
+        value.adapter.cancel.assert_not_called()
+        assert value.tasks.current is None
+    finally:
+        dispatched.set()
+        effect.join(2)
+    worker.join(2)
+    assert retiring.is_set()
+    assert events == ["first effect returned", "controlled stop"]
+    assert value.snapshot()["reset_operation"]["stage"] == "completed"
+    delayed = Mock()
+    with pytest.raises(ValueError, match="retired"):
+        value.dispatch_motion(generation, delayed)
+    delayed.assert_not_called()
+
+
+def test_priority_reset_fences_jaw_command_after_admission_before_native_dispatch():
+    import threading
+
+    value = _priority_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    recovering = threading.Event()
+    release = threading.Event()
+
+    def prepare(*args, **kwargs):
+        recovering.set()
+        assert release.wait(2)
+        return {"status": "completed"}
+
+    def resolve_group(group):
+        assert command(value, "reset_joints")["status"] == "accepted"
+        assert recovering.wait(1)
+        return group
+
+    value.adapter.module.prepare_routine_zero = prepare
+    value.adapter.module._resolve_gripper_group = resolve_group
+    value.adapter.module._group_gripper_task = Mock(return_value="gripper")
+    try:
+        result = value.task_command(context, "set_gripper_position", {"value": 1.0})
+        worker = value._return_thread
+        assert result["status"] == "rejected"
+        assert result["code"] == "retired"
+        value.adapter.module._control_coordinator.task_gripper.assert_not_called()
+    finally:
+        release.set()
+    worker.join(2)
+    assert value.snapshot()["reset_operation"]["stage"] == "completed"
+
+
+@pytest.mark.parametrize("change", ["scene", "start"])
+def test_prepared_release_rejects_jaw_dispatch_after_evidence_changes(monkeypatch, change):
+    from dimos.manipulation.planning.spec.enums import ObstacleType
+    from dimos.manipulation.planning.spec.models import Obstacle
+    from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    joints = value.adapter.get_state().groups["arm"].joints
+    joints.name, joints.position = ["joint"], [.2]
+    value.adapter.payload = SimpleNamespace(object_id="held", revision=3)
+    value.adapter.scene_snapshot = Mock(return_value=b"checked")
+    monkeypatch.setattr(
+        "dimos.ar.manipulation.runtime.split_finger_sweeps",
+        lambda model: (model, ("fingers",)),
+    )
+    obstacle = Obstacle("placed:held", ObstacleType.BOX, PoseStamped(),
+                        dimensions=(.06, .06, .06))
+    value.task_command(context, "prepare_payload_release", {"obstacle": obstacle})
+    def resolve_group(group):
+        if change == "scene":
+            value.adapter.scene_snapshot.return_value = b"changed"
+        else:
+            joints.position = [.3]
+        return group
+
+    value.adapter.module._resolve_gripper_group = resolve_group
+    value.adapter.module._group_gripper_task = Mock(return_value="gripper")
+    result = value.task_command(context, "set_gripper_position", {"value": 1.0})
+
+    assert result["status"] == "rejected"
+    assert result["code"] == f"release_{change}_changed"
+    value.adapter.module._control_coordinator.task_gripper.assert_not_called()
+    assert value.adapter.payload.object_id == "held"
+
+
+def test_priority_reset_preserves_release_contact_after_retirement(monkeypatch):
+    from dimos.manipulation.planning.spec.enums import ObstacleType
+    from dimos.manipulation.planning.spec.models import Obstacle
+    from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+
+    value = _priority_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    joints = value.adapter.get_state().groups["arm"].joints
+    joints.name, joints.position = ["joint"], [.2]
+    value.adapter.payload = SimpleNamespace(object_id="held", revision=3)
+    value.adapter.module._world_monitor = Mock()
+    value.adapter.replace_payload = Mock(
+        side_effect=lambda payload: setattr(value.adapter, "payload", payload)
+    )
+    monkeypatch.setattr(
+        "dimos.ar.manipulation.runtime.split_finger_sweeps",
+        lambda model: (model, ("fingers",)),
+    )
+    obstacle = Obstacle("placed:held", ObstacleType.BOX, PoseStamped(),
+                        dimensions=(.06, .06, .06))
+    value.task_command(context, "prepare_payload_release", {"obstacle": obstacle})
+    assert value.adapter.payload is not None
+    assert value.task_command(context, "confirm_pending_release", {}) == {"status": "absent"}
+    value.adapter.module._world_monitor.add_obstacle.assert_not_called()
+    value.adapter.module._resolve_gripper_group = Mock(return_value="arm")
+    value.adapter.module._group_gripper_task = Mock(return_value="gripper")
+    command_gripper = value.adapter.module._control_coordinator.task_gripper
+    command_gripper.side_effect = [False, True]
+    assert value.task_command(context, "set_gripper_position", {"value": 1.0}) == {"status": "rejected"}
+    assert value.task_command(context, "confirm_pending_release", {}) == {"status": "absent"}
+    assert value.task_command(context, "set_gripper_position", {"value": 1.0}) == {"status": "completed"}
+
+    def prepare(actor, group, epoch, reset, *, speed_scale):
+        recovery = TaskContext("priority-reset", 0, actor, group, "runtime", time.monotonic() + 10)
+        value.reserve_task(recovery)
+        try:
+            assert value.task_command(recovery, "confirm_pending_release", {}) == {
+                "status": "completed", "obstacle": obstacle.name,
+            }
+            assert value.task_read(recovery, "released_contact", {}) == obstacle.name
+            assert value.adapter.payload is None
+        finally:
+            value.retire_task(recovery)
+        return {"status": "completed"}
+
+    value.adapter.module.prepare_routine_zero = prepare
+    accepted = command(value, "reset_joints")
+    worker = value._return_thread
+    worker.join(2)
+    assert value.snapshot()["reset_operation"]["stage"] == "completed"
+    assert accepted["status"] == "accepted"
+    registered = value.adapter.module._world_monitor.add_obstacle.call_args.args[0]
+    assert registered.name == obstacle.name
+    assert registered.touch_links == ()
+    assert value._retreat_contact is not None
+    other = replace(context, task_id="other")
+    value.reserve_task(other)
+    assert value.task_read(other, "released_contact", {}) is None
+
+
+def test_repeated_priority_reset_retries_unchanged_evidence():
+    value = _priority_runtime()
+    value.adapter.module.prepare_commanded_zero = Mock(side_effect=[
+        ValueError("Gripper did not settle"),
+        {"status": "completed"},
+    ])
+    first = command(value, "reset_joints")
+    worker = value._return_thread
+    worker.join(2)
+    assert value.snapshot()["reset_operation"]["stage"] == "blocked"
+    second = command(value, "reset_joints")
+    assert second["operation_id"] == first["operation_id"]
+    assert second["status"] == "accepted"
+    worker = value._return_thread
+    if worker is not None:
+        worker.join(2)
+    assert value.snapshot()["reset_operation"]["stage"] == "completed"
+    assert value.adapter.module.prepare_commanded_zero.call_count == 2
+
+
+@pytest.mark.parametrize("stop", ["operator", "disconnect", "unconfirmed", "protection", "cooling"])
+def test_blocked_return_allows_manual_recovery_only_after_confirmed_operator_stop(monkeypatch, stop):
+    value = _priority_runtime()
+    value.adapter.module.prepare_commanded_zero = (
+        lambda actor, group, epoch, reset, *, speed_scale: reset()
+    )
+    monkeypatch.setattr(value.zero, "run", Mock(side_effect=ValueError("Path collision")))
+    first = command(value, "reset_joints")
+    worker = value._return_thread
+    worker.join(2)
+    assert value.snapshot()["reset_operation"]["stage"] == "blocked"
+    if stop == "unconfirmed":
+        value.adapter.cancel.return_value.status.name = "UNCERTAIN"
+    if stop == "protection":
+        value.adapter.protection = {"state": "paused", "reason": "Motor temperature"}
+    if stop == "cooling":
+        value._cooling = True
+
+    if stop == "disconnect":
+        value.cancel(None)
+    else:
+        command(value, "cancel")
+
+    assert value.session.stopped
+    if stop != "operator":
+        assert value.snapshot()["reset_operation"]["id"] == first["operation_id"]
+        return
+    assert "reset_operation" not in value.snapshot()
+    with pytest.raises(ValueError, match="stopped"):
+        command(value, "acquire")
+    assert command(value, "resume")["status"] == "resumed"
+    assert command(value, "acquire")["status"] == "acquired"
+
+
+def test_operator_stop_of_inflight_reset_keeps_pending_operation(monkeypatch):
+    import threading
+
+    value = _priority_runtime()
+    value.adapter.module.prepare_commanded_zero = (
+        lambda actor, group, epoch, reset, *, speed_scale: reset()
+    )
+    executing = threading.Event()
+    stopped = threading.Event()
+
+    def zero(*args):
+        executing.set()
+        assert stopped.wait(2)
+        return {"status": "completed"}
+
+    monkeypatch.setattr(value.zero, "run", zero)
+    first = command(value, "reset_joints")
+    worker = value._return_thread
+    try:
+        assert executing.wait(1)
+        command(value, "cancel")
+    finally:
+        stopped.set()
+        worker.join(2)
+    assert value.session.stopped
+    assert value.snapshot()["reset_operation"] == {
+        "id": first["operation_id"], "stage": "blocked", "group_id": "arm",
+        "reason": "Reset waiting for explicit Resume",
+    }
+
+
+def test_priority_reset_waits_for_explicit_resume_and_reuses_operation():
+    value = _priority_runtime()
+    value.session.latch_stop(confirmed=True)
+    value.adapter.module.prepare_routine_zero = Mock(return_value={"status": "completed"})
+    first = command(value, "reset_joints")
+    value._return_thread.join(2)
+    blocked = command(value, "reset_joints")
+    assert blocked["operation_id"] == first["operation_id"]
+    assert blocked["reset_operation"]["stage"] == "blocked"
+    assert blocked["code"] == "stopped"
+    value.advance()
+    value.adapter.module.prepare_routine_zero.assert_not_called()
+    assert command(value, "resume")["status"] == "resumed"
+    value.advance()
+    worker = value._return_thread
+    if worker is not None:
+        worker.join(2)
+    assert value.snapshot()["reset_operation"]["id"] == first["operation_id"]
+    assert value.snapshot()["reset_operation"]["stage"] == "completed"
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_priority_reset_retains_exact_protection_blocker_until_protection_clears(stopped):
+    from dimos.ar.manipulation.runtime import PriorityReset
+
+    value = _priority_runtime()
+    request = PriorityReset("reset", "arm", .5)
+    value._priority_reset = request
+    reason = "OpenYAM feedback failed: send buffer full after retries"
+    value.adapter.protection = {"state": "fault", "reason": reason, "resumable": False}
+    if stopped:
+        value.session.latch_stop(confirmed=True)
+    value._run_priority_reset(request)
+    assert request.stage == "blocked"
+    assert request.code == "protection"
+    assert request.reason == reason
+    value.adapter.cancel.assert_not_called()
+
+    value._start_priority_reset = Mock()
+    value.adapter.scene_snapshot.return_value = b"changed"
+    value._advance_priority_reset()
+    value._start_priority_reset.assert_not_called()
+
+    value.adapter.protection = {"state": "normal"}
+    value._advance_priority_reset()
+    if stopped:
+        value._start_priority_reset.assert_not_called()
+        assert command(value, "resume")["status"] == "resumed"
+        value._advance_priority_reset()
+    value._start_priority_reset.assert_called_once_with(request)
+
+
+@pytest.mark.parametrize("moving", [False, True])
+def test_priority_reset_checks_new_stationary_feedback_after_cancel(monkeypatch, moving):
+    import dimos.ar.manipulation.runtime as native
+    from dimos.msgs.sensor_msgs.JointState import JointState
+
+    value = task_runtime()
+    request = native.PriorityReset("reset", "arm", 0.5)
+    value._priority_reset = request
+    tick = 0.0
+    wall = time.time()
+
+    def advance(delay):
+        nonlocal tick
+        tick += delay
+
+    def snapshot():
+        return SimpleNamespace(
+            groups={"arm": SimpleNamespace(joints=JointState(
+                ts=wall + tick, name=["joint"], position=[0.1 * tick if moving else 0.2],
+                velocity=[0.1 if moving else 0.0],
+            ))},
+            execution_status=SimpleNamespace(name="ABORTED"),
+        )
+
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic=lambda: tick, time=lambda: wall + tick, sleep=advance,
+    ))
+    value.adapter.get_state = snapshot
+    if moving:
+        with pytest.raises(ValueError, match="stationary feedback"):
+            value._wait_for_reset_stop(request, wall)
+    else:
+        value._wait_for_reset_stop(request, wall)
+        assert 0.2 < tick < 0.5
+
+
+def test_retained_withdrawal_start_rejection_keeps_the_same_contact_for_fresh_planning(monkeypatch):
+    from dimos.ar.manipulation.protocol import ExecutionNotStartedError
+    from dimos.ar.manipulation.runtime import ReleasedContact
+    from dimos.manipulation.planning.spec.enums import ObstacleType
+    from dimos.manipulation.planning.spec.models import Obstacle
+    from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    obstacle = Obstacle("placed:cup", ObstacleType.BOX, PoseStamped(),
+                        dimensions=(0.06, 0.06, 0.06))
+    value._retreat_contact = ReleasedContact(context, obstacle, ("finger",))
+    monkeypatch.setattr(value, "plan_context", dict)
+    value.adapter._plan = Mock(return_value=SimpleNamespace(succeeded=True))
+    value.plan_preview = Mock(side_effect=[
+        {"plan_id": plan, "task_id": context.task_id, "task_generation": context.task_generation}
+        for plan in ("checked", "measured")
+    ])
+    execute = Mock(side_effect=ExecutionNotStartedError("pregrasp_start_changed", "Arm moved"))
+    monkeypatch.setattr(value, "execute", execute)
+    target = {"obstacle": obstacle.name, "position": [0, 0, 0.06], "orientation": [0, 0, 0, 1]}
+    evidence = Mock()
+
+    value.task_command(context, "plan_retreat_after_release", target, checked_transit=evidence)
+    assert value.adapter._plan.call_args.kwargs["checked_transit"] is evidence
+    reply = value.task_command(context, "execute_retained_plan", {"plan_id": "checked"})
+    assert reply["status"] == "rejected" and reply["code"] == "pregrasp_start_changed"
+    assert value._retreat_contact.previous_goal is None
+
+    measured = value.task_command(context, "plan_retreat_after_release", target)
+
+    assert measured["plan_id"] == "measured"
+    assert "checked_transit" not in value.adapter._plan.call_args.kwargs
+    execute.assert_called_once()
+
+
+def test_pickup_scope_applies_to_one_observed_object_and_only_without_attachment(monkeypatch):
+    from dimos.manipulation.planning.spec.enums import ObstacleType
+    from dimos.manipulation.planning.spec.models import Obstacle
+    from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    links = ("left-sweep", "right-sweep")
+    monkeypatch.setattr(
+        "dimos.ar.manipulation.runtime.split_finger_sweeps", lambda model: (model, links)
+    )
+    source = Obstacle("observed:cup", ObstacleType.BOX, PoseStamped(),
+                      dimensions=(0.06, 0.06, 0.06))
+    value.adapter.payload = None
+    value.adapter._plan = Mock(return_value=SimpleNamespace(succeeded=True))
+    value.plan_preview = Mock(return_value={"plan_id": "pickup"})
+    pose = {"position": [0.2, 0, 0.06], "orientation": [0, 0, 0, 1]}
+    value.task_command(context, "plan_grasp_transit", {"pregrasp": pose, "grasp": pose},
+                       pickup_geometry=source)
+
+    assert value.adapter._plan.call_args.kwargs["retreat_contact"] == (source.name, links)
+    assert value.adapter._plan.call_args.kwargs["retreat_geometry"] is source
+
+    value.adapter.payload = SimpleNamespace(object_id="cup")
+    with pytest.raises(ValueError, match="unladen selected observation"):
+        value.task_command(context, "plan_absolute_cartesian", pose, pickup_geometry=source)
+    value.adapter._plan.assert_called_once()

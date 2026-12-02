@@ -258,15 +258,23 @@ def replay_placements(
     home: JointState,
     candidate: dict[str, float],
     count: int,
+    *,
+    observed_sources: bool = False,
 ) -> list[dict[str, Any]]:
     """Check independent recorded apple scenes through the complete placement path."""
     group = next(item for item in config.model.planning_groups if item.name == GROUP)
-    scene = pickle.dumps((obstacles, None), protocol=5)
     results = []
     for iteration, recorded in enumerate(islice(cycle(placements), count), 1):
         ready = joint_state(candidate)
         start = home if iteration == 1 else ready
         start.ts = time.time()
+        object_id = recorded.placed.name.removeprefix("placed:")
+        pickup_obstacles = list(obstacles)
+        if observed_sources:
+            observed = released_box(object_id, recorded.placed.dimensions, "world", recorded.source)
+            observed.name = f"observed:{object_id}"
+            pickup_obstacles.append(observed)
+        scene = pickle.dumps((pickup_obstacles, None), protocol=5)
         adapter = SimpleNamespace(
             feedback=start,
             config=config,
@@ -280,7 +288,6 @@ def replay_placements(
         place = recorded.destination @ np.linalg.inv(attachment)
         preplace = place.copy()
         preplace[:3, 3] += place[:3, 2] * 0.085
-        object_id = recorded.placed.name.removeprefix("placed:")
         poses = (recorded.pregrasp, recorded.grasp, lift, preplace, place)
         path = PlacementPath(
             *(matrix_pose(pose, "world") for pose in poses),
@@ -333,6 +340,10 @@ def main() -> None:
         type=int,
         default=0,
         help="Also replay full placement paths after selecting Ready",
+    )
+    parser.add_argument(
+        "--observed-sources", action="store_true",
+        help="Install the recorded selected object as a native collision proxy before each pickup",
     )
     args = parser.parse_args()
     if args.replay_count < 0:
@@ -485,6 +496,7 @@ def main() -> None:
                 reset,
                 report["candidate"]["joints"],
                 args.replay_count,
+                observed_sources=args.observed_sources,
             )
     finally:
         worker.close()

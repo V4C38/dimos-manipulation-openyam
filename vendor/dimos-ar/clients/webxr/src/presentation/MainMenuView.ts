@@ -48,6 +48,8 @@ export type MainMenuCallbacks = {
   onLocalize: () => void;
   onRealign: () => void;
   onEstop: () => void;
+  onResetArm?: () => void;
+  canResetArm?: () => boolean;
   onAgentText: (text: string) => boolean;
   onDraft: (text: string) => void;
   onScanObjects?: () => void;
@@ -69,6 +71,9 @@ export const ICON_SIZE = DIMOS_AR_DESIGN.controls.iconSize;
 const GAP = DIMOS_AR_DESIGN.controls.gap;
 const HALF_WIDTH = (CONTENT - GAP) / 2;
 const THIRD_WIDTH = (CONTENT - GAP * 2) / 3;
+const ROBOT_BADGE_WIDTH = 0.58;
+const RESET_ARM_WIDTH = CONTENT - ROBOT_BADGE_WIDTH - GAP;
+const ROBOT_BADGE_Y = 0.465;
 const HEADER_Y = 0.286;
 const CLOSE_X = CONTENT / 2 - ICON_SIZE / 2;
 const SETTINGS_X = CLOSE_X - ICON_SIZE - GAP;
@@ -138,11 +143,13 @@ export class MainMenuView {
   private manipulation: PanelGesture | null = null;
   private draft = "";
   private readonly onDraft: (text: string) => void;
+  private readonly canResetArm: () => boolean;
   private agentEnabled = false;
   private page: "main" | "settings" | "sensors" | "diagnostics" = "main";
 
   constructor(handlers: MainMenuCallbacks) {
     this.onDraft = handlers.onDraft;
+    this.canResetArm = handlers.canResetArm ?? (() => false);
     this.soundEnabled = handlers.soundEnabled ?? (() => true);
     this.panel = new xb.SpatialPanel({ width: WIDTH, height: HEIGHT, backgroundColor: "#00000000", draggable: false, useDefaultPosition: false, useBorderlessShader: true });
     this.panel.name = "dimOS control panel";
@@ -240,13 +247,17 @@ export class MainMenuView {
   }
 
   private buildRuntimePage(handlers: MainMenuCallbacks) {
-    const robotButton = button(this.robotBadge, "Robot · Not connected", 0, 0.465, 0.58, 0.105, handlers.onRobot);
+    const robotButton = button(this.robotBadge, "Robot · Not connected", 0, ROBOT_BADGE_Y, ROBOT_BADGE_WIDTH, 0.105, handlers.onRobot);
     (robotButton.mesh!.material as THREE.Material).depthWrite = true;
     robotButton.name = "Robot selection button";
     this.robotBadge.renderOrder = 12;
-    const robotDot = rect(this.robotBadge, -0.253, 0.465, 0.012, 0.012, C.faint, 0.006, DIMOS_AR_DESIGN.depth.text);
+    const robotDot = rect(this.robotBadge, -0.253, ROBOT_BADGE_Y, 0.012, 0.012, C.faint, 0.006, DIMOS_AR_DESIGN.depth.text);
     robotDot.renderOrder = 13;
     robotDot.userData.followSurface = robotButton;
+    const resetArm = button(this.robotBadge, "Reset arm", (CONTENT - RESET_ARM_WIDTH) / 2,
+      ROBOT_BADGE_Y, RESET_ARM_WIDTH, 0.105, () => handlers.onResetArm?.());
+    resetArm.name = "Robot reset button";
+    resetArm.visible = false;
     this.console.add(this.chat, this.manualHelp);
     const robotName = label(this.console, COPY.appName, LEFT + 0.22, CONTROL_PANEL_LAYOUT.titleY, 0.42, 0.04, 28, C.ink, "left", "semibold");
     const gear = button(this.console, "", SETTINGS_X, HEADER_Y, ICON_SIZE, ICON_SIZE, () => { this.page = "settings"; });
@@ -277,7 +288,7 @@ export class MainMenuView {
     // Keep the last row above the bottom corner curve.
     const estop = button(this.runtimeFooter, COPY.stop, 0, -0.298, CONTENT, ACTION_HEIGHT, handlers.onEstop, "danger");
 
-    return { robotButton, robotDot, robotName, mode, agentMode, agent, inputField, inputLabel, type, clear, scan, hud, estop };
+    return { robotButton, robotDot, resetArm, robotName, mode, agentMode, agent, inputField, inputLabel, type, clear, scan, hud, estop };
   }
 
   private buildSettingsPage(handlers: MainMenuCallbacks) {
@@ -422,6 +433,12 @@ export class MainMenuView {
     setText(this.pageViews.runtime.robotButton, robotBadgeText(snap.robotName, snap.robotConnectionText ?? "Disconnected", snap.robotSelected ?? false, snap.activity ?? "Idle"));
     this.pageViews.runtime.robotButton.setEnabled(snap.robotSelectable);
     this.pageViews.runtime.robotButton.setActive(snap.robotSelected);
+    const resetArmAvailable = this.canResetArm();
+    const badgeOffset = resetArmAvailable ? -(RESET_ARM_WIDTH + GAP) / 2 : 0;
+    this.pageViews.runtime.robotButton.position.x = badgeOffset / HEIGHT;
+    this.pageViews.runtime.robotDot.position.x = (badgeOffset - 0.253) / HEIGHT;
+    this.pageViews.runtime.resetArm.visible = resetArmAvailable;
+    this.pageViews.runtime.resetArm.setEnabled(resetArmAvailable);
     this.pageViews.settings.onIcon.visible = this.soundEnabled();
     this.pageViews.settings.offIcon.visible = !this.soundEnabled();
     this.pageViews.settings.soundToggle.userData.accessibilityLabel = this.soundEnabled() ? "Mute sound" : "Enable sound";
@@ -719,6 +736,11 @@ export class MainMenuView {
   isEmergencyTarget(object: THREE.Object3D | undefined): boolean {
     return !!object && object === this.pageViews.runtime.estop.mesh && this.pageViews.runtime.estop.enabled &&
       !object.userData.resumeOperation;
+  }
+
+  isArmResetTarget(object: THREE.Object3D | undefined): boolean {
+    const reset = this.pageViews.runtime.resetArm;
+    return this.panelShown && reset.visible && reset.enabled && object === reset.mesh;
   }
 
   isSpeechTarget(object: THREE.Object3D | undefined): boolean {

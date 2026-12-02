@@ -116,6 +116,7 @@ class ManipulationService:
         self._following_retirement_pending = False
         self._gripper_results: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._gripper_inflight: set[tuple[str, str]] = set()
+        self._priority_reset_waiters: list[tuple[ManipulationRequest, str]] | None = None
         self._snapshot_generation = 0
         self._safety_observation_generation = -1
         self._shared_following: dict[str, SharedFollowing] = {}
@@ -202,6 +203,10 @@ class ManipulationService:
             replace(request, payload=self._native_body(request.payload)), client_id, clock_offset
         )
 
+    @property
+    def priority_reset(self) -> bool:
+        return bool(self._latest_snapshot and self._latest_snapshot.get("priority_reset") is True)
+
     def has_client(self, client_id: str) -> bool:
         return not self._closed and client_id in self._clients
 
@@ -235,7 +240,10 @@ class ManipulationService:
         self._record_authority(
             request.payload.get("authority_epoch"), request.payload.get("authority_revision")
         )
-        if self._quiescing and request.action not in {"cancel", "release"}:
+        priority_reset = request.action == "reset_joints" and self.priority_reset
+        if self._quiescing and request.action not in {"cancel", "release"} and not (
+            priority_reset and not self._quiescent
+        ):
             self._reply(
                 client_id,
                 request,
@@ -253,6 +261,15 @@ class ManipulationService:
                 self._spawn(self._drain_updates(client_id), key)
             return
         key = (client_id, "advisory" if request.action == "evaluate" else request.action)
+        if priority_reset:
+            if self._priority_reset_waiters is None:
+                self._priority_reset_waiters = []
+                self._spawn(self._dispatch_priority_reset(request, client_id), key)
+            elif len(self._priority_reset_waiters) < 16:
+                self._priority_reset_waiters.append((request, client_id))
+            else:
+                self._reply(client_id, request, {"status": "rejected", "message": "server busy"})
+            return
         if key in self._pending or (
             len(self._tasks) >= 16 and request.action not in {"cancel", "release"}
         ):
@@ -332,9 +349,21 @@ class ManipulationService:
                 maxima={"duration_max_ms": (time.monotonic() - started) * 1000},
             )
 
+    async def _dispatch_priority_reset(self, request: ManipulationRequest, client_id: str) -> None:
+        try:
+            result = await self._dispatch_command(request, client_id, 0)
+        except Exception as exc:  # noqa: BLE001 — duplicate callers require the same transport outcome
+            result = rejection_result(request.action, exc, transport=True)
+            self._reply(client_id, request, result)
+        finally:
+            waiters = self._priority_reset_waiters
+            self._priority_reset_waiters = None
+        for waiting, client in waiters or ():
+            self._reply(client, waiting, result, projected=True)
+
     async def _dispatch_command(
         self, request: ManipulationRequest, client_id: str, clock_offset: float
-    ) -> None:
+    ) -> dict[str, Any]:
         following = self._shared_following.setdefault(client_id, SharedFollowing()) if request.action == "acquire" else None
         body = {**request.payload, "action": request.action, "group_id": request.group_id}
         if request.action == "update":
@@ -357,6 +386,10 @@ class ManipulationService:
                 self._advisory_timing.record(counts={"timeouts": 1}, maxima={})
             logger.exception("Manipulation command failed")
             result = rejection_result(request.action, exc, transport=True)
+        finally:
+            if request.action == "prepare_shutdown":
+                # Only a confirmed native shutdown keeps the service closed to commands.
+                self._quiescing = self._quiescent
         if request.action == "update":
             result.setdefault("sequence", request.payload["sequence"])
         if request.action != "update" or result.get("status") in {
@@ -372,6 +405,7 @@ class ManipulationService:
                 for field in ("pose", "sample_pose", "trajectory", "plan", "plan_ref"):
                     result.pop(field, None)
             self._reply(client_id, request, result, following=following, projected=True)
+        return dict(result)
 
     async def _state_call(self, method: str, *args: Any, timeout: float = 2.0) -> Any:
         # Invalidate snapshots captured before admission and while the command
@@ -743,8 +777,17 @@ def admit_manipulation(
     request: ManipulationRequest, client_id: str, interaction: InteractionCoordinator, *,
     following_retirement_pending: bool = False,
     agent_turn: bool = False,
+    priority_reset: bool = False,
 ) -> ManipulationRequest | dict[str, Any]:
     payload = request.payload
+    if priority_reset and request.action == "reset_joints" and not agent_turn:
+        if "epoch" in payload and payload["epoch"] != interaction.epoch:
+            return {"status": "rejected", "code": "ownership", "message": "Control epoch changed"}
+        interaction.begin_priority_reset(request.group_id, request.request_id)
+        return replace(request, payload={
+            **payload, "authority_epoch": interaction.epoch,
+            "authority_revision": interaction.revision,
+        })
     authority = interaction.authority
     epoch = payload.get("epoch")
     lease_id = payload.get("lease_id")

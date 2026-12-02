@@ -67,8 +67,11 @@ class SpatialScanModule(Module):
     @rpc
     def ar_scan_workbench(
         self, issued_at: float | None = None, label: str | None = None,
-    ) -> int:
-        return len(self._scan(issued_at=issued_at, label=label))
+    ) -> dict[str, int]:
+        return {
+            item["object_id"]: item["revision"]
+            for item in self._scan(issued_at=issued_at, label=label)
+        }
 
     @rpc
     def ar_clear_workbench(self) -> None:

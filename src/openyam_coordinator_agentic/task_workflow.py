@@ -7,10 +7,11 @@ passes through the fork's task reservation and final dispatch fence.
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
-from itertools import chain
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from itertools import chain, count, groupby, tee
 import logging
 import math
 from threading import Lock
@@ -32,6 +33,7 @@ from dimos.manipulation.manipulation_spec import (
     PlanResult,
     PlanStatus,
 )
+from dimos.manipulation.planning.spec.models import Obstacle
 from dimos.msgs.geometry_msgs.Pose import Pose
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.geometry_msgs.Quaternion import Quaternion
@@ -46,9 +48,8 @@ from dimos.spec.utils import Spec
 from dimos.utils.logging_config import setup_logger
 from openyam_coordinator_agentic.checked_motion import pose_error
 from openyam_coordinator_agentic.grasp_quality import (
-    AppleShell,
-    apple_closing_center,
-    fit_apple_shell,
+    RoundShell,
+    fit_round_shell,
     pose_matrix,
 )
 from openyam_coordinator_agentic.intent_module import TaskRuntimeSpec
@@ -71,16 +72,15 @@ from openyam_coordinator_agentic.placement_preview import (
     PreviewPregraspDeferred,
     released_box,
 )
+from openyam_coordinator_agentic.placement_query import HorizontalDisplacement, PlacementDestination
 from openyam_coordinator_agentic.workspace_geometry import WorkspaceBoxConfig
 
 logger = setup_logger()
-APPLE_PRECONTACT_OPENING = 0.80
-APPLE_CONTACT_OPENING = 0.55
-APPLE_CONTACT_OBSTRUCTION_LIMIT = 0.70
-APPLE_CLOSURE_STEP_TOLERANCE = 0.015
+CLOSURE_STEP_TOLERANCE = 0.015
 ATTAINED_PICK_CHECK_TIMEOUT_S = 3.0
 PICKUP_RETRY_VIEW_CLEARANCE_M = 0.08
-PLACEMENT_LIFT_M = 0.045
+PLACEMENT_LIFT_M = 0.070
+PLACEMENT_FALLBACK_LIFT_M = 0.045
 PICKUP_RETRY_REPOSITION_M = 0.05
 PreviewGraspKey = tuple[str, int, str, Matrix, Matrix | None, tuple[float, ...]]
 RELEASE_HEIGHT_TOLERANCE_M = 0.010
@@ -89,6 +89,10 @@ RELEASE_CORRECTION_LIMIT_M = 0.015
 RELEASE_MAX_XY_COMPENSATION_M = 0.010
 RELEASE_MAX_DOWNWARD_COMPENSATION_M = 0.008
 PLACEMENT_STEP_ATTEMPTS = 3
+PLACEMENT_SUPPORT_FRAME_WAIT_S = 0.55
+PLACEMENT_SUPPORT_VIEW_SHIFT_M = 0.05
+PLACEMENT_TARGET_CLEARANCE_M = 0.015
+PLACEMENT_RELEASE_CLEARANCE_M = 0.010
 RESET_OPEN_MIN = 0.95
 RESET_SUPPORT_GRID_M = 0.030
 RESET_SUPPORT_HEIGHT_M = 0.002
@@ -103,17 +107,17 @@ class GraspSeed:
 
 
 @dataclass(frozen=True)
-class VerifiedAppleGrasp:
+class VerifiedShellGrasp:
     center: tuple[float, float, float]
     pose: PoseStamped
     standoff: float
 
 
 @dataclass(frozen=True)
-class ApplePreviewGeometry:
+class PickupPreviewGeometry:
     cloud: PointCloud2
     scene: PointCloud2
-    shell: AppleShell | None
+    shell: RoundShell | None
     center: np.ndarray | None
 
 
@@ -133,6 +137,11 @@ class PlacementPreviewSpec(Spec, Protocol):
         self, group: str, paths: list[PlacementPath], *, fast_pregrasp: bool = False,
     ) -> dict[str, Any]: ...
 
+    def ar_check_release_exit(
+        self, context: Any, obstacle: Obstacle | str, target: PoseStamped,
+        release_pose: PoseStamped, *, home_only: bool = False, prepare: bool = False,
+    ) -> PoseStamped: ...
+
     def ar_prepare_pick_transit(self, context: Any, path: PlacementPath) -> dict[str, Any]: ...
 
     def ar_check_pick_from_contact(self, group: str, path: PlacementPath) -> None: ...
@@ -145,6 +154,16 @@ def matrix_pose(matrix: Any, frame_id: str) -> PoseStamped:
         position=Vector3(*value[:3, 3]),
         orientation=Quaternion(*Rotation.from_matrix(value[:3, :3]).as_quat()),
     )
+
+
+def release_within_checked_support(
+    planned: np.ndarray, measured: np.ndarray, size: tuple[float, float, float], margin: float,
+) -> bool:
+    half_size = np.asarray(size) / 2
+    planned_half = np.abs(planned[:2, :3]) @ half_size + margin
+    measured_half = np.abs(measured[:2, :3]) @ half_size
+    center_error = np.abs(measured[:2, 3] - planned[:2, 3])
+    return bool(np.all(center_error + measured_half <= planned_half))
 
 
 def reset_support_targets(
@@ -182,6 +201,76 @@ def reset_support_targets(
     return targets
 
 
+
+
+@dataclass(frozen=True)
+class CheckedRelease:
+    obstacle: Obstacle
+    retreat: PoseStamped
+
+
+@dataclass(frozen=True)
+class ResetGoal:
+    held: HeldObject | None
+    support: WorkspaceBoxConfig
+    source: Matrix | None
+
+class OperationStage(str, Enum):
+    OBSERVE = "observe"
+    PICKUP = "pickup"
+    CARRY = "carry"
+    RELEASE = "release"
+    WITHDRAW = "withdraw"
+    RETURN = "return"
+    VERIFY = "verify"
+    RECOVER = "recover"
+
+
+@dataclass
+class OpenYamOperation:
+    task_id: str
+    generation: int
+    goal: AcceptedIntent | ResetGoal
+    stage: OperationStage
+    verified_effects: set[str] = field(default_factory=set)
+
+    def report(self, outcome: WorkflowOutcome) -> None:
+        outcome.metadata.update(
+            motion_generation=self.generation,
+            final_stage=self.stage.value,
+            verified_effects=sorted(self.verified_effects),
+            object_release_verified="release" in self.verified_effects,
+            placement_verified="placement" in self.verified_effects,
+            arm_recovery_verified="arm_recovery" in self.verified_effects,
+        )
+
+
+
+def replayable_proposal_batches(
+    source: Iterator[ProposalBatch],
+) -> Callable[[], Iterator[ProposalBatch]]:
+    """Replay the same pickup options while preparing later batches only on demand."""
+    batches: list[ProposalBatch] = []
+
+    def replay() -> Iterator[ProposalBatch]:
+        for index in count():
+            if index == len(batches):
+                batch = next(source, None)
+                if batch is None:
+                    return
+                batches.append(batch)
+            candidates, quality, options = batches[index]
+            retained, current = tee(options)
+            batches[index] = candidates, quality, retained
+            yield candidates, quality, current
+
+    return replay
+
+
+class ReleaseAdmissionChanged(RuntimeError):
+    """Native admission rejected the opening before any gripper effect."""
+
+
 class WorkflowGateway(TaskManipulationGateway):
     def __init__(
         self, runtime: Any, context: Any, presentation: TaskPresentationSpec | None,
@@ -189,12 +278,12 @@ class WorkflowGateway(TaskManipulationGateway):
         super().__init__(runtime, context)
         self.presentation = presentation
         self._plan: dict[str, Any] | None = None
+        self._joint_plan_request: dict[str, Any] | None = None
         self._prechecked_transit: tuple[str, PlacementPath, bool, bool] | None = None
         self._transit_start_changed = False
         self.pickup_transit_prechecked = False
         self.pickup_contact_pose: PoseStamped | None = None
         self.effect_uncertain = False
-        self.retreat_used_extension = False
         self._completed_operation_id: str | None = None
 
     def command(self, action: str, **body: Any) -> Any:
@@ -230,11 +319,14 @@ class WorkflowGateway(TaskManipulationGateway):
         return {"position": pose.position.to_list(), "orientation": pose.orientation.to_list()}
 
     def _plan_result(self, action: str, body: dict[str, Any]) -> PlanResult:
+        self._joint_plan_request = None
         try:
             self._plan = self.command(action, **body)
         except Exception as exc:
             self._plan = None
             return PlanResult(PlanStatus.FAILED, str(exc))
+        if action == "plan_to_joints":
+            self._joint_plan_request = body
         return PlanResult(PlanStatus.SUCCEEDED)
 
     def plan_to_poses(self, targets: dict[str, PoseStamped], **kwargs: Any) -> PlanResult:
@@ -257,6 +349,18 @@ class WorkflowGateway(TaskManipulationGateway):
         )
 
     def execute(self, *, blocking: bool = True) -> ExecutionResult:
+        joint_request = self._joint_plan_request
+        self._joint_plan_request = None
+        result = self._execute_once(blocking=blocking)
+        if joint_request is None or not self._transit_start_changed or not self.current():
+            return result
+        plan = self._plan_result("plan_to_joints", joint_request)
+        self._joint_plan_request = None
+        if not plan.succeeded:
+            return ExecutionResult(ExecutionStatus.ABORTED, plan.message)
+        return self._execute_once(blocking=blocking)
+
+    def _execute_once(self, *, blocking: bool) -> ExecutionResult:
         self._completed_operation_id = None
         self._transit_start_changed = False
         if self._plan is None:
@@ -291,6 +395,8 @@ class WorkflowGateway(TaskManipulationGateway):
             while self.current():
                 status = self.read("operation_status")
                 if status["execution"] == "completed" and status.get("operation_id") == operation_id:
+                    if not self.current():
+                        break
                     self.effect_uncertain = False
                     self._completed_operation_id = operation_id
                     if self.presentation is not None:
@@ -312,32 +418,29 @@ class WorkflowGateway(TaskManipulationGateway):
 
     def move_to_contact(
         self, target: PoseStamped, group: str, *, retreat_obstacle: str | None = None,
-        retreat_extension: bool = False, prefer_extended_retreat: bool = False,
+        retreat_extension: bool = False,
     ) -> WorkflowOutcome:
         if group != self.context.group_id:
             return WorkflowOutcome.fail("INVALID_TARGET", "task group cannot be substituted")
         action, body = "plan_absolute_cartesian", self._wire(target)
-        self.retreat_used_extension = False
         if retreat_obstacle is not None:
             action = "plan_retreat_after_release"
             body["obstacle"] = retreat_obstacle
             if retreat_extension:
                 body["retreat_extension"] = True
-            elif prefer_extended_retreat:
-                body["prefer_extended_retreat"] = True
-        plan = self._plan_result(action, body)
-        if not plan.succeeded:
-            return WorkflowOutcome.fail("PLANNING_FAILED", plan.message)
-        used_extension = bool(self._plan and self._plan.get("used_retreat_extension") is True)
-        execution = self.execute()
-        if not execution.succeeded:
-            return WorkflowOutcome.fail("EXECUTION_FAILED", execution.message)
-        if used_extension:
-            self.retreat_used_extension = True
-            return WorkflowOutcome.ok(
-                "Checked Cartesian leg completed", planned_target=extend_released_retreat(target),
-            )
-        return WorkflowOutcome.ok("Checked Cartesian leg completed")
+        for attempt in range(2):
+            plan = self._plan_result(action, body)
+            if not plan.succeeded:
+                return WorkflowOutcome.fail("PLANNING_FAILED", plan.message)
+            execution = self.execute()
+            if execution.succeeded:
+                return WorkflowOutcome.ok("Checked Cartesian leg completed")
+            if (
+                attempt or retreat_obstacle is None or retreat_extension
+                or not self._transit_start_changed or not self.current()
+            ):
+                return WorkflowOutcome.fail("EXECUTION_FAILED", execution.message)
+        raise AssertionError("Withdrawal retry budget exhausted")
 
     def check_grasp_path(
         self, pregrasp: PoseStamped, grasp: PoseStamped, group: str
@@ -357,7 +460,7 @@ class WorkflowGateway(TaskManipulationGateway):
     def prepare_pick_transit(
         self, planner: PlacementPreviewSpec, path: PlacementPath,
     ) -> WorkflowOutcome:
-        self._plan = None
+        self.clear_planned_path()
         self._prechecked_transit = None
         if not self.current():
             return WorkflowOutcome.fail("CANCELLED", "Task retired before planning")
@@ -396,6 +499,8 @@ class WorkflowGateway(TaskManipulationGateway):
         if group != self.context.group_id:
             return CommandResult(CommandStatus.REJECTED, "task group cannot be substituted")
         result = self.command("set_gripper_position", value=value)
+        if result.get("code") in {"release_scene_changed", "release_start_changed"}:
+            raise ReleaseAdmissionChanged(result["message"])
         return CommandResult(
             CommandStatus.SUCCEEDED if result["status"] == "completed" else CommandStatus.REJECTED
         )
@@ -422,6 +527,7 @@ class WorkflowGateway(TaskManipulationGateway):
 
     def clear_planned_path(self) -> None:
         self._plan = None
+        self._joint_plan_request = None
 
 
 class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
@@ -437,18 +543,18 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         super().__init__(**kwargs)
         self._preview_grasps: OrderedDict[PreviewGraspKey, GraspSeed] = OrderedDict()
         self._preview_grasps_lock = Lock()
-        self._verified_apple_grasps: dict[str, deque[VerifiedAppleGrasp]] = {}
-        self._preview_geometry: OrderedDict[tuple[str, int], Future[ApplePreviewGeometry]] = (
+        self._verified_shell_grasps: dict[str, deque[VerifiedShellGrasp]] = {}
+        self._preview_geometry: OrderedDict[tuple[str, int], Future[PickupPreviewGeometry]] = (
             OrderedDict()
         )
 
     @rpc
     def prepare_pickup_preview_geometry(self, object_id: str, observation_revision: int) -> None:
-        self._apple_preview_geometry(object_id, observation_revision)
+        self._pickup_preview_geometry(object_id, observation_revision)
 
-    def _apple_preview_geometry(
+    def _pickup_preview_geometry(
         self, object_id: str, observation_revision: int,
-    ) -> ApplePreviewGeometry:
+    ) -> PickupPreviewGeometry:
         key = object_id, observation_revision
         with self._preview_grasps_lock:
             future = self._preview_geometry.get(key)
@@ -463,10 +569,9 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             started = time.monotonic()
             try:
                 cloud, scene = self._observed_geometry(*key)
-                shell = fit_apple_shell(cloud, self.config.support_plane_z_m)
-                center = (shell[0] if shell is not None
-                          else apple_closing_center(cloud, self.config.support_plane_z_m))
-                future.set_result(ApplePreviewGeometry(cloud, scene, shell, center))
+                shell = fit_round_shell(cloud, self.config.support_plane_z_m)
+                center = shell[0] if shell is not None else None
+                future.set_result(PickupPreviewGeometry(cloud, scene, shell, center))
                 logger.info(
                     "OpenYAM Preview geometry prepared", object_id=object_id,
                     observation_revision=observation_revision, elapsed_s=time.monotonic() - started,
@@ -512,7 +617,7 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
 
     def _preferred_grasp_batch(
         self, object_id: str, planning_group: str | None, cloud: PointCloud2, scene: PointCloud2,
-        failed_grasps: list[np.ndarray], *, apple_shell: AppleShell | None = None,
+        failed_grasps: list[np.ndarray], *, round_shell: RoundShell | None = None,
     ) -> ProposalBatch | None:
         intent = getattr(self, "_accepted_intent", None)
         if intent is None or object_id != intent.object_id or planning_group != intent.group_id:
@@ -529,26 +634,26 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                 preview, "preview", cloud, scene, failed_grasps,
             ):
                 return preferred
-        if apple_shell is None or failed_grasps or self._minimum_observation_ts:
+        if round_shell is None or failed_grasps or self._minimum_observation_ts:
             return None
-        for seed in self._verified_apple_seeds(intent.group_id, apple_shell, cloud):
-            if preferred := self._check_grasp_seed(seed, "verified_apple", cloud, scene, failed_grasps):
+        for seed in self._verified_shell_seeds(intent.group_id, round_shell, cloud):
+            if preferred := self._check_grasp_seed(seed, "verified_shell", cloud, scene, failed_grasps):
                 return preferred
         return None
 
-    def _remember_verified_apple_grasp(
-        self, group: str, shell: AppleShell, target: PoseStamped, standoff: float,
+    def _remember_verified_shell_grasp(
+        self, group: str, shell: RoundShell, target: PoseStamped, standoff: float,
     ) -> None:
         center = shell[0]
-        history = self._verified_apple_grasps.setdefault(group, deque(maxlen=4))
-        history.append(VerifiedAppleGrasp(
+        history = self._verified_shell_grasps.setdefault(group, deque(maxlen=4))
+        history.append(VerifiedShellGrasp(
             (float(center[0]), float(center[1]), float(center[2])), target, standoff,
         ))
 
-    def _verified_apple_seeds(
-        self, group: str, shell: AppleShell, cloud: PointCloud2,
+    def _verified_shell_seeds(
+        self, group: str, shell: RoundShell, cloud: PointCloud2,
     ) -> Iterator[GraspSeed]:
-        history = self._verified_apple_grasps.get(group, ())
+        history = self._verified_shell_grasps.get(group, ())
         center = shell[0]
         for previous in sorted(reversed(history), key=lambda sample: math.dist(sample.center, center)):
             position = previous.pose.position.to_numpy() + center - previous.center
@@ -556,9 +661,9 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                 ts=cloud.ts, frame_id=cloud.frame_id, position=position.tolist(),
                 orientation=previous.pose.orientation,
             )
-            if self._grasp_quality.fitted_apple_contact(pose_matrix(pose), shell, previous.standoff):
+            if self._grasp_quality.fitted_shell_contact(pose_matrix(pose), shell, previous.standoff):
                 yield GraspSeed(
-                    pose, previous.standoff, self._grasp_quality.fitted_apple_score(shell),
+                    pose, previous.standoff, self._grasp_quality.fitted_shell_score(shell),
                     historical_fallback=True,
                 )
 
@@ -614,12 +719,28 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         intent = getattr(self, "_accepted_intent", None)
         if intent is None:
             return None
-        # A pickup-only request has no destination against which to check a
-        # shorter loaded continuation.
-        lift_distance = self.config.lift_distance_m
-        if not intent.attempt_id:
-            lift_distance = min(PLACEMENT_LIFT_M, lift_distance)
-        return self._check_pickup_route(intent, pregrasp, grasp, group, lift_distance)
+        return self._check_pickup_lift_candidates(
+            intent, pregrasp, grasp, group, self.config.lift_distance_m,
+        )
+
+    def _placement_lift_distances(self, maximum: float) -> tuple[float, ...]:
+        preferred = min(PLACEMENT_LIFT_M, maximum)
+        fallback = min(PLACEMENT_FALLBACK_LIFT_M, maximum)
+        return (preferred, fallback) if fallback < preferred else (preferred,)
+
+    def _check_pickup_lift_candidates(
+        self, intent: AcceptedIntent, pregrasp: PoseStamped | None, grasp: PoseStamped,
+        group: str, maximum: float,
+    ) -> WorkflowOutcome | None:
+        lifts = (maximum,) if intent.attempt_id else self._placement_lift_distances(maximum)
+        result = self._check_pickup_route(intent, pregrasp, grasp, group, lifts[0])
+        if (
+            len(lifts) == 2 and result is not None and not result.success
+            and result.metadata.get("completed_pick_legs", -1) >= 2
+            and self._task_current() and not getattr(self._manipulation, "effect_uncertain", False)
+        ):
+            return self._check_pickup_route(intent, pregrasp, grasp, group, lifts[1])
+        return result
 
     def _pickup_path(
         self, object_id: str, box_size: tuple[float, float, float], source: Any,
@@ -709,7 +830,7 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             and getattr(self._manipulation, "pickup_transit_prechecked", False)
         ):
             return None
-        return self._check_pickup_route(
+        return self._check_pickup_lift_candidates(
             intent, None, grasp, group, self._pickup_lift_distance_m(),
         )
 
@@ -828,6 +949,71 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         return type(raw)(raw.header, recovered)
 
     @rpc
+    def preview_displacement(
+        self, object_id: str, observation_revision: int, group: str, source: Any,
+        displacement: HorizontalDisplacement, box_size: tuple[float, float, float],
+        label: str = "",
+    ) -> dict[str, Any]:
+        """Resolve a distance request with live scene checks and the staged planner."""
+        source_pose = rigid_matrix(source)
+        checked: set[Matrix] = set()
+        failure: PreviewCandidatesExhausted | None = None
+
+        def pickup_batches() -> Iterator[ProposalBatch]:
+            geometry = self._pickup_preview_geometry(object_id, observation_revision)
+            yield from self._proposal_batches(
+                geometry.cloud, geometry.scene, may_repropose=lambda: True,
+                closing_center=geometry.center, round_shell=geometry.shell,
+            )
+
+        proposals = replayable_proposal_batches(pickup_batches())
+
+        def search(destinations: list[PlacementDestination]) -> dict[str, Any] | None:
+            nonlocal failure
+            for _, peers in groupby(destinations, key=lambda candidate: candidate.geometry_rank):
+                best: dict[str, Any] | None = None
+                best_rank = (math.inf, math.inf)
+                for candidate in peers:
+                    if candidate.pose in checked:
+                        continue
+                    checked.add(candidate.pose)
+                    try:
+                        plan = self._preview_staged_placement(
+                            object_id, observation_revision, group, source_pose,
+                            candidate.pose, box_size, label=label, proposals=proposals,
+                        )
+                    except PreviewCandidatesExhausted as error:
+                        if failure is None or error.args[1] > failure.args[1]:
+                            failure = error
+                        if error.pickup_blocked:
+                            # All bearings share the same approach and grasp plans.
+                            return None
+                        continue
+                    rank = (-plan.get("withdrawal_joint_margin_rad", 0.0), plan["duration"])
+                    if rank < best_rank:
+                        best_rank = rank
+                        best = {**plan, "destination": candidate.pose}
+                if best is not None:
+                    return best
+            return None
+
+        destinations, blockage = self._scene.displacement_destinations(
+            source_pose, box_size, displacement, PLACEMENT_TARGET_CLEARANCE_M,
+        )
+        if plan := search(destinations):
+            return {"status": "previewed", **plan}
+        reason = blockage or (str(failure) if failure is not None else "No checked displacement route found")
+        if failure is not None and failure.pickup_blocked:
+            return {"status": "rejected", "reason": reason, "closest_feasible": None}
+        alternatives, _ = self._scene.displacement_destinations(
+            source_pose, box_size, displacement, PLACEMENT_TARGET_CLEARANCE_M, review=True,
+        )
+        closest = search(alternatives)
+        if blockage and failure is not None and failure.pickup_blocked:
+            reason = f"{blockage}. Pickup also blocked: {failure}"
+        return {"status": "rejected", "reason": reason, "closest_feasible": closest}
+
+    @rpc
     def preview_staged_placement(
         self,
         object_id: str,
@@ -838,6 +1024,20 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         box_size: tuple[float, float, float],
         held: HeldObject | None = None,
         label: str = "",
+    ) -> dict[str, Any]:
+        if destination is not None and (reason := self._scene.placement_area_error(
+            rigid_matrix(destination), box_size, label, PLACEMENT_TARGET_CLEARANCE_M,
+            require_empty=True,
+        )):
+            raise ValueError(reason)
+        return self._preview_staged_placement(
+            object_id, observation_revision, group, source, destination, box_size, held, label,
+        )
+
+    def _preview_staged_placement(
+        self, object_id: str, observation_revision: int, group: str, source: Any,
+        destination: Any, box_size: tuple[float, float, float], held: HeldObject | None = None,
+        label: str = "", *, proposals: Callable[[], Iterator[ProposalBatch]] | None = None,
     ) -> dict[str, Any]:
         if held is not None:
             if destination is None:
@@ -853,14 +1053,10 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             result = dict(self._placement_preview.ar_preview_placement(group, [path]))
             result.pop("_candidate_index", None)
             return result
-        apple_shell = center = None
-        if label.casefold() == "apple":
-            geometry = self._apple_preview_geometry(object_id, observation_revision)
-            cloud, scene, apple_shell, center = (
-                geometry.cloud, geometry.scene, geometry.shell, geometry.center,
-            )
-        else:
-            cloud, scene = self._observed_geometry(object_id, observation_revision)
+        geometry = self._pickup_preview_geometry(object_id, observation_revision)
+        cloud, scene, round_shell, center = (
+            geometry.cloud, geometry.scene, geometry.shell, geometry.center,
+        )
         source = np.asarray(rigid_matrix(source))
         destination_key = None if destination is None else rigid_matrix(destination)
         destination = None if destination_key is None else np.asarray(destination_key)
@@ -869,9 +1065,9 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         )
         exhausted = ""
         deepest_failure = -1
-        batches = self._proposal_batches(
+        batches = proposals() if proposals is not None else self._proposal_batches(
             cloud, scene, may_repropose=lambda: bool(exhausted), closing_center=center,
-            apple_shell=apple_shell,
+            round_shell=round_shell,
         )
         for candidates, quality, options in batches:
             if candidates.header.frame_id != self.config.planning_frame:
@@ -892,15 +1088,24 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             # Keep normal options lazy. Only the short IK misses are tried with
             # the configured search budget if no fast candidate succeeds.
             deferred = []
+            lifts = (
+                (self.config.lift_distance_m,)
+                if destination is None else self._placement_lift_distances(self.config.lift_distance_m)
+            )
             fast_options = (
                 (rank, grasp, distance, self._pickup_path(
                     object_id, box_size, source, destination, self._offset_pose(grasp, distance), grasp,
+                    lift_distance_m=lift_distance,
                 ), True)
                 for rank, _, grasp, distance, _ in options
-                if apple_shell is None or self._grasp_quality.apple_bite(pose_matrix(grasp), apple_shell)[0]
+                if round_shell is None or self._grasp_quality.shell_bite(pose_matrix(grasp), round_shell)[0]
+                for lift_distance in lifts
             )
             full_options = ((*option, False) for option in deferred)
+            blocked_pickup: PoseStamped | None = None
             for rank, grasp, distance, path, fast in chain(fast_options, full_options):
+                if grasp is blocked_pickup:
+                    continue
                 try:
                     result = dict(self._placement_preview.ar_preview_placement(
                         group, [path], fast_pregrasp=fast,
@@ -923,6 +1128,8 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                         deferred.append((rank, grasp, distance, path))
                         continue
                     reason, completed_legs = error.args
+                    if completed_legs < 2:
+                        blocked_pickup = grasp
                     if not exhausted or completed_legs > deepest_failure:
                         deepest_failure = completed_legs
                         exhausted = reason
@@ -942,7 +1149,7 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                     )
                 return result
             exhausted = exhausted or "No grasp candidate was reachable"
-        raise ValueError(exhausted or "No grasp candidate was reachable")
+        raise PreviewCandidatesExhausted(exhausted or "No grasp candidate was reachable", deepest_failure)
 
     # Native skill introspection looks up effective attributes. These overrides
     # deliberately carry no @skill marker; only the immutable-ID facade is public.
@@ -981,8 +1188,14 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                 self._accepted_intent.task_id, self._held_context
             )
         try:
-            if closing and self._accepted_intent.label.casefold() == "apple":
-                return self._settle_apple_closure(planning_group, arrival_tolerance, baseline)
+            if closing:
+                contact = self._grasp_quality.contact_opening_fraction(
+                    self._last_grasp_quality.get("attained_contact", {}),
+                )
+                if contact is not None:
+                    return self._settle_measured_closure(
+                        planning_group, arrival_tolerance, baseline, contact,
+                    )
             return self._settle_acquired_gripper(position, planning_group, arrival_tolerance, baseline)
         except Exception:
             if closing and measured is not None:
@@ -994,22 +1207,22 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                 self._record_uncertain()
             raise
 
-    def _settle_apple_closure(
+    def _settle_measured_closure(
         self, group: str, arrival_tolerance: float | None,
-        baseline: tuple[float, float | None] | None,
+        baseline: tuple[float, float | None] | None, contact_fraction: float,
     ) -> GripperSettle:
         """Reduce travel into first pad contact before applying the normal closing clamp."""
         config = self.config.grasp_verification
         closed = config.closed_position
         travel = config.open_position - closed
-        precontact = closed + APPLE_PRECONTACT_OPENING * travel
-        contact = closed + APPLE_CONTACT_OPENING * travel
-        tolerance = APPLE_CLOSURE_STEP_TOLERANCE * travel
+        precontact = closed + min(1.0, contact_fraction + 0.15) * travel
+        contact = closed + max(0.0, contact_fraction - 0.10) * travel
+        tolerance = CLOSURE_STEP_TOLERANCE * travel
         elapsed = 0.0
         contact_obstructed = False
-        for target in (precontact, contact, closed):
+        for target in (precontact, contact, closed) if contact > closed else (precontact, closed):
             if not self._task_current():
-                raise RuntimeError("Task retired during apple closure")
+                raise RuntimeError("Task retired during measured closure")
             timestamp, opening = baseline if baseline is not None else (float("nan"), None)
             if opening is None or not math.isfinite(opening) or not (
                 -0.1 <= time.time() - timestamp <= self.config.max_joint_state_age_s
@@ -1032,23 +1245,23 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             reading = result.position
             if reading is None or not result.settled:
                 return replace(result, settled=False, elapsed=elapsed)
-            # First arrive above the observed apple contact band. At the
-            # second stage, progress into that band can stop on the fruit.
+            # First arrive above the measured contact band. At the
+            # second stage, progress into that band can stop at pad contact.
             upper = (
                 target + tolerance
                 if target == precontact
-                else closed + APPLE_CONTACT_OBSTRUCTION_LIMIT * travel
+                else closed + min(1.0, contact_fraction + 0.05) * travel
             )
             if not target - tolerance <= reading <= upper:
-                logger.info("OpenYAM apple closure stage blocked", target=target, readback=reading)
+                logger.info("OpenYAM measured closure stage blocked", target=target, readback=reading)
                 return replace(result, settled=False, elapsed=elapsed)
-            logger.info("OpenYAM apple closure stage reached", target=target, readback=reading)
+            logger.info("OpenYAM measured closure stage reached", target=target, readback=reading)
             if target == contact:
                 contact_obstructed = reading > contact + tolerance
             baseline = self._hold_feedback(group)
             if baseline is not None and baseline[1] is not None and abs(baseline[1] - reading) > tolerance:
                 return GripperSettle(False, baseline[1], result.moved, elapsed)
-        raise AssertionError("Apple closure must include the final clamp")
+        raise AssertionError("Measured closure must include the final clamp")
 
     def _settle_acquired_gripper(
         self, position: float, group: str, arrival_tolerance: float | None,
@@ -1096,8 +1309,8 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                             stable_samples = 1
                         last = reading
                         arrived = abs(reading - reference) <= tolerance
-                        # The precontact waypoint is above the calibrated apple
-                        # contact band. Once reached while closing, continue
+                        # The precontact waypoint is above the measured contact
+                        # band. Once reached while closing, continue
                         # toward contact without a separate dwell at precontact.
                         continuing = (
                             continue_on_arrival and arrived
@@ -1276,18 +1489,20 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             return WorkflowOutcome.fail("GRASP_RECOVERY_FAILED", "Fresh release pose is unavailable")
         if not self._at_source_support(reached, contact):
             return WorkflowOutcome.fail("GRASP_RECOVERY_FAILED", "Arm did not reach source support")
-        if failure := self._open_gripper(group, "at the original supported contact"):
-            return failure
         obstacle = released_box(
             held.object_id, held.box_size, self.config.planning_frame,
             pose_matrix(reached) @ np.asarray(held.tcp_from_object),
         )
-        self._manipulation.command("release_payload", obstacle=obstacle, scoped_finger_retreat=True)
+        checked = self._check_supported_release(obstacle, reached, pregrasp)
+        if isinstance(checked, WorkflowOutcome):
+            return checked
+        if failure := self._release_supported(group, checked):
+            return failure
         self._holding_object = False
         self._held_context = None
         self._task_presentation.ar_record_held_object(self._accepted_intent.task_id, None)
         failure = self._retreat_after_release(
-            reached, pregrasp, group, obstacle.name,
+            reached, checked.retreat, group, obstacle.name,
         ) or self._clear_view_for_pickup_retry(from_lift=True)
         if failure is None:
             self._manipulation.command("clear_retreat_obstacle", name=obstacle.name)
@@ -1535,8 +1750,14 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             "OpenYAM pickup retry reposition", task_id=intent.task_id, distance_m=shift,
             success=failure is None, reason=failure.message if failure else None,
         )
-        if failure is None:
+        if failure is None or (
+            failure.error_code == "PLANNING_FAILED" and not self._manipulation.effect_uncertain
+            and self._task_current()
+        ):
+            # A rejected plan leaves the arm at its attained clearance.
+            # The next scan still has to verify a fresh, unique observation.
             self._minimum_observation_ts = time.time()
+            return None
         return failure
 
     def _clear_view_for_pickup_retry(self, *, from_lift: bool = False) -> WorkflowOutcome | None:
@@ -1568,12 +1789,12 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         )
         return None
 
-    def _place_observed_apple(
+    def _place_observed_payload(
         self, target: PoseStamped, observation_pose: PoseStamped, group: str,
     ) -> tuple[PoseStamped, WorkflowOutcome | None]:
-        """Use a synchronized apple observation above the release support."""
+        """Use a synchronized payload observation above the release support."""
         held = self._held_context
-        if held is None or held.label.casefold() != "apple":
+        if held is None:
             return target, self._servo(observation_pose, target, group)
         reached = self._fresh_group_pose(group)
         if reached is None:
@@ -1588,8 +1809,8 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         world_from_tcp = pose_matrix(reached)
         attachment = np.asarray(held.tcp_from_object).copy()
         expected = (world_from_tcp @ attachment)[:3, 3]
-        observed = self._scene.observe_carried_apple(
-            tuple(expected.tolist()), float(np.median(held.box_size)),
+        observed = self._scene.observe_carried_object(
+            held.object_id, (world_from_tcp @ attachment).tolist(), held.box_size,
         )
         if observed is None:
             return target, self._servo(reached, target, group)
@@ -1609,7 +1830,7 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         xy = (pose_matrix(target)[:3, :3] @ local_offset)[:2]
         xy *= min(1.0, 0.020 / max(float(np.linalg.norm(xy)), 1e-9))
         logger.info(
-            "OpenYAM carried apple placement correction", group=group,
+            "OpenYAM carried object placement correction", group=group,
             attachment_xy_error_m=delta.tolist(), placement_xy_correction_m=(-xy).tolist(),
         )
         corrected = PoseStamped(
@@ -1618,7 +1839,7 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         )
         failure = self._servo(reached, corrected, group)
         if failure is not None and failure.error_code == "PLANNING_FAILED":
-            logger.info("OpenYAM carried apple correction rejected before motion", group=group)
+            logger.info("OpenYAM carried object correction rejected before motion", group=group)
             return target, self._servo(reached, target, group)
         return corrected, failure
 
@@ -1626,7 +1847,10 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         if not self._task_current():
             return WorkflowOutcome.fail("CANCELLED", "Reset recovery retired before gripper effect")
         cfg = self.config.grasp_verification
-        settled = self._command_and_settle(cfg.open_position, group, arrival_tolerance=0.05)
+        try:
+            settled = self._command_and_settle(cfg.open_position, group, arrival_tolerance=0.05)
+        except ReleaseAdmissionChanged as error:
+            return WorkflowOutcome.fail("RELEASE_EXIT_BLOCKED", str(error))
         if settled.settled and settled.position is not None and RESET_OPEN_MIN <= settled.position <= 1:
             return None
         return WorkflowOutcome.fail("GRIPPER_OPEN_FAILED", "Gripper opening was not confirmed")
@@ -1659,9 +1883,20 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         """Release under a dedicated native reservation, then yield to WebXR Reset."""
         self._manipulation = WorkflowGateway(self._task_runtime, context, None)
         self._task_current = self._manipulation.current
+        goal = ResetGoal(held, bench, source)
+        self._operation = OpenYamOperation(
+            context.task_id, context.task_generation, goal, OperationStage.RECOVER,
+        )
         self._held_context = held
         self._accepted_intent = None
-        group = context.group_id
+        result, obstacle = self._recover_for_reset(context.group_id, goal)
+        self._operation.report(result)
+        return result, obstacle
+
+    def _recover_for_reset(
+        self, group: str, goal: ResetGoal,
+    ) -> tuple[WorkflowOutcome, str | None]:
+        held = goal.held
         opening = self._reset_jaw_evidence(group)
         if opening is None:
             return WorkflowOutcome.fail("RESET_BLOCKED", "Fresh stationary jaw feedback unavailable"), None
@@ -1670,14 +1905,55 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             if opening < RESET_OPEN_MIN:
                 if failure := self._open_for_reset(group):
                     return failure, None
-            if held is not None and self._manipulation.command("set_payload", payload=None).get(
-                "status"
-            ) != "completed":
-                return WorkflowOutcome.fail("RESET_BLOCKED", "Native payload clearance unconfirmed"), None
-            return WorkflowOutcome.ok("Gripper open and clear"), None
+            pending = self._manipulation.command("confirm_pending_release")
+            if pending.get("status") != "completed" and held is not None:
+                cleared = self._manipulation.command("set_payload", payload=None)
+                if cleared.get("status") != "completed":
+                    return WorkflowOutcome.fail(
+                        "RESET_BLOCKED", "Native payload clearance unconfirmed",
+                    ), None
+            if pending.get("status") == "completed":
+                self._operation.verified_effects.add("release")
+            obstacle = self._manipulation.read("released_contact")
+            if obstacle is not None:
+                failure = self._recover_released_contact(group, obstacle)
+                if failure is not None:
+                    if pending.get("status") == "completed":
+                        failure.metadata["released_at_support"] = True
+                    return failure, obstacle
+            return WorkflowOutcome.ok("Gripper open and clear"), obstacle
         if held is None:
             return WorkflowOutcome.fail("RESET_BLOCKED", "Partly open gripper has no payload geometry"), None
-        return self._set_down_for_reset(group, held, bench, source)
+        return self._set_down_for_reset(group, held, goal.support, goal.source)
+
+    def _recover_released_contact(self, group: str, obstacle: str) -> WorkflowOutcome | None:
+        if self._manipulation.read("full_scene_clear_at_feedback"):
+            return None
+        reached = self._fresh_group_pose(group)
+        if reached is None:
+            return WorkflowOutcome.fail("RESET_BLOCKED", "Fresh TCP pose unavailable")
+        offset = self.config.pregrasp_offset
+        target = self._offset_pose(reached, offset)
+        upward = PoseStamped(
+            frame_id=reached.frame_id, orientation=reached.orientation,
+            position=reached.position + Vector3(0, 0, offset),
+        )
+        candidates = [target]
+        if pose_error(target, upward)[0] > .005:
+            candidates.append(upward)
+        blocker = "No checked separation from the released object"
+        for candidate in candidates:
+            if not self._task_current():
+                return WorkflowOutcome.fail("CANCELLED", "Reset retired before withdrawal")
+            try:
+                checked = self._placement_preview.ar_check_release_exit(
+                    self._manipulation.context, obstacle, candidate, reached, home_only=True,
+                )
+            except (LookupError, RemoteError, RuntimeError, ValueError) as error:
+                blocker = str(error)
+                continue
+            return self._retreat_after_release(reached, checked, group, obstacle)
+        return WorkflowOutcome.fail("RELEASE_EXIT_BLOCKED", blocker)
 
     def _set_down_for_reset(
         self, group: str, held: HeldObject, bench: WorkspaceBoxConfig,
@@ -1706,15 +1982,31 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             [target.tolist() for target in targets], held.box_size,
             RELEASE_LATERAL_CORRECTION_THRESHOLD_M,
         )
-        for index in clear:
+        exit_blocker = None
+        route_blocker = None
+        support_blocker = None
+        height_misses = 0
+        for attempt, index in enumerate(clear):
             if not self._task_current():
                 break
             target = targets[index]
+            if attempt and not self._scene.clear_support_locations(
+                [target.tolist()], held.box_size, RELEASE_LATERAL_CORRECTION_THRESHOLD_M,
+            ):
+                if support_blocker is None:
+                    support_blocker = WorkflowOutcome.fail(
+                        "RESET_BLOCKED", "Alternate set-down support is no longer clear",
+                    )
+                continue
             place = matrix_pose(target @ np.linalg.inv(attachment), self.config.planning_frame)
             if failure := self._servo(
                 reached, place, group, position_tolerance_m=RELEASE_HEIGHT_TOLERANCE_M,
             ):
                 if failure.error_code == "PLANNING_FAILED":
+                    if route_blocker is None:
+                        route_blocker = WorkflowOutcome.fail(
+                            "RESET_BLOCKED", f"No checked route to clear set-down support. {failure.message}",
+                        )
                     continue
                 return failure, None
             attained, measured, failure = self._measure_release_pose(place, group, held)
@@ -1722,30 +2014,55 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                 return failure, None
             assert attained is not None and measured is not None
             bottom = measured[2, 3] - np.abs(measured[2, :3]) @ (np.asarray(held.box_size) / 2)
+            if not -RESET_SUPPORT_HEIGHT_M <= bottom - proxy_bottom <= RELEASE_HEIGHT_TOLERANCE_M:
+                exit_blocker = WorkflowOutcome.fail(
+                    "RESET_BLOCKED", "Set-down missed the checked support height",
+                )
+                height_misses += 1
+                if height_misses == PLACEMENT_STEP_ATTEMPTS:
+                    break
+                reached = attained
+                continue
             if (
                 np.linalg.norm(measured[:2, 3] - target[:2, 3])
                 > RELEASE_LATERAL_CORRECTION_THRESHOLD_M
-                or not -RESET_SUPPORT_HEIGHT_M <= bottom - proxy_bottom <= RELEASE_HEIGHT_TOLERANCE_M
+                or not release_within_checked_support(
+                    target, measured, held.box_size, RELEASE_LATERAL_CORRECTION_THRESHOLD_M,
+                )
             ):
-                return WorkflowOutcome.fail("RESET_BLOCKED", "Set-down missed the checked support"), None
-            if failure := self._release_at_placement(group):
-                return failure, None
+                exit_blocker = WorkflowOutcome.fail("RESET_BLOCKED", "Set-down missed the checked support")
+                reached = attained
+                continue
+            if reason := self._scene.placement_area_error(
+                rigid_matrix(measured), held.box_size, held.label, PLACEMENT_RELEASE_CLEARANCE_M,
+            ):
+                exit_blocker = WorkflowOutcome.fail("RESET_BLOCKED", reason)
+                reached = attained
+                continue
             placed = released_box(held.object_id, held.box_size, self.config.planning_frame, measured)
-            release = self._manipulation.command(
-                "release_payload", obstacle=placed, scoped_finger_retreat=True,
-            )
-            if release.get("status") != "completed":
-                return WorkflowOutcome.fail("RESET_BLOCKED", "Native payload release unconfirmed"), None
-            # The object is on the workbench. Keep its collision geometry until a fresh scan corroborates it.
             retreat = PoseStamped(
                 frame_id=attained.frame_id, orientation=attained.orientation,
                 position=attained.position + Vector3(0, 0, self.config.pregrasp_offset),
             )
-            if failure := self._retreat_after_release(attained, retreat, group, placed.name):
+            checked = self._check_supported_release(placed, attained, retreat, home_only=True)
+            if isinstance(checked, WorkflowOutcome):
+                if checked.error_code == "CANCELLED":
+                    return checked, None
+                exit_blocker = checked
+                reached = attained
+                continue
+            if failure := self._release_supported(group, checked):
+                return failure, None
+            self._operation.verified_effects.add("release")
+            if failure := self._retreat_after_release(attained, checked.retreat, group, placed.name):
                 failure.metadata["released_at_support"] = True
                 return failure, placed.name
             return WorkflowOutcome.ok("Object set down and gripper open"), placed.name
-        return WorkflowOutcome.fail("RESET_BLOCKED", "No reachable clear workbench support"), None
+        return (
+            route_blocker or support_blocker or exit_blocker
+            or WorkflowOutcome.fail("RESET_BLOCKED", "No reachable clear workbench support"),
+            None,
+        )
 
     @rpc
     def run_accepted_intent(
@@ -1755,8 +2072,23 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         self._held_context = held
         self._manipulation = WorkflowGateway(self._task_runtime, context, self._task_presentation)
         self._task_current = self._manipulation.current
+        operation = OpenYamOperation(
+            context.task_id, context.task_generation, intent, OperationStage.OBSERVE,
+        )
+        self._operation = operation
+        outcome, attachment = self._run_operation(intent, held)
+        operation.report(outcome)
+        return outcome, attachment
+
+    def _run_operation(
+        self, intent: AcceptedIntent, held: HeldObject | None,
+    ) -> tuple[WorkflowOutcome, HeldObject | None]:
         try:
+            if not intent.attempt_id and (failure := self._check_placement_support(intent)):
+                return failure, held
             if held is None:
+                self._operation.stage = OperationStage.PICKUP
+                pickup_started = time.time()
                 result = self._pick_accepted_source(intent)
                 if not result.success:
                     if self._holding_object:
@@ -1764,7 +2096,12 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                     return self._task_failure(result)
                 if self._held_context is not None:
                     self._held_context = replace(self._held_context, state="held")
+                    self._operation.verified_effects.add("attachment")
                     self._task_presentation.ar_record_held_object(intent.task_id, self._held_context)
+                    try:
+                        self._manipulation.command("retire_observed_source", after_ts=pickup_started)
+                    except (LookupError, RemoteError, RuntimeError, ValueError):
+                        logger.warning("Pickup source clearance could not be recorded", exc_info=True)
                 if intent.attempt_id and self._held_context is not None:
                     if failure := self._arm_idle_return("holding"):
                         return self._task_failure(failure)
@@ -1777,23 +2114,81 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             ):
                 return WorkflowOutcome.fail("STALE_ATTACHMENT", "Held attachment changed"), held
             else:
+                identity = self._manipulation.read("payload_identity")
+                if identity is None or tuple(identity) != (held.object_id, held.attachment_revision):
+                    return WorkflowOutcome.fail("STALE_ATTACHMENT", "Native attachment changed"), None
                 self._holding_object = True
-                self._attach_payload(intent.group_id)
             if self._held_context is None:
                 return self._task_failure(WorkflowOutcome.fail(
                     "NO_PAYLOAD", "Verified closure context unavailable"
                 ))
-            place, reached, measured_placement, failure = self._position_payload_for_release(intent)
+            if not self._task_current():
+                return self._task_failure(WorkflowOutcome.fail("CANCELLED", "Operation superseded"))
+            if held is None and (failure := self._check_placement_support(intent, after_pickup=True)):
+                if failure.error_code != "INVALID_PLACEMENT" or self._manipulation.effect_uncertain:
+                    return self._task_failure(failure)
+                if failure := self._recheck_support_from_clearance(intent, failure):
+                    return self._task_failure(failure)
+            self._operation.stage = OperationStage.CARRY
+            _, reached, measured_placement, failure = self._position_payload_for_release(intent)
             if failure is not None:
                 return self._task_failure(failure)
-            assert place is not None and reached is not None and measured_placement is not None
-            result = self._finish_placement(intent, place, reached, measured_placement)
+            assert reached is not None and measured_placement is not None
+            if not self._task_current():
+                return self._task_failure(WorkflowOutcome.fail("CANCELLED", "Operation superseded"))
+            self._operation.stage = OperationStage.RELEASE
+            result = self._finish_placement(intent, reached, measured_placement)
             return (result, None) if result.success else self._task_failure(result)
         except Exception:
             logging.getLogger(__name__).exception("OpenYAM task %s failed", intent.task_id)
             self._record_uncertain()
             failure = WorkflowOutcome.fail("TASK_FAILED", "Grasp or placement failed")
             return self._task_failure(failure)
+
+    def _check_placement_support(
+        self, intent: AcceptedIntent, *, after_pickup: bool = False,
+    ) -> WorkflowOutcome | None:
+        stage = "after_pickup" if after_pickup else "before_placement"
+        for attempt in range(1, PLACEMENT_STEP_ATTEMPTS + 1):
+            after_ts = 0.0
+            if after_pickup or attempt > 1:
+                after_ts = time.time()
+                time.sleep(PLACEMENT_SUPPORT_FRAME_WAIT_S)
+            if not self._task_current():
+                return WorkflowOutcome.fail("CANCELLED", "Operation superseded")
+            reason = self._scene.placement_area_error(
+                intent.native_destination, intent.box_size, intent.label, PLACEMENT_TARGET_CLEARANCE_M,
+                require_empty=True, after_ts=after_ts,
+            )
+            if reason is None:
+                return None
+            logger.info(
+                "OpenYAM placement support check blocked",
+                task_id=intent.task_id, stage=stage, attempt=attempt, reason=reason,
+            )
+        return WorkflowOutcome.fail("INVALID_PLACEMENT", reason)
+
+    def _recheck_support_from_clearance(
+        self, intent: AcceptedIntent, blocked: WorkflowOutcome,
+    ) -> WorkflowOutcome | None:
+        """Move at the attained lift height to expose the destination to the camera."""
+        if not self._task_current():
+            return WorkflowOutcome.fail("CANCELLED", "Operation superseded")
+        reached = self._fresh_group_pose(intent.group_id)
+        if reached is None:
+            return blocked
+        away = reached.position.to_numpy()[:2] - np.asarray(intent.native_destination)[:2, 3]
+        separation = float(np.linalg.norm(away))
+        if not math.isfinite(separation) or separation <= 0.001:
+            return blocked
+        shift = away * (PLACEMENT_SUPPORT_VIEW_SHIFT_M / separation)
+        target = PoseStamped(
+            frame_id=reached.frame_id, orientation=reached.orientation,
+            position=reached.position + Vector3(float(shift[0]), float(shift[1]), 0),
+        )
+        if failure := self._servo(reached, target, intent.group_id):
+            return failure
+        return self._check_placement_support(intent, after_pickup=True)
 
     def _arm_idle_return(self, phase: Literal["holding", "ready"]) -> WorkflowOutcome | None:
         try:
@@ -1807,33 +2202,47 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         return None
 
     def _finish_placement(
-        self, intent: AcceptedIntent, place: PoseStamped, reached: PoseStamped,
-        measured_placement: np.ndarray,
+        self, intent: AcceptedIntent, reached: PoseStamped, measured_placement: np.ndarray,
     ) -> WorkflowOutcome:
         group = intent.group_id
-        if failure := self._release_at_placement(group):
-            self._record_uncertain()
-            return failure
-        # Only acknowledged measured release clears the held proxy.
+        if not release_within_checked_support(
+            np.asarray(intent.native_destination), measured_placement,
+            intent.box_size, PLACEMENT_TARGET_CLEARANCE_M,
+        ):
+            return WorkflowOutcome.fail("INVALID_PLACEMENT", "Release moved outside the checked support")
+        if reason := self._scene.placement_area_error(
+            rigid_matrix(measured_placement), intent.box_size, intent.label, PLACEMENT_RELEASE_CLEARANCE_M,
+        ):
+            return WorkflowOutcome.fail("INVALID_PLACEMENT", reason)
         placed = released_box(
             intent.object_id, intent.box_size, self.config.planning_frame, measured_placement,
         )
-        release = self._manipulation.command(
-            "release_payload", obstacle=placed, scoped_finger_retreat=True,
+        checked = self._check_supported_release(
+            placed, reached, self._offset_pose(reached, self.config.pregrasp_offset),
         )
-        if release.get("status") != "completed":
-            self._record_uncertain()
-            return WorkflowOutcome.fail("RELEASE_FAILED", "Native payload release unconfirmed")
+        if isinstance(checked, WorkflowOutcome):
+            return checked
+        retreat = checked.retreat
+        released_after = time.time()
+        if failure := self._release_supported(group, checked):
+            if failure.error_code != "RELEASE_EXIT_BLOCKED" or failure.metadata.get("release_attempts") != 1:
+                self._record_uncertain()
+            return failure
         self._holding_object = False
         self._held_context = None
+        self._operation.verified_effects.add("release")
         logger.info("OpenYAM placement release verified", task_id=intent.task_id, group=group)
         try:
-            self._scene.retire_released_object(intent.object_id)
+            self._scene.record_released_object(
+                intent.object_id, tuple(measured_placement[:3, 3]), intent.box_size, time.time(),
+            )
             self._scene_presentation.ar_publish_observed_scene()
             self._task_presentation.ar_record_held_object(intent.task_id, None)
         except (LookupError, RemoteError, RuntimeError, ValueError):
             logger.warning("Could not publish acknowledged release", task_id=intent.task_id, exc_info=True)
-        retreat = self._offset_pose(place, self.config.pregrasp_offset)
+        if not self._task_current():
+            return WorkflowOutcome.fail("CANCELLED", "Operation superseded after verified release")
+        self._operation.stage = OperationStage.WITHDRAW
         destination = "Reset"
         try:
             state = self._manipulation.get_state().groups.get(group)
@@ -1844,6 +2253,7 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                 destination = "Ready"
                 failure = self._clear_after_release(reached, retreat, group, placed.name)
                 if failure is None:
+                    self._operation.stage = OperationStage.RETURN
                     failure = self._move_to_ready(group, ready)
                 if failure is None:
                     failure = self._arm_idle_return("ready")
@@ -1851,6 +2261,24 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             failure = WorkflowOutcome.fail(
                 "EXECUTION_FAILED" if self._task_current() else "CANCELLED", str(error),
             )
+        if failure is None:
+            self._operation.stage = OperationStage.VERIFY
+            self._operation.verified_effects.add("arm_recovery")
+        verified = False
+        if not self._manipulation.effect_uncertain and self._task_current():
+            try:
+                verified = self._scene.verify_resting_placement(
+                    intent.object_id, intent.label, intent.native_destination, intent.box_size, released_after,
+                )
+            except (LookupError, RemoteError, RuntimeError, ValueError) as error:
+                logger.info("OpenYAM resting placement unverified", task_id=intent.task_id, reason=str(error))
+        verified = bool(verified and self._task_current())
+        if verified:
+            self._operation.verified_effects.add("placement")
+            try:
+                self._scene_presentation.ar_publish_observed_scene()
+            except (LookupError, RemoteError, RuntimeError, ValueError):
+                logger.warning("Could not publish verified placement", task_id=intent.task_id, exc_info=True)
         if failure is not None:
             failure.metadata["placement_released"] = True
             if failure.error_code != "CANCELLED":
@@ -1860,16 +2288,19 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                 )
                 failure.error_code = f"{destination.upper()}_FAILED"
                 failure.metadata[f"{destination.lower()}_reason"] = failure.message
-                failure.message = f"Object placed. {destination} incomplete."
+                release_status = "Object placed" if verified else "Object released"
+                failure.message = f"{release_status}. {destination} incomplete."
             return failure
         if destination == "Ready":
             logger.info("OpenYAM Ready settled", task_id=intent.task_id, group=group)
             return WorkflowOutcome.ok(
-                "Object placed. Arm ready.", task_id=intent.task_id,
+                "Object placed. Arm ready." if verified else "Object released. Arm ready.",
+                task_id=intent.task_id,
                 placement_released=True, rest_phase="ready",
             )
         return WorkflowOutcome.ok(
-            "Object placed. Arm reset.", task_id=intent.task_id, placement_released=True,
+            "Object placed. Arm reset." if verified else "Object released. Arm reset.",
+            task_id=intent.task_id, placement_released=True,
         )
 
     def _move_to_ready(self, group: str, target: JointState) -> WorkflowOutcome | None:
@@ -1898,7 +2329,7 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         assert held is not None
         place = matrix_pose(held.placement_tcp(intent), self.config.planning_frame)
         preplace = self._offset_pose(place, self.config.pregrasp_offset)
-        observation = self._apple_observation_pose(place) if held.label.casefold() == "apple" else None
+        observation = self._payload_observation_pose(place)
         start, failure = self._move_to_preplace(preplace, group, observation=observation)
         if failure is not None:
             return None, None, None, failure
@@ -1907,18 +2338,15 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             held = self._held_context
             assert held is not None
             place = matrix_pose(held.placement_tcp(intent), self.config.planning_frame)
-            if held.label.casefold() == "apple":
-                # Observe the payload before it can contact the destination.
-                observation_pose = self._apple_observation_pose(place)
-                failure = None if at_observation else self._servo(
-                    start, observation_pose, group,
-                    position_tolerance_m=RELEASE_HEIGHT_TOLERANCE_M,
-                )
-                if failure is None:
-                    place, failure = self._place_observed_apple(place, observation_pose, group)
-                elif failure.error_code == "PLANNING_FAILED":
-                    failure = self._servo(start, place, group)
-            else:
+            # Observe the payload before it can contact the destination.
+            observation_pose = self._payload_observation_pose(place)
+            failure = None if at_observation else self._servo(
+                start, observation_pose, group,
+                position_tolerance_m=RELEASE_HEIGHT_TOLERANCE_M,
+            )
+            if failure is None:
+                place, failure = self._place_observed_payload(place, observation_pose, group)
+            elif failure.error_code == "PLANNING_FAILED":
                 failure = self._servo(start, place, group)
             if failure is None:
                 assert self._held_context is not None
@@ -1946,7 +2374,7 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         raise AssertionError("Placement attempts must be positive")
 
     @staticmethod
-    def _apple_observation_pose(place: PoseStamped) -> PoseStamped:
+    def _payload_observation_pose(place: PoseStamped) -> PoseStamped:
         return PoseStamped(
             frame_id=place.frame_id, orientation=place.orientation,
             position=place.position + Vector3(0, 0, 0.020),
@@ -1981,6 +2409,29 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                 return goal, failure
             logger.info("OpenYAM retrying preplace", group=group, attempt=attempt, reason=failure.message)
         raise AssertionError("Preplace attempts must be positive")
+
+    def _check_supported_release(
+        self, obstacle: Obstacle, attained: PoseStamped, retreat: PoseStamped, *,
+        home_only: bool = False,
+    ) -> CheckedRelease | WorkflowOutcome:
+        try:
+            target = self._placement_preview.ar_check_release_exit(
+                self._manipulation.context, obstacle, retreat, attained,
+                home_only=home_only, prepare=True,
+            )
+        except (LookupError, RemoteError, RuntimeError, ValueError) as error:
+            if not self._task_current():
+                return WorkflowOutcome.fail("CANCELLED", "Operation superseded before release")
+            return WorkflowOutcome.fail("RELEASE_EXIT_BLOCKED", str(error))
+        return CheckedRelease(obstacle, target)
+
+    def _release_supported(self, group: str, checked: CheckedRelease) -> WorkflowOutcome | None:
+        if failure := self._release_at_placement(group):
+            return failure
+        receipt = self._manipulation.command("confirm_pending_release")
+        if receipt.get("status") != "completed" or receipt.get("obstacle") != checked.obstacle.name:
+            return WorkflowOutcome.fail("RELEASE_FAILED", "Native payload release unconfirmed")
+        return None
 
     def _release_at_placement(self, group: str) -> WorkflowOutcome | None:
         for attempt in range(1, PLACEMENT_STEP_ATTEMPTS + 1):
@@ -2034,7 +2485,11 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
                 residual[2] > RELEASE_HEIGHT_TOLERANCE_M
                 and float(np.linalg.norm(residual)) <= self.config.contact_position_tolerance_m
             )
-            if allow_correction and (nearby_release_error or high_release_pose):
+            lateral_support_miss = (
+                height <= RELEASE_HEIGHT_TOLERANCE_M
+                and PLACEMENT_TARGET_CLEARANCE_M < lateral <= self.config.contact_position_tolerance_m
+            )
+            if allow_correction and (nearby_release_error or high_release_pose or lateral_support_miss):
                 xy_offset = -residual[:2]
                 if lateral > RELEASE_MAX_XY_COMPENSATION_M:
                     xy_offset *= RELEASE_MAX_XY_COMPENSATION_M / lateral
@@ -2075,13 +2530,9 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
         self, reached: PoseStamped, target: PoseStamped, group: str, obstacle: str,
     ) -> WorkflowOutcome | None:
         """Hand back to the normal planner only after full-scene measured clearance."""
-        intent = getattr(self, "_accepted_intent", None)
-        prefer_extended = intent is not None and intent.label.casefold() == "apple"
         for extension in (False, True):
             goal = extend_released_retreat(target) if extension else target
-            options = {"retreat_extension": True} if extension else (
-                {"prefer_extended_retreat": True} if prefer_extended else {}
-            )
+            options = {"retreat_extension": True} if extension else {}
             if failure := self._servo(
                 reached, goal, group,
                 position_tolerance_m=self.config.transit_position_tolerance_m,
@@ -2097,7 +2548,7 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
             logger.info("OpenYAM retreat clearance", clear=clear, extension=extension)
             if clear:
                 return None
-            if not extension and not (prefer_extended and self._manipulation.retreat_used_extension):
+            if not extension:
                 attained = self._fresh_group_pose(group)
                 if attained is None:
                     return WorkflowOutcome.fail("RESET_FAILED", "Retreat feedback unavailable")
@@ -2111,6 +2562,9 @@ class TaskBoundPickAndPlaceModule(OpenYamPickAndPlaceModule):
     ) -> WorkflowOutcome | None:
         if failure := self._clear_after_release(reached, retreat, group, obstacle):
             return failure
+        operation = getattr(self, "_operation", None)
+        if operation is not None:
+            operation.stage = OperationStage.RETURN
         return self._return_home(group, settle_for_scan=True)
 
     def _clear_after_release(

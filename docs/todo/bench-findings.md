@@ -887,3 +887,264 @@ planner and 100 mm shifts. Median commanded motion through retreat was
 fixture runs also passed with a simulated peer. The fixture exercises browser
 drag, Preview and Execute with a cup. Fake-clock native tests exercise Ready
 and held-object expiry, manual takeover, Stop and thermal cooldown.
+
+### Physical ten-iteration apple batch on 9214dfb4
+
+Nine placements passed the 25 mm horizontal resting-error criterion. All ten
+dispatched motion. Iteration 01 exhausted grasp recovery and returned to Reset.
+The run-local source X minimum was widened to −135 mm to admit the measured
+starting apple. The live Ready preset remained disabled. Peak temperature was
+30 °C and shutdown followed fresh Reset and open-jaw feedback, with CAN disable
+commands recorded for every motor.
+
+[Batch summary](../../tests/recordings/run-id-20261201T174317Z-apple10-idle-return/summary.md)
+
+### Repeat ten-iteration apple batch
+
+Eight of ten placements passed. Iteration 02 missed the resting tolerance at
+29.4 mm and the correction found no reachable approach. Iteration 03 exhausted
+loaded-lift retries. Both returned to Reset with open jaws. The live Ready
+preset remained disabled. Peak temperature was 33 °C and CAN disable
+commands were recorded for all seven motors after the verified final Reset.
+
+[Batch summary](../../tests/recordings/run-id-20261201T175234Z-apple10-repeat/summary.md)
+
+### Controller cutover evidence
+
+The 20 cm recording reproduced a colliding start for ordinary Reset. The
+backend trace also showed the original retreat exceeding joint 4's safety
+margin. The offline release replay used the measured joints after the jaws
+opened and a box reconstructed from the measured release center and recorded
+source dimensions. The checked planner found a scoped withdrawal in 1.400 s
+and a whole-scene Reset route in 3.753 s. The original release proxy rotation
+was unavailable in the trace.
+
+```bash
+recording=tests/recordings/run-id-20261201T181503Z-apple10-20cm-live
+.venv-integration/bin/python tools/replay-openyam-release-exit.py \
+  --profile "$recording/profile.json" --backend-log "$(cat "$recording/backend-source.txt")" \
+  --output .cache/openyam-20cm-release-replay.json
+
+.venv-integration/bin/python tools/evaluate-openyam-ready.py \
+  --recording tests/recordings/run-id-20261201T150408Z-apple10-supported-reset \
+  --placements 02 03 04 05 --replay-count 10 \
+  --output .cache/openyam-architecture-baseline-replay.json
+```
+
+All ten archived 10 cm planning cases passed at 75% speed. The median
+commanded durations were 9.301 s through retreat, 2.718 s to Ready, and
+1.300 s from Ready to Reset. The recorded pickup relabeling regression
+retained identical grasp decisions for three labels. These were offline
+planner and perception checks.
+
+The current bench controller reported a non-resumable fault,
+`OpenYAM feedback failed: send buffer full after retries`. A passive CAN
+sample received no frames. The last motor report showed the arm away from
+Reset with motors enabled. Fresh RGB-D showed the apple on the workbench
+and only part of the arm in view. Current support and torque are unverified.
+The controller and recovery service were left running. No new powered
+placement or shutdown was dispatched. The camera and WebXR telemetry
+snapshots are in `.cache/plan-bench-preflight/`.
+
+The next pass added the agent's advisory displacement query against a selected
+instance. It ranks candidates by distance error, covered destination clearance,
+withdrawal joint-limit reserve, and total checked motion time. An alternative
+outside the requested distance or range is returned for review without
+admitting work. The ranked replay again passed all ten archived 10 cm planning
+cases. The median time through retreat remained 9.301 s. A repeated measured
+20 cm replay found the same 1.400 s withdrawal and 3.753 s Reset routes.
+
+A new read-only native telemetry connection confirmed the same non-resumable
+CAN fault. CAN counters remained stationary. A fresh camera view still showed
+the apple on the workbench with only part of the arm visible. The native
+runtime answered telemetry requests, while the launcher-hosted WebXR page did
+not answer on its original port. No arm command was sent in this check.
+
+Compact distance, bearing, and range batches now call the existing advisory
+MCP skill for the current observation revision and stage its checked
+destination through the normal WebXR controls. An optional speed checks the
+active workspace profile. A rejected request leaves any nearby alternative
+advisory. Release preparation now checks that the same scene, task ownership,
+and measured joint positions still support the selected exit before recording
+the pending release. Missing depth within an otherwise empty footprint keeps
+the release proxy.
+
+When the supervisor loses launcher status, it can attempt WebXR Reset through
+the last launcher-issued endpoint only after the handshake confirms the
+previously observed native runtime identity. Launcher shutdown still
+requires both the launcher and fresh supported Reset evidence. The latest
+read-only bench check again reported a non-resumable CAN fault.
+
+The checked release now retains its withdrawal trajectory. Native dispatch
+reuses it only for the same task, target, contact scope, planning scene, and
+exact measured start. A no-effect start rejection permits one fresh
+withdrawal plan. The native controller still checks whole-scene clearance
+from measured feedback after motion. Focused tests cover changed starts
+and scenes, retired generations, and the scoped fallback.
+
+The scene registry now records the measured footprint when placement or
+supported Reset confirms release. It retires the selectable instance until a
+fresh camera observation uniquely matches the footprint and dimensions. That
+scan atomically restores the instance ID with a new revision. Acquisition
+before the latest confirmed release cannot commit over the catalog. A covered
+empty footprint retires unmatched release evidence. Ambiguous detections
+retain separate identities. Native replacement of occupied collision geometry
+still needs pickup contact scoped to the selected instance.
+
+Read-only native telemetry again showed the same non-resumable CAN fault.
+CAN counters remained unchanged and no arm command was sent.
+
+Occupied release footprints now replace the temporary collision proxy with
+the fresh observed box at native scene commit. Covered empty footprints
+remove their proxy. The pickup planner allows contact between the selected
+observed box and the finger links while checking the remaining scene.
+The verified attachment represents only that source while held. A lift can
+retire the previous footprint after fresh depth confirms it is fully visible
+and empty. Recovery from interrupted pickup can use a scoped exit only if
+fresh open jaws and collision checks confirm that the selected finger contact
+is the only blocker.
+
+The recorded 10 cm paths failed at pregrasp under strict source-box collision
+checking because of the conservative finger sweep volumes. The scoped source replay
+passed 10/10 with a median 9.301 s through retreat. The separate bench
+telemetry probe still reports a non-resumable CAN fault.
+
+```bash
+.venv-integration/bin/python tools/evaluate-openyam-ready.py \
+  --recording tests/recordings/run-id-20261201T150408Z-apple10-supported-reset \
+  --placements 02 03 04 05 --replay-count 10 --observed-sources \
+  --output .cache/openyam-observed-source-replay-scoped.json
+```
+
+Release verification now also retains the checked return trajectory. The
+native joint planner can reuse it for the same task, target, speed, unloaded
+scene, and exact measured start. If the measured start changes after adoption,
+Ready gets one fresh plan. The 20 cm replay again found a 1.400 s withdrawal
+and a 3.753 s return to Reset. The combined application and AR Python suite
+passed 1,709 tests with the vendor's asyncio mode. Read-only telemetry still
+reported a non-resumable CAN feedback fault, with no change in CAN counters.
+
+Task-bound Ready and home now share the same single retry when native
+dispatch confirms that a checked joint start changed before any effect.
+A retired task cannot retry. Priority WebXR Reset still plans its canonical
+zero target within the new native recovery epoch, using its current speed
+request and fresh release and joint evidence. The gateway and supported
+Reset tests passed 183 cases. Read-only telemetry again reported the
+non-resumable CAN feedback fault. No arm command was sent.
+
+The WebXR integration gate exited successfully. It included 487 application
+tests, 1,258 AR tests, 319 launcher tests, four mock manipulation contract
+tests, Core and WebXR unit suites, seven launcher browser tests, and all
+18 WebXR browser tests, including the persistent Reset blocker case.
+
+Supported release during Reset now checks the return against the native
+limit-clamped zero target. Ordinary placement still checks the configured
+Ready or home preset. The supported Reset and native runtime tests passed
+137 cases, and AR strict typing passed. The bench telemetry still reported
+the non-resumable CAN feedback fault. No arm command was sent.
+
+Release preparation now checks the Reset return at the request's effective
+speed. The speed applies only to the recovery task reservation, and the
+native Reset planner still checks fresh feedback at its own dispatch.
+The application and native Reset suites passed 169 focused tests.
+
+The 20 cm replay now calls the same joint-limit-clamped target calculation
+as native Reset and records the speed and joint target in its output.
+At the profile's 0.75 speed scale it again planned 1.400 s of withdrawal
+and 3.753 s to Reset. The focused supported release and native runtime
+suite passed 138 tests. The live CAN counters stayed unchanged and
+read-only telemetry still reported the non-resumable feedback fault.
+
+Placement and arm recovery now remain independent after release. A fresh
+scene scan can verify a placement after a known return failure while the task
+still owns the operation. Uncertain motion or a retired task skips this scan.
+A failed return still stops the batch, and the receipt distinguishes a
+confirmed placement from release alone. The gateway and supported Reset
+suites passed 199 tests. Bench telemetry still reported the non-resumable
+CAN feedback fault.
+
+Priority Reset now reports the controller's exact protection reason and
+waits for protection to clear before retrying the same request. The native
+task runtime passed 33 tests, including a fault that ignored changed scene
+evidence until protection cleared. The live controller still reported
+`OpenYAM feedback failed: send buffer full after retries` as non-resumable.
+
+Each distance query now shares one lazily generated pickup proposal sequence
+across checked destinations, including advisory alternatives. Every
+destination still gets its own motion checks. Fallback proposals stay lazy.
+The placement-query, workflow gateway, and intent suites passed 205 tests.
+
+The combined application and AR Python suite passed 1,736 tests and the
+batch runner passed 27 tests. The 10 cm planning replay with observed-source
+collision proxies again passed all ten cases. Read-only telemetry showed
+a stopped arm and stale observations under the non-resumable CAN feedback
+fault. The SocketCAN transmit queue was empty when inspected, with no change
+in packet counts. The current arm position and torque state remain unverified.
+
+The latest mock manipulation contract and combined Python suite passed
+with the native jaw dispatch fence and prepared-release joint and scene
+checks. Read-only telemetry showed advancing WebSocket measurement timestamps
+over identical joint values while CAN packet counts remained fixed. The
+controller still reported its non-resumable feedback fault. The timestamps
+do not establish fresh physical feedback or a supported arm state.
+
+The installed dimOS coordinator constructs each aggregate joint state with
+the tick's wall-clock time in `dimos/control/tick_loop.py` and republishes
+that timestamp. AR preserves the incoming timestamp. This explains how the
+live WebSocket clock can advance while CAN counters and joint values are
+unchanged. The integration now withholds the measurement timestamp for a
+non-resumable controller fault and rejects that feedback for motion. The
+dependency's timestamp semantics remain an upstream issue.
+
+The updated evidence reporter read copies of both saved physical batches.
+Recounting the final try of each slot with the current success criteria
+gave 4/10 at 10 cm with a median Execute-to-terminal time of 22.128 s for
+successful slots. At 20 cm, the result was 0/10 after one physical attempt
+and nine unstarted slots. The 20 cm batch stopped because the withdrawal
+start was in collision. These are historical physical baselines. The
+10/10 planning replay is a separate offline result.
+
+The 20 cm replay now accepts a world-frame obstacle through
+`--obstacle-box X Y Z DX DY DZ`. An added box at
+`0.055 -0.495 0.125 0.05 0.05 0.015` metres caused Cartesian collision
+post-validation to reject the release before jaw opening. The same
+recorded joints without that added box produced the 1.400 s withdrawal
+and 3.753 s return. This is a changed-constraint planning replay.
+
+The next physical 10 cm apple batch finished at 0/10 with two motion-bearing
+attempts. A preview-selected grasp failed the live insertion collision check.
+The second attempt completed pickup and lift, then stopped on destination
+support evidence. Reset set down the apple near X = −171 mm. All remaining
+previews exhausted their retry budget on support evidence. The arm reached
+settled Reset with open jaws, and the passive observer recorded all seven
+motor-disable commands. The run is `run-id-20261201T203831Z-apple10-metric`.
+
+The next physical run, `run-id-20261201T204920Z-apple10-metric`, extended the
+run-local X minimum to −220 mm and used the directly calibrated optical pose.
+All ten requests were rejected before motion. Audit of the scan evidence
+found eligible footprints in seven of the first nine captures. The full
+route still failed to establish a clear grasp and destination. The recorded
+optical transform matched the calibration export. Reset and open jaws were
+confirmed before shutdown, with all seven motor-disable commands observed.
+
+The physical run `run-id-20261201T210146Z-apple10-metric` reached motion
+in three attempts. Two attempts reached contact, then exhausted retries
+after the checked bite was too shallow or unbalanced. The fourth slot
+lifted the apple and missed a positioning target by 15.7 mm. A set-down
+height miss blocked the initial Reset. A second WebXR Reset recovered
+in the same native session. Fresh Reset and open jaws preceded launcher
+shutdown, and all seven motor-disable commands were observed. The batch
+recorded zero verified placements, four failed slots, and six unstarted slots.
+
+Calibrated forward kinematics of the final lift miss in
+`run-id-20261201T210146Z-apple10-metric` reconstructed a 29.39 mm rise
+against the 45.00 mm target. The 15.61 mm vertical shortfall dominated the
+1.59 mm horizontal error. The newer transit tolerance does not admit this
+case because the measured rise falls below the 33.75 mm clearance threshold.
+
+The next physical run stayed at camera-only preflight
+(`run-id-20261201T211358Z-apple10-metric`). The previous recovery left the
+apple near the arm base at (−179.8, −17.6, +17.5) mm by registered box
+center. Offline replay from fresh unpowered RGB-D verified no round-shell
+contact and found no eligible destination into the batch area at the
+tested distances from 100 to 350 mm. The launcher remained idle.

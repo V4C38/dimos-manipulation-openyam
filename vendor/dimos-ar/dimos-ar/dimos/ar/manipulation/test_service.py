@@ -322,6 +322,24 @@ async def test_controlled_stop_coalesces_pending_intent_and_reconciles_latest_ca
         await service.close()
 
 
+def test_priority_reset_can_arrive_before_the_first_collaboration_snapshot():
+    from dimos.ar.manipulation.service import admit_manipulation
+    from dimos.ar.replication.interaction import InteractionCoordinator
+
+    state = InteractionCoordinator()
+    stale = admit_manipulation(
+        ManipulationRequest("stale", "reset_joints", "arm", {"epoch": "retired"}),
+        "operator", state, priority_reset=True,
+    )
+    assert stale["code"] == "ownership"
+    accepted = admit_manipulation(
+        ManipulationRequest("reset", "reset_joints", "arm", {}),
+        "operator", state, priority_reset=True,
+    )
+    assert isinstance(accepted, ManipulationRequest)
+    assert accepted.payload["authority_epoch"] == state.epoch
+
+
 def test_late_controlled_stop_receipt_cannot_clear_new_source_motion():
     from dimos.ar.replication.interaction import InteractionCoordinator
 
@@ -544,6 +562,70 @@ async def test_rejected_parking_does_not_quiesce_service():
     await asyncio.gather(*service._tasks)
     assert runtime.ar_manipulation_command.call_args.args[1]["action"] == "reset_joints"
     await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parking_result", [
+    {"status": "rejected"},
+    TimeoutError("parking reply lost"),
+    {"status": "completed", "quiescent": True},
+])
+async def test_parking_releases_service_admission_unless_shutdown_confirmed(parking_result):
+    from unittest.mock import Mock
+
+    runtime = Mock(spec=["ar_manipulation_command", "ar_manipulation_stop", "ar_manipulation_disconnect"])
+    runtime.ar_manipulation_command.side_effect = [parking_result, {"status": "accepted"}]
+    service = ManipulationService(runtime, lambda *_: None, lambda _: None)
+    service._latest_snapshot = {"priority_reset": True}
+    service.connect("operator")
+    try:
+        await service.submit_and_wait(
+            ManipulationRequest("parking", "prepare_shutdown", "arm", {}), "operator",
+        )
+        reset = await service.submit_and_wait(
+            ManipulationRequest("reset", "reset_joints", "arm", {}), "operator",
+        )
+        shutdown_confirmed = isinstance(parking_result, dict) and parking_result.get("quiescent") is True
+        if shutdown_confirmed:
+            assert reset["code"] == "stopping"
+            assert runtime.ar_manipulation_command.call_count == 1
+        else:
+            assert reset["status"] == "accepted"
+            assert runtime.ar_manipulation_command.call_args.args[1]["action"] == "reset_joints"
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_priority_reset_can_interrupt_unconfirmed_parking():
+    entered, release = threading.Event(), threading.Event()
+
+    class Native:
+        def ar_manipulation_command(self, client, body):
+            if body["action"] == "prepare_shutdown":
+                entered.set()
+                assert release.wait(2)
+                return {"status": "rejected"}
+            assert body["action"] == "reset_joints"
+            return {"status": "accepted"}
+
+    service = ManipulationService(Native(), lambda *_: None, lambda _: None)
+    service._latest_snapshot = {"priority_reset": True}
+    service.connect("operator")
+    parking = asyncio.create_task(service.submit_and_wait(
+        ManipulationRequest("parking", "prepare_shutdown", "arm", {}), "operator",
+    ))
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        reset = await service.submit_and_wait(
+            ManipulationRequest("reset", "reset_joints", "arm", {}), "operator",
+        )
+        assert reset["status"] == "accepted"
+        assert not parking.done()
+    finally:
+        release.set()
+        await parking
+        await service.close()
 
 
 @pytest.mark.asyncio
@@ -1284,4 +1366,47 @@ async def test_late_acquisition_ack_cannot_restore_a_disconnected_follow_token()
         service.follow_shared("a", "arm", body)
         service._submit_native.assert_not_called()
     finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_priority_reset_duplicate_requests_share_one_native_receipt():
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Native:
+        def ar_manipulation_command(self, client_id, request):
+            calls.append(client_id)
+            entered.set()
+            assert release.wait(2)
+            return {
+                "status": "accepted",
+                "operation_id": "reset-operation",
+                "reset_operation": {
+                    "id": "reset-operation", "group_id": "arm", "stage": "interrupt",
+                    "reason": None,
+                },
+            }
+
+    service = ManipulationService(Native(), lambda *_: None, lambda _: None)
+    service._latest_snapshot = {"priority_reset": True}
+    service._quiescent = True
+    service.connect("original")
+    service.connect("reconnected")
+    try:
+        first = asyncio.create_task(service.submit_and_wait(
+            ManipulationRequest("first", "reset_joints", "arm", {}), "original",
+        ))
+        assert await asyncio.to_thread(entered.wait, 1)
+        second = asyncio.create_task(service.submit_and_wait(
+            ManipulationRequest("second", "reset_joints", "arm", {}), "reconnected",
+        ))
+        await asyncio.sleep(0)
+        release.set()
+        first_result, second_result = await asyncio.gather(first, second)
+        assert calls == ["original"]
+        assert first_result == second_result
+        assert first_result["reset_operation"]["id"] == "reset-operation"
+    finally:
+        release.set()
         await service.close()

@@ -69,6 +69,15 @@ export function decodeFollowingTail(value: unknown): FollowingTail | null {
 export function decodeManipulation(
   data: Record<string, unknown>,
 ): ManipulationOutbound {
+  if (data.reset_operation !== undefined) {
+    const operation = object(data.reset_operation);
+    text(operation.id);
+    text(operation.group_id);
+    if (!["interrupt", "recover", "return", "verify", "blocked", "completed"].includes(String(operation.stage)))
+      throw new Error("Invalid Reset stage");
+    if (operation.reason !== null && typeof operation.reason !== "string")
+      throw new Error("Invalid Reset blocker");
+  }
   if (data.type === "manipulation_result") {
     if (data.target_revision !== undefined && (!Number.isSafeInteger(data.target_revision) || Number(data.target_revision) < 0))
       throw new Error("Invalid advisory target revision");

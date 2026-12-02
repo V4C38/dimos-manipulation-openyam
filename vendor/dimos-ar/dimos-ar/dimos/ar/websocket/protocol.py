@@ -1,8 +1,8 @@
 """WebSocket protocol codec — keep in sync with PROTOCOL.md.
 
 Interaction target sequence acknowledges cumulative accepted input, even when
-pose/settings content and its revision are unchanged. Reset clears its group draft
-only after ownership and busy admission; it introduces no additional wire fields.
+pose/settings content and its revision are unchanged. Priority Reset reports a
+robot-owned recovery receipt in manipulation results and snapshots.
 An interaction snapshot carries independent robot and spatial editing leases.
 Admitted motion previews carry the native operation ID. Spatial task progress
 reports measured arrival for that ID; presentation has no inbound receipt.
@@ -68,6 +68,13 @@ def decode_navigation_map_grid_ack(data: dict[str, Any]) -> tuple[str, str]:
 
 # Optional read-only rest_phase field in manipulation_state.
 ManipulationRestPhase = Literal["ready", "holding", "returning", "resting", "manual_idle"]
+
+
+class ManipulationResetOperation(TypedDict):
+    id: str
+    group_id: str
+    stage: Literal["interrupt", "recover", "return", "verify", "blocked", "completed"]
+    reason: str | None
 
 
 class ManipulationProtectionState(TypedDict, total=False):

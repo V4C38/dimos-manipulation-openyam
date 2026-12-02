@@ -14,9 +14,20 @@ const validBounds = policy => vector(policy.min_m) && vector(policy.max_m) &&
   policy.min_m.every((value, axis) => value <= policy.max_m[axis]);
 
 function validateChoice(choice, id, mode) {
-  if (!vector(choice.shift_m)) throw Error(`Set an XYZ shift_m for ${id}`);
+  if (choice.speed_scale !== undefined && (!choice.displacement ||
+      !Number.isFinite(choice.speed_scale) || choice.speed_scale <= 0 || choice.speed_scale > 1))
+    throw Error(`Set speed_scale in (0, 1] for the displacement request in ${id}`);
+  if (choice.displacement) {
+    validateDisplacement(choice.displacement);
+    if (choice.shift_m !== undefined || mode !== "workspace")
+      throw Error(`Use a workspace policy for the displacement request in ${id}`);
+  } else if (!vector(choice.shift_m)) {
+    throw Error(`Set an XYZ shift_m for ${id}`);
+  }
   const policy = choice.authorization;
   if (policy?.mode !== mode) throw Error(`Use one authorization mode for all choices in ${id}`);
+  if ("destination_bounds" in (policy ?? {}) && !validBounds(policy.destination_bounds ?? {}))
+    throw Error(`Set verified destination bounds for ${id}`);
   if (policy?.mode === "permit") {
     if (!vector(policy.source_m) || !vector(policy.destination_m))
       throw Error(`Set verified source_m and destination_m for ${id}`);
@@ -31,6 +42,32 @@ function validateChoice(choice, id, mode) {
   }
 }
 
+function validateDisplacement({ distance_m, bearing_deg, range_m }) {
+  if (!Number.isFinite(distance_m) || distance_m <= 0)
+    throw Error("Set a positive distance_m");
+  if (bearing_deg !== undefined && !Number.isFinite(bearing_deg))
+    throw Error("Set a finite bearing_deg when supplied");
+  if (range_m !== undefined && (!Array.isArray(range_m) || range_m.length !== 2 ||
+      !range_m.every(Number.isFinite) || !(0 < range_m[0] && range_m[0] <= distance_m &&
+      distance_m <= range_m[1])))
+    throw Error("Set a positive range_m containing distance_m");
+}
+
+function displacementBatchAttempts(batch) {
+  const { object, count, distance_m, bearing_deg, range_m, speed_scale, authorization, preview } = batch;
+  if (typeof object !== "string" ||
+      !/^[\p{L}\p{N}][\p{L}\p{N} _-]{0,63}$/u.test(object) || object !== object.trim())
+    throw Error("Set a literal batch object label");
+  if (!Number.isSafeInteger(count) || count < 1)
+    throw Error("Set a positive batch count");
+  const displacement = { distance_m, bearing_deg, range_m };
+  validateDisplacement(displacement);
+  return Array.from({ length: count }, (_, index) => ({
+    id: String(index + 1).padStart(2, "0"), target: `^${object}$`, scan_label: object,
+    displacement, speed_scale, authorization, preview,
+  }));
+}
+
 export function validateConfig(input, base) {
   const required = ["output", "webxr_url", "live_color_file", "camera_pose_file", "group"];
   for (const name of required)
@@ -39,10 +76,14 @@ export function validateConfig(input, base) {
   if (webxr.protocol !== "https:" || !["localhost", "127.0.0.1", "[::1]"].includes(webxr.hostname))
     throw Error("Use the bench's loopback HTTPS WebXR URL");
   if (!finiteNumbers(input.home_joints)) throw Error("Provide the calibrated home joints");
-  if (!Array.isArray(input.attempts) || input.attempts.length < 1)
+  if (input.batch !== undefined && input.attempts !== undefined)
+    throw Error("Specify a batch or explicit attempts");
+  const { batch, ...config } = input;
+  const attempts = batch === undefined ? input.attempts : displacementBatchAttempts(batch);
+  if (!Array.isArray(attempts) || attempts.length < 1)
     throw Error("Configure at least one attempt");
   const attemptIds = new Set();
-  for (const attempt of input.attempts) {
+  for (const attempt of attempts) {
     if (typeof attempt.id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(attempt.id) ||
         attemptIds.has(attempt.id)) throw Error("Use unique, filesystem-safe attempt IDs");
     attemptIds.add(attempt.id);
@@ -62,11 +103,15 @@ export function validateConfig(input, base) {
     new RegExp(attempt.target, "i");
     const alternatives = attempt.alternatives ?? [];
     if (!Array.isArray(alternatives)) throw Error(`Set an alternatives array for ${attempt.id}`);
+    if (alternatives.some(choice => choice.displacement) ||
+        (attempt.displacement && (alternatives.length || attempt.preferred_destination_m !== undefined)))
+      throw Error(`Supply a single displacement request for ${attempt.id}`);
     for (const choice of [attempt, ...alternatives])
       validateChoice(choice, attempt.id, attempt.authorization?.mode);
   }
   return {
-    ...input,
+    ...config,
+    attempts,
     output: resolve(base, input.output),
     live_color_file: resolve(base, input.live_color_file),
     camera_pose_file: resolve(base, input.camera_pose_file),
@@ -112,12 +157,14 @@ export function validatePlacement(policy, source, destination) {
         distance(destination, policy.destination_m) > tolerance)
       throw Error("Source or destination differs from the verified position");
   }
-  if (validBounds(policy)) {
-    const within = point => point.every((value, axis) =>
-      value >= policy.min_m[axis] && value <= policy.max_m[axis]
-    );
-    if (!within(source) || !within(destination)) throw Error("Source or destination left the checked workspace");
-  }
+  const within = (point, bounds) => point.every((value, axis) =>
+    value >= bounds.min_m[axis] && value <= bounds.max_m[axis]
+  );
+  if (validBounds(policy) && (!within(source, policy) || !within(destination, policy)))
+    throw Error("Source or destination left the checked workspace");
+  if (policy.destination_bounds !== undefined && (
+    !validBounds(policy.destination_bounds ?? {}) || !within(destination, policy.destination_bounds)
+  )) throw Error("Destination left the checked placement area");
 }
 
 function settledSample(state, group, names, now, allowThermalDerate) {
@@ -136,6 +183,7 @@ function settledSample(state, group, names, now, allowThermalDerate) {
     protection.reason === "Motor temperature";
   if (age < 0 || age >= .3 || speed >= .04 ||
       !["idle", "completed"].includes(state.execution) || state.operation ||
+      (state.reset_operation && state.reset_operation.stage !== "completed") ||
       state.rest_phase === "returning" || state.following || state.following_tail ||
       state.stopped || (protection?.state !== "normal" && !thermallyDerated)) return null;
   return {
@@ -159,6 +207,17 @@ export function verifiedReady(state, group, joints, now) {
   if (state?.rest_phase !== "ready") return null;
   const pose = settledSample(state, group, Object.keys(joints), now, false);
   return pose && gripperIsOpen(pose.jaws) ? pose : null;
+}
+
+export function resetAdmissionAction(state) {
+  if (state.stopped && state.canResume) return "resume";
+  return state.canReset ? "reset" : null;
+}
+
+export function nonresumableProtectionReason(state) {
+  const protection = state?.protection;
+  if (protection?.resumable !== false || !["paused", "fault"].includes(protection.state)) return null;
+  return protection.reason || `Controller protection ${protection.state}`;
 }
 
 export function verifiedPickupStart(state, group, joints, now) {
@@ -226,14 +285,36 @@ export class PoweredHoldMonitor {
 
 export class ResetReceipt {
   observe(direction, record, now) {
+    if (this.result) return;
+    if (direction === "framereceived" && record.type === "manipulation_state") {
+      const operation = record.reset_operation;
+      if (this.operationId && operation?.id === this.operationId)
+        this.observeOperation(operation, now);
+      return;
+    }
     if (record.action !== "reset_joints") return;
     if (direction === "framesent" && record.type === "manipulation_request") {
       this.requestId = record.request_id;
       this.sentAt = now;
+      return;
     }
-    if (direction === "framereceived" && record.type === "manipulation_result" &&
-        this.requestId && record.request_id === this.requestId && record.status !== "accepted")
+    if (direction !== "framereceived" || record.type !== "manipulation_result" ||
+        !this.requestId || record.request_id !== this.requestId) return;
+    if (record.reset_operation) {
+      this.operationId = record.reset_operation.id;
+      this.observeOperation(record.reset_operation, now);
+    }
+    if (!this.result && record.status !== "accepted")
       this.result = { ...record, received_at: now };
+  }
+
+  observeOperation(operation, now) {
+    if (operation.stage === "completed" || operation.stage === "blocked") {
+      this.result = {
+        status: operation.stage, message: operation.reason, reset_operation: operation,
+        received_at: now,
+      };
+    }
   }
 }
 
@@ -264,6 +345,14 @@ export async function poll(fn, description, timeout, signal) {
   }
   signal.throwIfAborted();
   throw Error(`Timed out: ${description}`);
+}
+
+function controllerVerification(receipt) {
+  return Object.fromEntries(
+    ["object_release_verified", "placement_verified", "arm_recovery_verified"]
+      .filter(key => typeof receipt[key] === "boolean")
+      .map(key => [key, receipt[key]]),
+  );
 }
 
 export class ExecutionTrace {
@@ -340,14 +429,22 @@ export class ExecutionTrace {
     active.outcome = this.result.outcome;
     active.reason = this.result.reason;
     active.uncertain = this.result.uncertain ?? false;
+    Object.assign(active, controllerVerification(this.result));
     return true;
   }
 }
 
 export const MAX_STEP_TRIES = 3;
 
+export function verifyStagedDestination(attempt, requested, staged, correction) {
+  if ((attempt.displacement || correction) && (!vector(staged) || distance(staged, requested) > .0001))
+    throw new BenchPreflightMiss("Staged destination changed from the checked placement target");
+}
+
 export function placementForObservation(attempt, observed, lockedPlacement) {
   if (lockedPlacement) {
+    if (lockedPlacement.object_id !== undefined && observed.object_id !== lockedPlacement.object_id)
+      throw Error("Checked placement belongs to a different object instance");
     validatePlacement(lockedPlacement.choice.authorization, observed.position, lockedPlacement.target.position);
     return lockedPlacement;
   }
@@ -362,14 +459,96 @@ export function placementForObservation(attempt, observed, lockedPlacement) {
   };
 }
 
-export function placementVerification(destination, resting) {
+export async function planDisplacementForObservation(attempt, observed, signal, request = fetch) {
+  const id = randomUUID();
+  const policy = attempt.authorization;
+  const destination = policy.destination_bounds;
+  const region = policy.mode === "workspace" ? {
+    placement_bounds: [
+      policy.min_m.map((value, axis) => Math.max(value, destination?.min_m[axis] ?? value)),
+      policy.max_m.map((value, axis) => Math.min(value, destination?.max_m[axis] ?? value)),
+    ],
+    localized_source_position: observed.position,
+    localized_source_orientation: observed.orientation,
+  } : {};
+  const response = await request("http://127.0.0.1:9990/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
+    body: JSON.stringify({
+      jsonrpc: "2.0", id, method: "tools/call",
+      params: {
+        name: "preview_object_displacement",
+        arguments: {
+          ...attempt.displacement, ...region, object_id: observed.object_id,
+          observation_revision: observed.observation_revision,
+        },
+      },
+    }),
+  });
+  if (!response.ok) throw Error(`Placement preview service returned HTTP ${response.status}`);
+  const packet = await response.json();
+  if (packet.id !== id || packet.jsonrpc !== "2.0")
+    throw Error("Placement preview receipt did not match the request");
+  const receipt = packet.result?.structuredContent;
+  const evidence = receipt?.metadata;
+  if (!evidence || evidence.success !== true)
+    throw new BenchPreflightMiss(
+      receipt?.message || "Placement preview was rejected",
+      vector(evidence?.closest_feasible_m) ? evidence.closest_feasible_m : undefined,
+    );
+  if (evidence.object_id !== observed.object_id ||
+      evidence.observation_revision !== observed.observation_revision)
+    throw Error("Source observation changed during displacement preview");
+
+  if (attempt.speed_scale !== undefined && (!Number.isFinite(evidence.speed_scale) ||
+      Math.abs(evidence.speed_scale - attempt.speed_scale) > 1e-6))
+    throw Error("The running workspace profile does not match the requested arm speed");
+  const offset = evidence.object_offset_m;
+  const q = observed.orientation;
+  if (!vector(offset) || !Array.isArray(q) || q.length !== 4 || !q.every(Number.isFinite) ||
+      Math.abs(Math.hypot(...q) - 1) > .001)
+    throw Error("Placement preview returned an invalid source-relative pose");
+  // Rotate the frozen source-relative offset through the published shared pose.
+  const cross = ([x, y, z], [a, b, c]) => [y * c - z * b, z * a - x * c, x * b - y * a];
+  const twice = cross(q, offset).map(value => value * 2);
+  const correction = cross(q, twice);
+  const shift = offset.map((value, axis) => value + q[3] * twice[axis] + correction[axis]);
+  const travel = Math.hypot(...shift.slice(0, 2));
+  const [low, high] = attempt.displacement.range_m ??
+    [attempt.displacement.distance_m, attempt.displacement.distance_m];
+  if (Math.abs(shift[2]) > .001 || travel < low - .0001 || travel > high + .0001)
+    throw Error("Checked destination does not match the requested horizontal displacement");
+  const bearing = attempt.displacement.bearing_deg;
+  if (bearing !== undefined) {
+    const workbench = evidence.workbench_offset_m;
+    const angle = bearing * Math.PI / 180;
+    if (!vector(workbench) ||
+        distance(workbench, [travel * Math.cos(angle), travel * Math.sin(angle), 0]) > .0001)
+      throw Error("Checked destination does not match the requested workbench bearing");
+  }
+  const position = observed.position.map((value, axis) => value + shift[axis]);
+  validatePlacement(attempt.authorization, observed.position, position);
+  return { index: 0, choice: attempt, target: { position, orientation: q } };
+}
+
+export function placementVerification(destination, resting, source) {
+  if (resting.object_id !== source.object_id ||
+      resting.observation_revision <= source.observation_revision) {
+    return { verified: false, reason: "Released instance has no fresh resting observation" };
+  }
   const horizontalError = Math.hypot(
     resting.position[0] - destination[0], resting.position[1] - destination[1],
   );
+  const verticalError = Math.abs(resting.position[2] - destination[2]);
   return {
-    verified: horizontalError <= 0.025,
+    verified: horizontalError <= 0.025 && verticalError <= 0.025,
+    ...(verticalError > 0.025 && { reason: "Resting object height missed the target support" }),
+    object_id: resting.object_id,
     resting_m: resting.position,
     horizontal_error_m: horizontalError,
+    vertical_error_m: verticalError,
     observation_revision: resting.observation_revision,
   };
 }
@@ -403,7 +582,12 @@ export function retryMeasuredPlacement(attempt, tryNumber, lockedPlacement) {
     );
 }
 
-export class BenchPreflightMiss extends Error {}
+export class BenchPreflightMiss extends Error {
+  constructor(reason, closestFeasible) {
+    super(reason);
+    this.closestFeasible = closestFeasible;
+  }
+}
 
 export async function retryPreflight(action, reportRetry, signal) {
   for (let attempt = 1; ; attempt++) {
@@ -438,11 +622,13 @@ export class ScanReceipt {
   }
 }
 
-export function selectFreshScanTarget(prior, received, count, pattern) {
+export function selectFreshScanTarget(prior, received, count, pattern, observations) {
   if (!(received.revision > prior.revision) || !Number.isInteger(count) || count < 1)
     return null;
   const fresh = received.objects.filter(box => box.state === "observed" &&
-    box.observation_revision > (prior.objects[box.object_id] ?? 0));
+    box.observation_revision > (prior.objects[box.object_id] ?? 0) &&
+    (observations === undefined ||
+      observations[box.object_id] === box.observation_revision));
   // The scene arrives over the bulk channel, independently of the scan result.
   if (fresh.length !== count) return null;
   const label = new RegExp(pattern, "i");
@@ -450,6 +636,12 @@ export function selectFreshScanTarget(prior, received, count, pattern) {
   if (matches.length > 1) throw new BenchPreflightMiss("Object scan matched multiple fresh targets");
   if (!matches.length) throw new BenchPreflightMiss("Fresh scan did not detect the requested target");
   return matches[0];
+}
+
+export function verifiedPhysicalAttempt(result) {
+  return result?.outcome === "completed" && result.arm_moved === true &&
+    (result.ready_verified === true || result.home_verified === true) &&
+    result.placement?.verified === true && !result.uncertain;
 }
 
 async function run(config, execute, resetOnly) {
@@ -472,6 +664,7 @@ async function run(config, execute, resetOnly) {
     const path = join(config.output, "summary.json");
     fs.writeFileSync(path + ".tmp", JSON.stringify({
       planned_attempts: config.attempts.length, execute,
+      verified_physical_attempts: attempts.filter(slot => verifiedPhysicalAttempt(slot.tries.at(-1))).length,
       physical_runs: attempts.filter(slot => slot.tries.some(attempt => attempt.arm_moved)).length,
       motion_tries: attempts.flatMap(slot => slot.tries).filter(attempt => attempt.arm_moved).length,
       results: attempts.map(slot => ({
@@ -559,6 +752,7 @@ async function run(config, execute, resetOnly) {
               const now = Date.now() / 1000;
               if (direction === "framereceived" && record.type === "manipulation_state") {
                 lastArmState = record;
+                reset?.observe(direction, record, now);
                 holdMonitor?.observe(record, now, report);
                 if (execute && observedRestPhase !== record.rest_phase) {
                   observedRestPhase = record.rest_phase;
@@ -671,6 +865,13 @@ async function run(config, execute, resetOnly) {
     await page.getByRole("button", { name: "Grant Permissions" }).click();
     await page.getByRole("button", { name: "Enter AR", exact: true }).click();
     await wait(() => get(c => c.session.view().connection === "ready"), "AR control socket");
+    const odomReference = await get(c => c.session.view().hello?.odom_reference_id);
+    if (config.expected_odom_reference_id !== undefined &&
+        config.expected_odom_reference_id !== odomReference) {
+      throw Error("WebXR recovery connected to a different native runtime");
+    }
+    if (typeof odomReference === "string" && odomReference)
+      report({ type: "native-session", odom_reference_id: odomReference });
     if (!resetOnly) {
       await get(c => c.ui.nextSetup());
       const origin = await wait(() => get(c => c.ui.setupCompleted && c.session.view().hasTrackingOrigin
@@ -685,21 +886,32 @@ async function run(config, execute, resetOnly) {
     );
     const pickupStart = async () => {
       const state = await readArm();
+      const blocker = nonresumableProtectionReason(state);
+      if (execute && blocker) throw Error(blocker);
       return verifiedPickupStart(state, config.group, config.home_joints, Date.now() / 1000);
     };
     const waitForAutomaticReturn = () => wait(async () => (await readArm())?.rest_phase !== "returning",
       "backend supported return to settle", 90_000);
     const ensureHome = async () => {
-      if (execute && (await readArm())?.rest_phase === "returning") await waitForAutomaticReturn();
+      const state = execute ? await readArm() : null;
+      if (state?.rest_phase === "returning" && !state.priority_reset) await waitForAutomaticReturn();
       const verified = await home(true);
       if (verified || !execute) return verified;
       reset = new ResetReceipt();
       try {
-        const available = await wait(() => get(c => {
-          const state = c.manipulation.interaction.snapshot();
-          return state.canReset || state.canResume ? state : null;
-        }), "WebXR Reset or Resume available", 7000);
-        if (available.stopped) {
+        const action = await wait(async () => {
+          const state = await get(c => c.manipulation.interaction.snapshot());
+          const next = resetAdmissionAction(state);
+          if (next) return next;
+          const reason = nonresumableProtectionReason(await readArm());
+          if (reason) {
+            resetBlocked = true;
+            report({ type: "routine-reset-blocked", reason });
+            throw Error(reason);
+          }
+          return null;
+        }, "WebXR Reset or Resume available", 7000);
+        if (action === "resume") {
           await get(c => c.manipulation.action("resume"));
           await wait(() => get(c => {
             const state = c.manipulation.interaction.snapshot();
@@ -720,9 +932,10 @@ async function run(config, execute, resetOnly) {
             if (recovered) return recovered;
           }
           const reason = result.message || result.reason || `WebXR Reset ${result.status}`;
-          if (result.code === "supported_release_blocked") {
+          if (result.status === "blocked" || result.code === "supported_release_blocked") {
             resetBlocked = true;
-            report({ type: "routine-reset-blocked", reason, request_id: reset.requestId });
+            report({ type: "routine-reset-blocked", reason, request_id: reset.requestId,
+              operation_id: reset.operationId });
           }
           throw Error(reason);
         }
@@ -746,10 +959,6 @@ async function run(config, execute, resetOnly) {
     if (execute) interruptReset = async () => {
       let recovered = await home(true);
       if (!recovered) {
-        const state = await get(c => c.manipulation.interaction.snapshot());
-        if ((await readArm())?.rest_phase !== "returning" &&
-            !state.canReset && !state.stopped && state.executing)
-          await get(c => c.manipulation.action("stop"));
         recovered = await ensureHome();
         report({ type: "interruption-reset-completed", error_rad: recovered.error_rad });
       }
@@ -803,7 +1012,9 @@ async function run(config, execute, resetOnly) {
         return await wait(async () => {
           if (receipt.failure) throw new BenchPreflightMiss(receipt.failure);
           if (receipt.result?.status !== "completed") return null;
-          return selectFreshScanTarget(prior, await readScene(), receipt.result.count, pattern);
+          return selectFreshScanTarget(
+            prior, await readScene(), receipt.result.count, pattern, receipt.result.observations,
+          );
         }, "one newly detected target", timeout);
       } catch (error) {
         if (error.message === "Timed out: one newly detected target") throw new BenchPreflightMiss(error.message);
@@ -828,10 +1039,18 @@ async function run(config, execute, resetOnly) {
           throw error;
         }
       };
-      const started = await page.evaluate(id => {
+      const started = await page.evaluate(({ observed, frame }) => {
         const c = window.xb.core.scene.children.find(node => node.client?.manipulation).client.session.spatial;
-        return c.begin(id);
-      }, observed.object_id);
+        if (frame) {
+          const box = c.objects.find(value => value.object_id === observed.object_id);
+          if (!box || box.observation_revision !== observed.observation_revision ||
+              c.scene?.shared_frame_id !== frame.shared_frame_id ||
+              c.scene?.odom_reference_id !== frame.odom_reference_id ||
+              JSON.stringify(box.position) !== JSON.stringify(observed.position) ||
+              JSON.stringify(box.orientation) !== JSON.stringify(observed.orientation)) return false;
+        }
+        return c.begin(observed.object_id);
+      }, { observed, frame: placement.frame });
       if (!started) throw new BenchPreflightMiss("Bounding box refused acquisition");
       await waitForStage(() => get(c => c.session.spatial.owns()), "server box lease");
       await page.evaluate(target => {
@@ -850,8 +1069,7 @@ async function run(config, execute, resetOnly) {
       } catch (error) {
         throw new BenchPreflightMiss(error.message);
       }
-      if (correction && distance(staged.position, target.position) > .0001)
-        throw new BenchPreflightMiss("Staged destination changed from the trial target");
+      verifyStagedDestination(attempt, target.position, staged.position, correction);
 
       if (requiresAdvisoryPreview(attempt, execute)) {
         const previewSent = await get(c => c.session.spatial.previewPlacement());
@@ -898,16 +1116,44 @@ async function run(config, execute, resetOnly) {
             Date.now() / 1000,
           ) : null;
           if (reused) report({ type: "resting-observation-reused", revision: reused.observation_revision });
-          const observed = reused ?? await detect(attempt);
-          snapshotColor("fresh-detection");
-          report({ type: "observed", source_m: observed.position, revision: observed.observation_revision });
+          let observed = reused ?? await detect(attempt);
+          const recordObservation = () => {
+            active.object_id = observed.object_id;
+            active.observation_revision = observed.observation_revision;
+            snapshotColor("fresh-detection");
+            report({
+              type: "observed", source_m: observed.position, revision: observed.observation_revision,
+              source_orientation: observed.orientation, source_size_m: observed.size,
+            });
+          };
+          recordObservation();
           let placement;
           try {
-            placement = placementForObservation(attempt, observed, lockedPlacement);
+            if (attempt.displacement && !lockedPlacement) {
+              placement = await retryPreflight(async previewTry => {
+                if (previewTry > 1) {
+                  observed = await detect(attempt, { step: "displacement-detection" });
+                  recordObservation();
+                }
+                const frame = await get(c => {
+                  const scene = c.session.spatial.scene;
+                  return scene ? {
+                    shared_frame_id: scene.shared_frame_id, odom_reference_id: scene.odom_reference_id,
+                  } : null;
+                });
+                if (!frame) throw Error("Shared frame unavailable for distance placement");
+                return {
+                  ...await planDisplacementForObservation(attempt, observed, stop.signal), frame,
+                };
+              }, retry => report({ type: "step-retry", step: "displacement-preview", ...retry }), stop.signal);
+            } else {
+              placement = placementForObservation(attempt, observed, lockedPlacement);
+            }
             if (correction && !canCorrectRestingPlacement({ verified: false, resting_m: observed.position },
               placement.target.position, placement.choice.authorization))
               throw Error("Fresh object no longer qualifies for the checked placement correction");
           } catch (error) {
+            if (error instanceof BenchPreflightMiss) throw error;
             throw new BenchPreflightMiss(error.message);
           }
           const { index, choice } = placement;
@@ -920,7 +1166,9 @@ async function run(config, execute, resetOnly) {
             stop.signal,
           );
           lockedPlacement ??= {
-            index, choice, target: { position: staged.position, orientation: staged.orientation },
+            index, choice, object_id: observed.object_id,
+            target: { position: staged.position, orientation: staged.orientation },
+            frame: placement.frame,
           };
           active.destination_m = lockedPlacement.target.position;
           const requirePermit = choice.authorization.mode === "permit";
@@ -984,7 +1232,9 @@ async function run(config, execute, resetOnly) {
             report({
               type: "attempt_result", request_id: active.request_id, task_id: active.task_id,
               outcome: task.outcome, reason: task.reason, uncertain: active.uncertain, arm_moved: active.arm_moved,
+              controller_verification: controllerVerification(task),
             });
+            checkpoint();
             if (active.uncertain) throw Error(task.reason || "Place motion outcome uncertain");
           } else {
             active.outcome = "previewed";
@@ -993,7 +1243,11 @@ async function run(config, execute, resetOnly) {
           if (!(error instanceof BenchPreflightMiss)) throw error;
           active.outcome = "rejected";
           active.reason = error.message;
-          report({ type: "attempt_result", outcome: active.outcome, reason: active.reason, arm_moved: false });
+          if (error.closestFeasible) active.closest_feasible_m = error.closestFeasible;
+          report({
+            type: "attempt_result", outcome: active.outcome, reason: active.reason, arm_moved: false,
+            ...(active.closest_feasible_m && { closest_feasible_m: active.closest_feasible_m }),
+          });
         }
 
         const recordHome = async () => {
@@ -1023,8 +1277,8 @@ async function run(config, execute, resetOnly) {
         if (active.outcome === "completed") {
           try {
             const resting = await detect(attempt, { timeout: 8_000, step: "resting-detection" });
-            active.placement = placementVerification(lockedPlacement.target.position, resting);
-            lastResting = resting;
+            active.placement = placementVerification(lockedPlacement.target.position, resting, active);
+            if (active.placement.object_id) lastResting = resting;
           } catch (error) {
             if (!(error instanceof BenchPreflightMiss)) throw error;
             active.placement = { verified: false, reason: error.message };
@@ -1050,7 +1304,8 @@ async function run(config, execute, resetOnly) {
       }
       slot.cycle_s = (performance.now() - cycleStartedAt) / 1000;
       report({ type: "iteration-completed", cycle_s: slot.cycle_s, outcome: active.outcome,
-        placement_verified: active.placement?.verified ?? false });
+        placement_verified: active.placement?.verified ?? false,
+        controller_verification: controllerVerification(active) });
       checkpoint();
     }
     if (execute) {
@@ -1094,9 +1349,7 @@ async function run(config, execute, resetOnly) {
   }
   return attempts.every(slot => {
     const result = slot.tries.at(-1);
-    return execute ? result?.outcome === "completed" && (result.ready_verified || result.home_verified) &&
-        result.arm_moved && result.placement?.verified
-      : result?.outcome === "previewed";
+    return execute ? verifiedPhysicalAttempt(result) : result?.outcome === "previewed";
   });
 }
 

@@ -729,6 +729,8 @@ export class ManipulationInteraction {
       readOnly: this.readOnly,
       available,
       payloadHeld: !!held,
+      priorityResetAvailable: state?.priority_reset === true && !this.readOnly &&
+        view.connection === "ready" && !!this.groupId,
       fresh,
       selected: this.selected,
       targetOffset: offset,
@@ -752,6 +754,7 @@ export class ManipulationInteraction {
       followingSettled: this.followingAtTarget,
       rejection: this.rejection !== null,
       status: this.status,
+      resetBlocker: state?.reset_operation?.reason ?? undefined,
       runtimeMessage: state?.message,
       waitingForRelease: shared.settling || !this.dragging && shared.pending &&
         !this.transientAuthority && !this.reconcilingTarget,
@@ -781,7 +784,7 @@ export class ManipulationInteraction {
     if (!intent.canReset) return;
     const safety = this.session.view().state?.safety;
     const epoch = this.session.collaboration.raw()?.epoch;
-    if (intent.stopped && safety?.stop_id && epoch && this.groupId) {
+    if (!this.session.view().manipulation?.priority_reset && intent.stopped && safety?.stop_id && epoch && this.groupId) {
       this.resumeReset = { stopId: safety.stop_id, epoch, group: this.groupId, deadline: this.now() + 20 };
       this.status = "Resuming for Reset";
       try {
@@ -1378,8 +1381,10 @@ export class ManipulationInteraction {
         return;
       }
     }
-    const unownedCancel = action === "cancel" && collaboration.raw()?.authority === null;
-    if (!unownedCancel && !shared.ownsAuthority) {
+    const rawControl = collaboration.raw();
+    const unownedControl = (action === "cancel" && rawControl?.authority === null) ||
+      (action === "reset_joints" && this.session.view().manipulation?.priority_reset === true);
+    if (!unownedControl && !shared.ownsAuthority) {
       if (action === "release") { collaboration.cancel(["manipulation_planning", "manipulation_following"]); return; }
       if (!this.ensureAuthority(this.follow.view.gesture === "following" ? "manipulation_following" : "manipulation_planning",
           ["plan", "evaluate", "execute", "gripper", "acquire", "update"].includes(action))) return;
@@ -1419,8 +1424,8 @@ export class ManipulationInteraction {
       pose: payload.position && payload.orientation ? { position: [...payload.position], orientation: [...payload.orientation] } : this.target,
     });
     this.session.sendText(
-      encodeManipulation(id, action, this.groupId, { ...payload, ...(unownedCancel
-        ? { epoch: collaboration.raw()!.epoch, lease_id: "unowned", sequence: ++this.sequence }
+      encodeManipulation(id, action, this.groupId, { ...payload, ...(unownedControl
+        ? (rawControl ? { epoch: rawControl.epoch, lease_id: "unowned", sequence: ++this.sequence } : {})
         : this.authorityFields()) }),
     );
   }

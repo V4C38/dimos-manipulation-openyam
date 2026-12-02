@@ -8,6 +8,7 @@ import pickle
 from typing import Any
 import xml.etree.ElementTree as ET
 
+from dimos.manipulation.planning.spec.models import Obstacle
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.geometry_msgs.Vector3 import Vector3
 from dimos.robot.assets.model import RobotModel
@@ -68,11 +69,16 @@ def split_finger_sweeps(config: Any) -> tuple[Any, tuple[str, ...]]:
     ), tuple(contacts)
 
 
-def retreat_contact_scene(scene: bytes, name: str, contacts: tuple[str, ...]) -> bytes:
+def retreat_contact_scene(
+    scene: bytes, name: str, contacts: tuple[str, ...], *, expected: Obstacle | None = None,
+) -> bytes:
     """Scope the released-object finger exceptions to one planner snapshot."""
     obstacles, payload = pickle.loads(scene)
-    if payload is not None or not contacts or sum(obstacle.name == name for obstacle in obstacles) != 1:
+    matching = [obstacle for obstacle in obstacles if obstacle.name == name]
+    if payload is not None or not contacts or len(matching) != 1:
         raise ValueError("Released object is unavailable for retreat")
+    if expected is not None and (matching[0] != expected or matching[0].pose.ts != expected.pose.ts):
+        raise ValueError("Released object geometry changed before retreat")
     return pickle.dumps((
         [replace(obstacle, touch_links=contacts) if obstacle.name == name else obstacle
          for obstacle in obstacles], None,

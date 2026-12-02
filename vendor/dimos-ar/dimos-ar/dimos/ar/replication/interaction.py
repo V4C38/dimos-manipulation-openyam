@@ -165,6 +165,7 @@ class InteractionCoordinator:
         self._arm_uncertain = False
         self._arm_stop_pending: tuple[str, int] | None = None
         self._arm_native_busy = False
+        self._last_verified_reset: str | None = None
         self._arm_retired_motion: tuple[str, int] | None = None
         self._agent_busy = False
         self._takeover: tuple[str, InteractionRequest] | None = None
@@ -499,6 +500,15 @@ class InteractionCoordinator:
             self.following_tail = copy.deepcopy(tail)
             self._revision += 1
 
+    def begin_priority_reset(self, group_id: str, request_id: str) -> None:
+        self.clear_manipulation_target(group_id)
+        if self._authority is not None and self._authority.kind.startswith("manipulation_"):
+            self._retire("priority_reset")
+        self._retire("priority_reset", spatial=True)
+        self._revision += 1
+        self._retire_arm_motion(self.epoch, self.revision)
+        self.begin_manipulation_motion(request_id)
+
     def clear_manipulation_target(self, group_id: str) -> None:
         previous = self._targets.pop(("manipulation", group_id), None)
         if previous is not None:
@@ -524,13 +534,22 @@ class InteractionCoordinator:
         self._arm_native_busy = snapshot.get("operation") in {
             "resetting",
             "parking",
-        } or execution in {"accepted", "executing", "uncertain", "fault"}
+        } or execution in {"accepted", "executing", "uncertain", "fault"} or (
+            (snapshot.get("reset_operation") or {}).get("stage") == "blocked"
+        )
         # Live following is scoped to the editing lease; a normal release must
         # allow immediate takeover while native handoff finishes asynchronously.
         # Accepted execution/reset/parking and unresolved stop outcomes retain
         # their independent robot-wide busy guards.
         # A transport timeout can leave native work running. Only an explicit,
         # confirmed stop resolves that uncertainty; missing observations cannot.
+        reset = snapshot.get("reset_operation") or {}
+        if (
+            reset.get("stage") == "completed" and not self._arm_native_busy
+            and reset.get("id") != self._last_verified_reset
+        ):
+            self._last_verified_reset = reset["id"]
+            self._arm_uncertain = False
         stopped = (
             snapshot.get("stopped") is True
             and snapshot.get("stop_confirmed") is True

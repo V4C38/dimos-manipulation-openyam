@@ -35,7 +35,8 @@ export interface WebXRInputPorts {
     "hover" | "toggleSelection" | "beginPanel" | "holdPanel" | "endPanel">;
   spatial?: Pick<WebXRSpatialController, "owns" | "canInteract" | "begin" | "hold" | "end" | "hover" | "grabbedTarget" | "resetBox" | "isResetTarget" | "suspend">;
   manipulation: Pick<WebXRManipulationController, "owns" | "action" | "begin" | "beginPanel" | "hold"> & {
-    interaction: Pick<WebXRManipulationController["interaction"], "dragging" | "retainingFeedback" | "setSpeedScale" | "speedScale">;
+    interaction: Pick<WebXRManipulationController["interaction"],
+      "dragging" | "retainingFeedback" | "setSpeedScale" | "snapshot" | "speedScale">;
     renderer: Pick<WebXRManipulationController["renderer"],
       "controlsView" | "eeHovered" | "handDragging" | "handle" |
       "hoveredAction" | "hoveredLink" | "panel" | "pinned">;
@@ -445,6 +446,8 @@ export class WebXRInputController {
         if (client.ui.snapshot().resumeOperation) client.resumeOperation();
         else client.emergencyStop();
       },
+      canResetArm: () => client.manipulation.interaction.snapshot().canReset,
+      onResetArm: () => client.manipulation.action("reset"),
       onAgentText: text => client.speech.submitTyped(text),
       onDraft: text => client.speech.setDraft(text),
       onScanObjects: () => client.session.scanObjects?.(),
@@ -661,6 +664,7 @@ export class WebXRInputController {
     if (object.userData.resumeOperation === true && this.mainMenu?.ownsTarget(object)) {
       return this.mainMenu.canInteract(object, point);
     }
+    if (this.mainMenu?.isArmResetTarget?.(object)) return true;
     const secondaryMap = this.gestures.navigationMapHold && this.gestures.owner !== controller &&
       this.map?.owns(object);
     const secondaryGripper = this.gestures.manipulationHold && this.gestures.manipulationHold !== controller && !!controller.inputSource?.hand && object.userData.manipulationAction === "gripper";
@@ -699,6 +703,11 @@ export class WebXRInputController {
     if (this.mainMenu?.isEmergencyTarget(hit?.object) || hit?.object.userData.manipulationAction === "estop") {
       if (!this.gestures.spatialHold) this.clearInput("stop");
       this.client.emergencyStop();
+      return;
+    }
+    if (this.mainMenu?.isArmResetTarget?.(hit?.object)) {
+      this.client.manipulation.action("reset");
+      this.sound.play("activate");
       return;
     }
     const firstMap = this.gestures.navigationMapHold;

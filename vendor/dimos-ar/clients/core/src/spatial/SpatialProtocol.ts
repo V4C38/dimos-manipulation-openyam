@@ -37,6 +37,9 @@ export interface SpatialIntentResult {
 export interface SpatialTask {
   type: "spatial_task"; task_id: string; phase: string; outcome?: string | null; reason?: string | null;
   uncertain?: boolean; revision?: number; arrived_operation_id?: string | null;
+  object_release_verified?: boolean | null;
+  placement_verified?: boolean | null;
+  arm_recovery_verified?: boolean | null;
 }
 export interface SpatialHeldObject {
   object_id: string; observation_revision: number; attachment_revision: number;
@@ -142,6 +145,9 @@ export function decodeSpatial(r: Record<string, unknown>): SpatialOutbound {
     str(r.task_id); str(r.phase);
     if (r.revision !== undefined) rev(r.revision);
     if (r.arrived_operation_id != null) str(r.arrived_operation_id);
+    for (const key of ["object_release_verified", "placement_verified", "arm_recovery_verified"]) {
+      if (r[key] != null && typeof r[key] !== "boolean") throw new Error("Invalid task verification");
+    }
     if (r.uncertain !== undefined && typeof r.uncertain !== "boolean") throw new Error("Invalid task uncertainty");
   }
   else throw new Error("Unknown spatial message");

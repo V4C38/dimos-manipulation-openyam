@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib
 import math
 import threading
 import time
-from typing import Any, cast
+from typing import Any, Literal, TypeVar, cast
 from uuid import uuid4
 
 from dimos.ar.manipulation.model import describe_model
@@ -38,15 +38,63 @@ from dimos.ar.replication.manipulation_authority import (
     ManipulationAdmission,
     ManipulationAuthorityFence,
 )
-from dimos.ar.websocket.protocol import ManipulationRestPhase
+from dimos.ar.websocket.protocol import ManipulationResetOperation, ManipulationRestPhase
 from dimos.core.global_config import global_config
 from dimos.manipulation.manipulation_spec import ManipulationSnapshot, PlanningGroupState
+from dimos.manipulation.planning.spec.models import Obstacle
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.utils.logging_config import setup_logger
 from dimos.utils.transform_utils import pose_to_matrix
 
 logger = setup_logger()
+EffectResult = TypeVar("EffectResult")
+
+
+@dataclass
+class PriorityReset:
+    id: str
+    group: str
+    speed: float
+    stage: Literal["interrupt", "recover", "return", "verify", "blocked", "completed"] = "interrupt"
+    reason: str | None = None
+    code: str | None = None
+    interrupted: bool = False
+    evidence: tuple[Any, ...] | None = None
+    return_failed: bool = False
+
+    @property
+    def actor(self) -> str:
+        return f"reset:{self.id}"
+
+    def receipt(self) -> ManipulationResetOperation:
+        return {
+            "id": self.id, "stage": self.stage, "group_id": self.group, "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class ReleasedContact:
+    context: TaskContext
+    geometry: Obstacle
+    links: tuple[str, ...]
+    previous_goal: PoseStamped | None = None
+    can_plan: bool = True
+    plan_id: str | None = None
+
+
+RELEASE_START_TOLERANCE_RAD = .02
+
+
+@dataclass(frozen=True)
+class PendingRelease:
+    context: TaskContext
+    obstacle: Obstacle
+    revision: int
+    links: tuple[str, ...]
+    scene: bytes
+    joints: tuple[tuple[str, float], ...]
+    opening_dispatched_at: float | None = None
 
 
 class ManipulationRuntime:
@@ -66,7 +114,9 @@ class ManipulationRuntime:
         self.started = False
         self.tasks = TaskFence()
         self._task_command_lock = threading.Lock()
-        self._retreat_contact: tuple[TaskContext, str, tuple[str, ...], PoseStamped | None] | None = None
+        self._effect_dispatch = threading.Lock()
+        self._retreat_contact: ReleasedContact | None = None
+        self._pending_release: PendingRelease | None = None
         self._pending_native: NativeAdmission | None = None
         self._target_retirement: TargetRetirement | None = None
         self._authority = ManipulationAuthorityFence()
@@ -86,7 +136,9 @@ class ManipulationRuntime:
         self._return_group: str | None = None
         self._return_thread: threading.Thread | None = None
         self._return_cancelled = False
+        self._priority_reset: PriorityReset | None = None
         self._return_failure: str | None = None
+        self._return_retry_at = 0.0
         self._cooling = False
 
     def _admit_rest_motion(self, *, phase: ManipulationRestPhase | None = None) -> None:
@@ -95,7 +147,7 @@ class ManipulationRuntime:
             if self._return_cancelled:
                 raise ManipulationError("retired", "Reset was interrupted")
             return
-        if self._return_thread is not None or (
+        if self._priority_reset_pending() or self._return_thread is not None or (
             self._rest_deadline is not None and self._clock() >= self._rest_deadline
         ):
             raise ManipulationError("busy", "Arm is returning to Reset")
@@ -108,27 +160,310 @@ class ManipulationRuntime:
         if self._return_group is not None:
             self._rest_phase = phase
 
+    def _priority_reset_pending(self) -> bool:
+        request = self._priority_reset
+        return request is not None and request.stage != "completed"
+
     def _interrupt_rest(self) -> None:
         self._rest_deadline = None
         self._rest_phase = None
         self._return_cancelled = True
+        request = self._priority_reset
+        if request is not None and request.stage == "blocked":
+            request.code = "stopped"
+            request.reason = "Reset waiting for explicit Resume"
+            request.evidence = None
+
+    @property
+    def priority_reset_enabled(self) -> bool:
+        return getattr(getattr(self.adapter, "module", None), "priority_reset", False) is True
+
+    def _request_priority_reset(
+        self, client_id: str, group: str, speed: float, epoch: str | None, revision: int,
+    ) -> dict[str, Any]:
+        with self.lock:
+            if self.session.shutdown or client_id in self.session.retired:
+                raise ManipulationError("retired", "connection retired or manipulation shutting down")
+            if group not in {definition.id for definition in self.adapter.list_planning_groups()}:
+                raise ManipulationError("rejected", "unknown planning group")
+            existing = self._priority_reset
+            if existing is not None and self._priority_reset_pending():
+                if existing.group == group and self._can_retry_priority_reset():
+                    self._start_priority_reset(existing)
+                return self._reset_result(existing)
+            request = PriorityReset(uuid4().hex, group, speed)
+            self._priority_reset = request
+            if epoch is not None:
+                self.authority().stop(epoch, revision)
+            self._last_reset = None
+            self._rest_deadline = None
+            self.tasks.retire()
+            self.retire()
+            self._start_priority_reset(request)
+            return self._reset_result(request)
+
+    def _reset_result(self, request: PriorityReset) -> dict[str, Any]:
+        result = {"operation_id": request.id, "reset_operation": request.receipt()}
+        if request.stage == "completed":
+            return {**result, "status": "completed", "message": "Arm settled at Reset"}
+        if request.stage == "blocked":
+            return {**result, "status": "rejected", "code": request.code,
+                    "message": request.reason or "Reset interrupted"}
+        return {**result, "status": "accepted"}
+
+    def _start_priority_reset(self, request: PriorityReset) -> None:
+        request.stage = "interrupt"
+        request.reason = request.code = None
+        request.return_failed = False
+        worker = threading.Thread(
+            target=self._run_priority_reset, args=(request,), name="ar-priority-reset", daemon=True,
+        )
+        self._return_thread = worker
+        self._return_cancelled = False
+        self._rest_phase = "returning"
+        worker.start()
+
+    def _require_priority_reset(self, request: PriorityReset) -> None:
+        if request is not self._priority_reset or self.session.shutdown:
+            raise ManipulationError("retired", "Reset interrupted")
+        protection = self.adapter.protection
+        blocked = protection.get("state") in {"paused", "fault"}
+        stopped = self.session.stopped or self.session.cancelling or self._return_cancelled
+        if stopped and (not blocked or protection.get("resumable") is not False):
+            raise ManipulationError("stopped", "Reset waiting for explicit Resume")
+        if blocked:
+            raise ManipulationError(
+                "protection", str(protection.get("reason") or "Motor protection prevents Reset"),
+            )
+
+    def _priority_reset_snapshot(self) -> dict[str, Any]:
+        if not self.priority_reset_enabled:
+            return {}
+        result: dict[str, Any] = {"priority_reset": True}
+        request = self._priority_reset
+        if request is not None:
+            result["reset_operation"] = request.receipt()
+            if request.stage not in {"blocked", "completed"}:
+                result["operation"] = "resetting"
+        return result
+
+    def _reset_evidence(self, group: str, code: str | None) -> tuple[Any, ...]:
+        ready = getattr(self.adapter.module, "reset_recovery_ready", None)
+        retiring = code == "reset_workflow_retiring" and callable(ready) and not ready()
+        scene_evidence = getattr(self.adapter.module, "reset_recovery_evidence", None)
+        external = (
+            scene_evidence() if code == "supported_release_blocked" and callable(scene_evidence)
+            else None
+        )
+        state = self.adapter.get_state()
+        try:
+            joints = self.fresh(group, state=state).joints
+            positions = tuple(round(value, 3) for value in joints.position) if joints else ()
+            jaw = self.fresh_gripper(group)
+        except (ValueError, RuntimeError):
+            positions, jaw = (), None
+        with self.lock:
+            return (
+                self.session.stopped, self.session.cancelling, self._pending_native is not None,
+                self.planning.locked(), self._task_command_lock.locked(),
+                self.adapter.protection.get("state"), state.execution_status.name, positions,
+                round(jaw[1], 2) if jaw is not None and jaw[1] is not None else None,
+                self.adapter.scene_snapshot(), retiring, external,
+            )
+
+    def _advance_priority_reset(self) -> None:
+        with self.lock:
+            if not self._can_retry_priority_reset():
+                return
+            request = self._priority_reset
+            assert request is not None
+        try:
+            evidence = self._reset_evidence(request.group, request.code)
+        except (ValueError, RuntimeError, OSError):
+            return
+        with self.lock:
+            if (
+                request is self._priority_reset and self._can_retry_priority_reset()
+                and request.evidence != evidence
+            ):
+                self._start_priority_reset(request)
+
+    def _can_retry_priority_reset(self) -> bool:
+        request = self._priority_reset
+        return (
+            request is not None and request.stage == "blocked"
+            and self._return_thread is None and not self.session.stopped
+            and not self.session.cancelling and not self.session.shutdown
+            and self.adapter.protection.get("state") not in {"paused", "fault"}
+        )
+
+    def dispatch_motion(self, generation: int, effect: Callable[[], EffectResult]) -> EffectResult:
+        """Serialize final native admission against a priority controlled stop."""
+        if not self.priority_reset_enabled:
+            return effect()
+        with self._effect_dispatch:
+            with self.lock:
+                if generation != self.session.generation or self.session.stopped:
+                    raise ExecutionNotStartedError("retired", "Native effect retired before dispatch")
+            return effect()
+
+    def _wait_for_reset_stop(self, request: PriorityReset, after: float) -> None:
+        deadline = time.monotonic() + 3
+        previous = None
+        settled = None
+        stationary_start: tuple[float, ...] = ()
+        while time.monotonic() < deadline:
+            with self.lock:
+                self._require_priority_reset(request)
+                planning_pending = self.planning.locked() or self._task_command_lock.locked()
+                pending = (
+                    self._pending_native is not None or planning_pending
+                )
+            if planning_pending:
+                interrupt_planning = getattr(self.adapter, "interrupt_execution_planning", None)
+                if callable(interrupt_planning):
+                    interrupt_planning()
+            state = self.adapter.get_state()
+            try:
+                joints = self.fresh(request.group, state=state).joints
+            except ManipulationError:
+                joints = None
+            inactive = state.execution_status.name in {
+                "IDLE", "NO_EXECUTION", "ABORTED", "CANCELLED", "COMPLETED", "SUCCEEDED", "REJECTED",
+            }
+            if joints is not None and joints.ts > after and not pending and inactive:
+                if previous is None or joints.ts > previous.ts:
+                    if (
+                        previous is not None and 0 < joints.ts - previous.ts <= 0.1
+                        and joints.name == previous.name and joints.position
+                        and len(joints.position) == len(previous.position)
+                        and all(
+                            math.isfinite(a) and math.isfinite(b)
+                            and abs(a - b) <= 0.04 * (joints.ts - previous.ts)
+                            for a, b in zip(joints.position, previous.position, strict=True)
+                        )
+                        and all(math.isfinite(v) and abs(v) <= 0.04 for v in joints.velocity)
+                    ):
+                        if settled is None:
+                            settled = previous.ts
+                            stationary_start = tuple(previous.position)
+                        if any(
+                            abs(a - b) > 0.004
+                            for a, b in zip(joints.position, stationary_start, strict=True)
+                        ):
+                            settled = None
+                        elif joints.ts - settled >= 0.2:
+                            return
+                    else:
+                        settled = None
+                    previous = joints
+            else:
+                previous = settled = None
+            time.sleep(0.02)
+        if pending:
+            raise ManipulationError("busy", "Previous arm command is still retiring")
+        if not inactive:
+            raise ManipulationError("busy", "Native motion has not stopped")
+        raise ManipulationError("stale_feedback", "Fresh stationary feedback after controlled stop unavailable")
+
+    def _run_priority_reset(self, request: PriorityReset) -> None:
+        try:
+            with self.lock:
+                self._require_priority_reset(request)
+            if not request.interrupted:
+                coordinator = self.adapter.module._control_coordinator
+                if not self._effect_dispatch.acquire(timeout=3):
+                    self.emergency_stop()
+                    raise ManipulationError("stopped", "Previous motion dispatch could not be retired")
+                try:
+                    coordinator.task_retire()
+                    self.clear_following()
+                    stopped = self.adapter.cancel()
+                    self.adapter.clear_planned_path()
+                finally:
+                    self._effect_dispatch.release()
+                if stopped.status.name in {"UNCERTAIN", "FAULT"}:
+                    self.emergency_stop()
+                    raise ManipulationError("stopped", "Controlled stop could not be confirmed")
+                request.interrupted = True
+            self._wait_for_reset_stop(request, time.time())
+            with self.lock:
+                self._require_priority_reset(request)
+                request.stage = "recover"
+
+            def return_to_reset() -> dict[str, Any]:
+                with self.lock:
+                    self._require_priority_reset(request)
+                    request.stage = "return"
+                result = self.zero.run(request.actor, request.group, request.speed, False)
+                with self.lock:
+                    self._require_priority_reset(request)
+                    request.stage = "verify"
+                return result
+
+            prepare = getattr(self.adapter.module, "prepare_commanded_zero", None)
+            if not callable(prepare):
+                prepare = self.adapter.module.prepare_routine_zero
+            result = prepare(
+                request.actor, request.group, None, return_to_reset, speed_scale=request.speed,
+            )
+            if result.get("status") != "completed":
+                raise ManipulationError("supported_release_blocked", result.get("message", "Reset blocked"))
+            with self.lock:
+                self._require_priority_reset(request)
+                request.stage = "completed"
+                self._rest_phase = "resting"
+        except Exception as exc:  # noqa: BLE001 — recovery failures remain observable
+            code = exc.code if isinstance(exc, ManipulationError) else "reset_blocked"
+            try:
+                evidence = self._reset_evidence(request.group, code)
+            except (ValueError, RuntimeError, OSError):
+                evidence = None
+            with self.lock:
+                request.return_failed = request.stage == "return"
+                request.stage = "blocked"
+                request.code = code
+                request.reason = str(exc)
+                request.evidence = evidence
+            logger.info("Priority Reset blocked", group=request.group, reason=str(exc))
+        finally:
+            with self.lock:
+                if self._return_thread is threading.current_thread():
+                    self._return_thread = None
+                if self._rest_phase == "returning":
+                    self._rest_phase = None
 
     def _checked_return(
         self, client_id: str, group: str, speed: float, shutdown: bool, *, automatic: bool,
     ) -> dict[str, Any]:
         try:
+            worker = threading.current_thread()
+            def return_if_current() -> dict[str, Any]:
+                with self.lock:
+                    if self._return_thread is not worker or self._return_cancelled:
+                        raise ManipulationError("retired", "Reset was superseded")
+                return self.zero.run(client_id, group, speed, shutdown)
+
             with self.lock:
                 if self._return_cancelled:
                     raise ManipulationError("retired", "Reset was interrupted")
                 epoch = self._control_epoch
-            result = self.adapter.module.prepare_routine_zero(
+            prepare = self.adapter.module.prepare_routine_zero
+            if not automatic and not shutdown:
+                prepare = getattr(self.adapter.module, "prepare_commanded_zero", prepare)
+            result = prepare(
                 client_id, group, epoch,
-                lambda: self.zero.run(client_id, group, speed, shutdown),
+                return_if_current,
+                speed_scale=min(speed, 0.2) if shutdown else speed,
             )
             with self.lock:
-                if not self._return_cancelled and result.get("status") == "completed":
-                    self._rest_phase = "resting"
-                    self._return_failure = None
+                if self._return_thread is worker and not self._return_cancelled:
+                    if result.get("status") == "completed":
+                        self._rest_phase = "resting"
+                        self._return_failure = None
+                    elif automatic:
+                        self._return_failure = result.get("message") or "Automatic return to Reset failed"
+                        self._return_retry_at = self._clock() + 5.0
             return cast("dict[str, Any]", result)
         except Exception as exc:
             if not automatic:
@@ -136,18 +471,20 @@ class ManipulationRuntime:
                     raise ManipulationError("busy", str(exc)) from exc
                 raise
             with self.lock:
-                if not self._return_cancelled:
+                if self._return_thread is worker and not self._return_cancelled:
                     if isinstance(exc, ManipulationError) and exc.code == "reset_workflow_retiring":
                         self._rest_deadline = self._clock()
                         return {"status": "busy", "message": str(exc)}
                     self._return_failure = str(exc)
+                    self._return_retry_at = self._clock() + 5.0
             logger.exception("Automatic return to Reset blocked", group=group)
             return {"status": "rejected", "message": str(exc)}
         finally:
             with self.lock:
-                if self._rest_phase == "returning":
-                    self._rest_phase = None
-                self._return_thread = None
+                if self._return_thread is threading.current_thread():
+                    if self._rest_phase == "returning":
+                        self._rest_phase = None
+                    self._return_thread = None
 
     def _fresh_motor_temperature(self, protection: dict[str, Any]) -> float | None:
         measured_at = protection.get("observed_at")
@@ -196,15 +533,16 @@ class ManipulationRuntime:
         with self.lock:
             expired = self._rest_deadline is not None and self._clock() >= self._rest_deadline
             needs_cooling_return = (
-                self._cooling and self._rest_phase != "resting" and self._return_failure is None
+                self._cooling and self._rest_phase != "resting" and self._clock() >= self._return_retry_at
             )
             if (
                 not self.started or not (expired or needs_cooling_return)
-                or self._return_thread is not None
+                or self._priority_reset_pending() or self._return_thread is not None
                 or self.session.stopped or self.session.cancelling or self.session.shutdown
                 or self.tasks.current is not None or self.operation.id is not None
                 or self._pending_native is not None or self.session.owner is not None
                 or self.following_tail is not None or self.planning.locked()
+                or protection.get("state") in {"paused", "fault"}
             ):
                 return
             worker = threading.Thread(
@@ -225,6 +563,16 @@ class ManipulationRuntime:
                 raise ManipulationError("busy", "native operation pending")
             self._admit_rest_motion()
             self.tasks.reserve(context)
+            request = self._priority_reset
+            if (
+                request is not None and self._return_thread is threading.current_thread()
+                and context.actor_session == request.actor
+                and self._retreat_contact is not None
+                and context.group_id == self._retreat_contact.context.group_id
+            ):
+                self._retreat_contact = replace(
+                    self._retreat_contact, context=context, previous_goal=None, can_plan=True,
+                )
             self._last_reset = None
         try:
             self.adapter.module._control_coordinator.task_reserve(context)
@@ -249,8 +597,6 @@ class ManipulationRuntime:
                 and self.operation.id is not None
             )
             self.tasks.retire(context)
-            if self._retreat_contact is not None and self._retreat_contact[0].identity == context.identity:
-                self._retreat_contact = None
             generation = self.session.generation
         if stop:
             self.emergency_stop(expected_generation=generation)
@@ -313,6 +659,11 @@ class ManipulationRuntime:
             return self.adapter.get_state()
         if action == "gripper_measurement":
             return self.fresh_gripper(context.group_id)
+        if action == "payload_identity":
+            with self.lock:
+                self.tasks.require(context)
+                payload = self.adapter.payload
+                return None if payload is None else [payload.object_id, payload.revision]
         if action == "gripper_measurements_since":
             history = getattr(self.adapter.module, "_get_group_gripper_measurements_since", None)
             if not callable(history):
@@ -322,6 +673,11 @@ class ManipulationRuntime:
             samples = history(group, body["after_ts"])
             self.tasks.require(context)
             return samples
+        if action == "released_contact":
+            with self.lock:
+                self.tasks.require(context)
+                permit = self._retreat_contact
+                return permit.geometry.name if permit is not None and permit.context.identity == context.identity else None
         if action == "full_scene_clear_at_feedback":
             feedback = self.fresh(context.group_id).joints
             scene = self.adapter.scene_snapshot()
@@ -334,7 +690,7 @@ class ManipulationRuntime:
                     raise ManipulationError("retired", "Scene changed during retreat verification")
                 self.tasks.require(context)
                 permit = self._retreat_contact
-                if collision_free and permit is not None and permit[0].identity == context.identity:
+                if collision_free and permit is not None and permit.context.identity == context.identity:
                     self._retreat_contact = None
             return bool(collision_free)
         if action == "list_planning_groups":
@@ -360,9 +716,89 @@ class ManipulationRuntime:
             return result
         raise ValueError("unsupported task observation")
 
+    def _release_contact_links(self, obstacle: Obstacle) -> tuple[str, ...]:
+        payload = self.adapter.payload
+        if payload is None or obstacle.name != f"placed:{payload.object_id}":
+            raise ValueError("Released object does not match the attached payload")
+        split, contacts = split_finger_sweeps(self.config.model)
+        if split is not self.config.model or not contacts:
+            raise ValueError("Released object requires separate finger sweep links")
+        return contacts
+
+    def _record_released_obstacle(
+        self, context: TaskContext, obstacle: Obstacle, links: tuple[str, ...],
+    ) -> None:
+        geometry = replace(obstacle, touch_links=())
+        if not self.adapter.module._world_monitor.add_obstacle(geometry):
+            raise ValueError("Could not register placed object for retreat")
+        self._retreat_contact = ReleasedContact(context, geometry, links) if links else None
+
+    def _require_current_release_evidence(self, context: TaskContext) -> None:
+        release = self._pending_release
+        if release is None or release.context.identity != context.identity:
+            return
+        if release.scene != self.adapter.scene_snapshot():
+            raise ExecutionNotStartedError(
+                "release_scene_changed", "Planning scene changed since release was checked",
+            )
+        try:
+            sample = self.fresh(context.group_id).joints
+        except ManipulationError as error:
+            raise ExecutionNotStartedError("release_start_changed", str(error)) from error
+        expected = dict(release.joints)
+        actual = dict(zip(sample.name, sample.position, strict=True))
+        if actual.keys() != expected.keys() or any(
+            not math.isclose(actual[name], target, rel_tol=0, abs_tol=RELEASE_START_TOLERANCE_RAD)
+            for name, target in expected.items()
+        ):
+            raise ExecutionNotStartedError("release_start_changed", "Arm moved since release was checked")
+
+    def _payload_effect(
+        self, context: TaskContext, action: str, body: dict[str, Any],
+    ) -> dict[str, str]:
+        if action == "prepare_payload_release":
+            obstacle = body["obstacle"]
+            links = self._release_contact_links(obstacle)
+            release_start = body.get("release_start")
+            if release_start is None:
+                sample = self.fresh(context.group_id).joints
+                release_start = dict(zip(sample.name, sample.position, strict=True))
+            self._pending_release = PendingRelease(
+                context, obstacle, self.adapter.payload.revision, links,
+                self.adapter.scene_snapshot(), tuple(release_start.items()),
+            )
+            return {"status": "completed"}
+        if action == "confirm_pending_release":
+            pending = self._pending_release
+            payload = self.adapter.payload
+            if (
+                pending is None or payload is None or pending.context.group_id != context.group_id
+                or pending.opening_dispatched_at is None or pending.revision != payload.revision
+                or pending.obstacle.name != f"placed:{payload.object_id}"
+            ):
+                return {"status": "absent"}
+            feedback = self.fresh_gripper(context.group_id)
+            if (
+                feedback is None or feedback[0] <= pending.opening_dispatched_at
+                or feedback[1] is None or not 0.95 <= feedback[1] <= 1
+            ):
+                raise ManipulationError("supported_release_blocked", "Fresh open jaw feedback unavailable")
+            self._record_released_obstacle(context, pending.obstacle, pending.links)
+            self.adapter.replace_payload(None)
+            self._pending_release = None
+            return {"status": "completed", "obstacle": pending.obstacle.name}
+        if action == "release_payload":
+            obstacle = body["obstacle"]
+            contacts = self._release_contact_links(obstacle) if body.get("scoped_finger_retreat") else ()
+            self._record_released_obstacle(context, obstacle, contacts)
+        self.adapter.replace_payload(body.get("payload"))
+        self._pending_release = None
+        return {"status": "completed"}
+
     def task_command(
         self, context: TaskContext, action: str, body: dict[str, Any], *,
         checked_transit: Any = None,
+        pickup_geometry: Obstacle | None = None,
     ) -> Any:
         result: Any
         self.tasks.require(context)
@@ -391,28 +827,12 @@ class ManipulationRuntime:
                     elif self._rest_phase != phase:
                         raise ValueError("This task already armed idle return")
                 result = {"status": "completed"}
-            elif action in ("set_payload", "release_payload"):
+            elif action in {
+                "set_payload", "prepare_payload_release", "release_payload", "confirm_pending_release",
+            }:
                 with self.tasks.lock:
                     self.tasks.require(context)
-                    if action == "release_payload":
-                        obstacle = body["obstacle"]
-                        contacts: tuple[str, ...] = ()
-                        if body.get("scoped_finger_retreat") is True:
-                            payload = self.adapter.payload
-                            if payload is None or obstacle.name != f"placed:{payload.object_id}":
-                                raise ValueError("Released object does not match the attached payload")
-                            split, contacts = split_finger_sweeps(self.config.model)
-                            if split is not self.config.model or not contacts:
-                                raise ValueError("Released object requires separate finger sweep links")
-                        if not self.adapter.module._world_monitor.add_obstacle(
-                            replace(obstacle, touch_links=())
-                        ):
-                            raise ValueError("Could not register placed object for retreat")
-                        self._retreat_contact = (
-                            (context, obstacle.name, contacts, None) if contacts else None
-                        )
-                    self.adapter.replace_payload(body.get("payload"))
-                result = {"status": "completed"}
+                    result = self._payload_effect(context, action, body)
             elif action == "clear_retreat_obstacle":
                 name = body["name"]
                 if not isinstance(name, str) or not name.startswith("placed:"):
@@ -420,7 +840,7 @@ class ManipulationRuntime:
                 self.tasks.effect(
                     context, lambda: self.adapter.module._world_monitor.remove_obstacle(name)
                 )
-                if self._retreat_contact is not None and self._retreat_contact[1] == name:
+                if self._retreat_contact is not None and self._retreat_contact.geometry.name == name:
                     self._retreat_contact = None
                 result = {"status": "completed"}
             elif action == "plan_to_poses":
@@ -437,24 +857,42 @@ class ManipulationRuntime:
                 "plan_to_joints", "plan_grasp_transit", "plan_absolute_cartesian",
                 "plan_retreat_after_release",
             }:
-                options = {}
+                options: dict[str, Any] = {}
                 continuation = None
                 prefer_extended = False
                 used_extension = False
+                if pickup_geometry is not None:
+                    if (
+                        action not in {"plan_grasp_transit", "plan_absolute_cartesian"}
+                        or not pickup_geometry.name.startswith("observed:")
+                        or self.adapter.payload is not None
+                    ):
+                        raise ValueError("Pickup contact requires an unladen selected observation")
+                    model, links = split_finger_sweeps(self.config.model)
+                    if model is not self.config.model or not links:
+                        raise ValueError("Pickup contact requires separate finger sweep links")
+                    options["retreat_contact"] = (pickup_geometry.name, links)
+                    options["retreat_geometry"] = pickup_geometry
                 if action == "plan_retreat_after_release":
                     permit = self._retreat_contact
-                    if permit is None or (permit[0].identity, permit[1]) != (context.identity, body.get("obstacle")):
+                    if (
+                        permit is None or not permit.can_plan
+                        or (permit.context.identity, permit.geometry.name) != (
+                            context.identity, body.get("obstacle"),
+                        )
+                    ):
                         raise ValueError("No released object contact permit for this task")
-                    previous_goal = permit[3]
+                    previous_goal = permit.previous_goal
                     if (previous_goal is not None) != (body.get("retreat_extension") is True):
                         raise ValueError("No released object contact permit for this retreat stage")
                     if previous_goal is None:
                         retreat_target = self.pose(body)
-                        continuation = (*permit[:3], retreat_target)
+                        continuation = replace(permit, previous_goal=retreat_target)
                         prefer_extended = body.get("prefer_extended_retreat") is True
                     else:
                         retreat_target = extend_released_retreat(previous_goal)
-                    options["retreat_contact"] = permit[1:3]
+                    options["retreat_contact"] = (permit.geometry.name, permit.links)
+                    options["retreat_geometry"] = permit.geometry
                 self.fresh(context.group_id)
                 with self.lock:
                     self.require_owner(context.actor_session, context.group_id)
@@ -465,23 +903,29 @@ class ManipulationRuntime:
                     if not self.planning.acquire(blocking=False):
                         raise ManipulationError("busy", "planning pending")
                     if action == "plan_retreat_after_release":
-                        self._retreat_contact = None
+                        assert permit is not None
+                        self._retreat_contact = replace(permit, can_plan=False)
                     self.session.generation += 1
                     generation = self.session.generation
                     self.operation.clear()
                 try:
                     if action == "plan_to_joints":
-                        result_plan = self.adapter.plan_to_joints(
-                            {
-                                context.group_id: JointState(
-                                    name=list(body["joints"]),
-                                    position=list(body["joints"].values()),
-                                )
-                            },
-                            speed_scale=body.get(
-                                "speed_scale", getattr(self.config, "default_speed_scale", 1.0)
-                            ),
+                        targets = {
+                            context.group_id: JointState(
+                                name=list(body["joints"]),
+                                position=list(body["joints"].values()),
+                            )
+                        }
+                        speed = body.get(
+                            "speed_scale", getattr(self.config, "default_speed_scale", 1.0)
                         )
+                        if checked_transit is None:
+                            result_plan = self.adapter.plan_to_joints(targets, speed_scale=speed)
+                        else:
+                            result_plan = self.adapter._plan(
+                                "plan_to_joints", targets, speed_scale=speed,
+                                checked_transit=checked_transit,
+                            )
                     elif action == "plan_grasp_transit":
                         if checked_transit is not None:
                             options["checked_transit"] = checked_transit
@@ -494,6 +938,8 @@ class ManipulationRuntime:
                             **options,
                         )
                     else:
+                        if action == "plan_retreat_after_release" and checked_transit is not None and not prefer_extended:
+                            options["checked_transit"] = checked_transit
                         target = retreat_target if action == "plan_retreat_after_release" else self.pose(body)
                         retreat_scene = self.adapter.scene_snapshot() if prefer_extended else None
                         result_plan = self.adapter._plan(
@@ -530,8 +976,8 @@ class ManipulationRuntime:
                         if generation != self.session.generation:
                             raise ManipulationError("retired", "task planning retired")
                         self.operation.plan = cast("PlanPreview", result)
-                        if continuation is not None and not used_extension:
-                            self._retreat_contact = continuation
+                        if continuation is not None and not used_extension and result_plan.succeeded:
+                            self._retreat_contact = replace(continuation, plan_id=result["plan_id"])
                 finally:
                     self.planning.release()
             elif action == "execute_retained_plan":
@@ -547,6 +993,17 @@ class ManipulationRuntime:
                 try:
                     result = self.execute(context.actor_session, context.group_id, body, None)
                 except ExecutionNotStartedError as exc:
+                    if exc.code == "pregrasp_start_changed":
+                        with self.lock:
+                            self.tasks.require(context)
+                            permit = self._retreat_contact
+                            if (
+                                permit is not None and permit.context.identity == context.identity
+                                and permit.plan_id == plan["plan_id"] == body.get("plan_id")
+                            ):
+                                self._retreat_contact = replace(
+                                    permit, previous_goal=None, plan_id=None,
+                                )
                     return {"status": "rejected", "code": exc.code, "message": str(exc)}
                 finally:
                     trajectory_task_context.reset(token)
@@ -564,10 +1021,25 @@ class ManipulationRuntime:
                     task = self.adapter.module._group_gripper_task(group)
                     if task is None:
                         raise ValueError("no unique native gripper task")
-                    ok = self.adapter.module._control_coordinator.task_gripper(
-                        context, task, body["value"]
-                    )
+                    def dispatch_gripper() -> Any:
+                        self._require_current_release_evidence(context)
+                        release = self._pending_release
+                        if (
+                            release is not None and release.context.identity == context.identity
+                            and body["value"] >= .95
+                        ):
+                            self._pending_release = replace(release, opening_dispatched_at=time.time())
+                        accepted = self.adapter.module._control_coordinator.task_gripper(
+                            context, task, body["value"],
+                        )
+                        if not accepted:
+                            self._pending_release = release
+                        return accepted
+
+                    ok = self.dispatch_motion(pending.generation, dispatch_gripper)
                     result = {"status": "completed" if ok else "rejected"}
+                except ExecutionNotStartedError as exc:
+                    return {"status": "rejected", "code": exc.code, "message": str(exc)}
                 finally:
                     with self.lock:
                         if self._pending_native == pending:
@@ -608,7 +1080,7 @@ class ManipulationRuntime:
                 return
             prior = self._control_epoch
             changed = prior is not None and prior != epoch
-        if changed:
+        if changed and not self._priority_reset_pending():
             self.emergency_stop()
         with self.lock:
             prior = self._control_epoch
@@ -686,6 +1158,10 @@ class ManipulationRuntime:
         if retire_generation is not None:
             self.retire_following(retire_generation)
 
+    def _feedback_faulted(self) -> bool:
+        protection = self.adapter.protection
+        return protection.get("state") == "fault" and protection.get("resumable") is False
+
     def fresh(
         self, group: str, *, state: ManipulationSnapshot | None = None,
     ) -> PlanningGroupState:
@@ -694,7 +1170,7 @@ class ManipulationRuntime:
         observed = state.groups.get(group)
         if observed is None:
             raise ManipulationError("rejected", "unknown planning group")
-        if observed.joints is None or not measurement_is_fresh(
+        if self._feedback_faulted() or observed.joints is None or not measurement_is_fresh(
             observed.joints.ts, time.time(), self.config.feedback_max_age_s
         ):
             raise ManipulationError("stale_feedback", "joint feedback is stale or unavailable")
@@ -809,8 +1285,8 @@ class ManipulationRuntime:
         task = self.tasks.current
         task_owner = task is not None and (task.actor_session, task.group_id) == (client_id, group)
         if (
-            self._return_thread is not None and self._return_thread is not threading.current_thread()
-            and not task_owner
+            (self._priority_reset_pending() or self._return_thread is not None)
+            and self._return_thread is not threading.current_thread() and not task_owner
         ):
             raise ManipulationError("busy", "Arm is returning to Reset")
         if task is not None and not task_owner:
@@ -909,8 +1385,6 @@ class ManipulationRuntime:
             self.retire()
             self.session.claim(client_id, group)
             self.operation.begin(uuid4().hex, "parking" if shutdown else "resetting")
-            if shutdown:
-                self.session.request_shutdown()
             return self.session.generation
 
     def require_zero_current(self, generation: int) -> None:
@@ -932,12 +1406,15 @@ class ManipulationRuntime:
                 raise ValueError(ready.message)
 
     def quiesce_zero(self, generation: int) -> None:
+        with self.lock:
+            self.require_zero_current(generation)
+            self.session.request_shutdown()
         self.adapter.quiesce()
         with self.lock:
             self.require_zero_current(generation)
             self.session.confirm_quiesced(generation)
 
-    def fail_zero(self, generation: int, shutdown: bool) -> None:
+    def fail_zero(self, generation: int) -> None:
         with self.lock:
             current = self.session.generation == generation and not self.session.stopped
         if not current:
@@ -953,11 +1430,6 @@ class ManipulationRuntime:
             current = self.session.generation == generation
             if current and not ready.succeeded:
                 self.session.latch_stop()
-        if current and ready.succeeded and shutdown:
-            self.adapter.quiesce()
-            with self.lock:
-                if self.session.generation == generation:
-                    self.session.confirm_quiesced(generation)
 
     def finish_zero(self, generation: int) -> None:
         with self.lock:
@@ -988,30 +1460,37 @@ class ManipulationRuntime:
         message = decode_request({**request, "request_id": "domain"})
         action, group, body = message.action, message.group_id, message.payload
         with self.lock:
+            priority = action == "reset_joints" and self.priority_reset_enabled
             if "authority_epoch" in request and (
                 request["authority_epoch"] != self._control_epoch
-                or time.monotonic() >= self._control_deadline
+                or (not priority and time.monotonic() >= self._control_deadline)
             ):
                 raise ManipulationError("retired", "control plane retired")
-            if action != "cancel" and (
-                self._return_thread is not None
+            if not priority and action not in {"cancel", "resume"} and (
+                self._priority_reset_pending()
+                or self._return_thread is not None
                 or (
                     action in {"acquire", "update", "gripper", "execute", "reset_joints", "prepare_shutdown"}
                     and self._rest_deadline is not None and self._clock() >= self._rest_deadline
                 )
             ):
                 raise ManipulationError("busy", "Arm is returning to Reset")
-            if self.tasks.current is not None and action != "cancel":
+            if not priority and self.tasks.current is not None and action != "cancel":
                 raise ManipulationError("busy", "trusted task owns manipulation")
             if getattr(self.adapter, "payload", None) is not None and action in {"acquire", "update", "gripper"}:
                 raise ManipulationError("rejected", "Use checked placement while holding an object")
             prior_lease = self.authority().lease
-            admission = self.authority().admit(request)
+            admission = None if priority else self.authority().admit(request)
             handover = admission is not None and (
                 self.following_tail is not None
                 or (prior_lease != admission.lease and self.session.token is not None)
             )
             generation = self.session.generation
+        if priority:
+            return self._request_priority_reset(
+                client_id, group, body["speed_scale"], request.get("authority_epoch"),
+                request.get("authority_revision", -1),
+            )
         if handover and not self.retire_following(generation):
             raise ManipulationError("retired", "handover retired")
         if action in {"reset_joints", "prepare_shutdown"}:
@@ -1081,10 +1560,17 @@ class ManipulationRuntime:
                 # Invalidate the editor's advisory work while preserving the robot's idle hold.
                 self.retire()
                 return {"status": "aborted", "message": "Arm already idle"}
+            auto_return = preserve_idle and getattr(getattr(self.adapter, "module", None), "idle_return_group", None) is not None
+            if auto_return and (self._return_thread is not None or self._priority_reset_pending()):
+                return {"status": "aborted", "message": "Reset recovery remains active"}
             task = self.tasks.current
-            return_interrupted = self._return_thread is not None
+            return_interrupted = self._return_thread is not None or self._priority_reset_pending()
+            reset = self._priority_reset
+            cancel_failed_return = (
+                client_id is not None and reset is not None and reset.return_failed
+                and not self._cooling and self._can_retry_priority_reset()
+            )
             self.tasks.retire()
-            self._retreat_contact = None
             self._interrupt_rest()
             was_stopped = self.session.begin_cancel()
             self.retire()
@@ -1098,6 +1584,7 @@ class ManipulationRuntime:
             with self.lock:
                 self.session.cancelling = False
         with self.lock:
+            confirmed = result.status.name not in {"UNCERTAIN", "FAULT"}
             self.session.finish_cancel(
                 generation,
                 # An explicit Stop during a spatial task keeps later commands
@@ -1105,8 +1592,20 @@ class ManipulationRuntime:
                 was_stopped=was_stopped or return_interrupted or (
                     client_id is not None and (task is not None or self._cooling)
                 ),
-                confirmed=result.status.name not in {"UNCERTAIN", "FAULT"},
+                confirmed=confirmed,
             )
+            # Only an explicit, confirmed Stop of a failed return relinquishes
+            # Reset ownership. A running return or disconnect stays recoverable.
+            if (
+                confirmed and cancel_failed_return and self._priority_reset is reset
+                and self.session.generation == generation
+            ):
+                self._priority_reset = None
+            if (
+                auto_return and confirmed and not self.session.stopped and not self.session.shutdown
+                and self.session.generation == generation
+            ):
+                self._rest_deadline = self._clock() + 30.0
         return {"status": result.status.name.lower(), "message": result.message}
 
     def plan_or_evaluate(
@@ -1315,7 +1814,10 @@ class ManipulationRuntime:
                     raise ManipulationError("stopped", "native resume was not confirmed")
             elif action == "gripper":
                 self.adapter.clear_planned_path()
-                result = self.adapter.set_gripper_position(body["value"], planning_group=group)
+                result = self.dispatch_motion(
+                    generation,
+                    lambda: self.adapter.set_gripper_position(body["value"], planning_group=group),
+                )
             else:
                 result = self.adapter.cancel()
             with self.lock:
@@ -1397,7 +1899,9 @@ class ManipulationRuntime:
                         self.tasks.require(task_context)
                     except ValueError as exc:
                         raise ExecutionNotStartedError("retired", str(exc)) from exc
-            result = self.adapter.execute(blocking=False, plan_id=body["plan_id"])
+            result = self.dispatch_motion(
+                generation, lambda: self.adapter.execute(blocking=False, plan_id=body["plan_id"]),
+            )
         except ExecutionNotStartedError:
             with self.lock:
                 if generation == self.session.generation:
@@ -1475,14 +1979,12 @@ class ManipulationRuntime:
             if time.time() - body["ts"] > 0.5:
                 return {"status": "following"}
         task = self.config.following_tasks[group]
-        failure = self.adapter.task_invoke(
-            task,
-            "set_target",
-            {
-                "pose": self.pose(body),
-                "value": body["speed_scale"],
-                "t_now": None,
-            },
+        failure = self.dispatch_motion(
+            epoch,
+            lambda: self.adapter.task_invoke(
+                task, "set_target",
+                {"pose": self.pose(body), "value": body["speed_scale"], "t_now": None},
+            ),
         )
         with self.lock:
             if epoch != self.session.generation or self.session.stopped:
@@ -1601,14 +2103,17 @@ class ManipulationRuntime:
                 "paused",
                 "fault",
             }
-            return {
-                "available": False,
-                "message": "Waiting for arm feedback",
-                "protection": protection,
-                "stopped": self.session.stopped or faulted,
-                "stop_confirmed": self.session.stop_confirmed,
-            }
+            with self.lock:
+                return {
+                    "available": False,
+                    "message": "Waiting for arm feedback",
+                    "protection": protection,
+                    "stopped": self.session.stopped or faulted,
+                    "stop_confirmed": self.session.stop_confirmed,
+                    **self._priority_reset_snapshot(),
+                }
         state = self.adapter.get_state()
+        feedback_faulted = self._feedback_faulted()
         groups = self.adapter.list_planning_groups()
         if self.descriptor is None:
             display_model = getattr(self.config, "display_model", None) or self.config.model.model
@@ -1675,7 +2180,7 @@ class ManipulationRuntime:
                 "observations": {
                     key: {
                         "joints": self.joints(value.joints),
-                        "measured_at": feedback.ts if value.joints else None,
+                        "measured_at": feedback.ts if value.joints and not feedback_faulted else None,
                         "pose": self.pose_wire(value.end_effector_pose),
                         "gripper": value.gripper_position,
                         "gripper_target": self.adapter.gripper_target,
@@ -1729,6 +2234,7 @@ class ManipulationRuntime:
                 or self.operation.failed_id,
             }
 
+            result.update(self._priority_reset_snapshot())
             phase = self._rest_phase
             manual_motion_pending = phase == "manual_idle" and (
                 self.operation.id is not None or self._pending_native is not None
@@ -1806,7 +2312,6 @@ class ManipulationRuntime:
                 if self._estop_admission is None or revision >= self._estop_admission[1]:
                     self._estop_admission = (epoch, revision)
             self.tasks.retire()
-            self._retreat_contact = None
             self._interrupt_rest()
             self.session.latch_stop()
             self.retire()
@@ -1857,6 +2362,7 @@ class ManipulationRuntime:
             )
             expired = (
                 active
+                and not self._priority_reset_pending()
                 and self._control_epoch is not None
                 and time.monotonic() >= self._control_deadline
             )
@@ -1878,6 +2384,7 @@ class ManipulationRuntime:
         else:
             self.check_control_lease()
         self._observe_rest(protection)
+        self._advance_priority_reset()
         if protection_stop:
             return
         with self.lock:
@@ -1904,14 +2411,13 @@ class ManipulationRuntime:
                         current = generation == self.session.generation and not self.session.stopped
                     if current:
                         task = self.config.following_tasks[tail.group_id]
-                        self.adapter.task_invoke(
-                            task,
-                            "set_target",
-                            {
-                                "pose": self.pose(tail.body),
-                                "value": tail.body["speed_scale"],
-                                "t_now": None,
-                            },
+                        body = tail.body
+                        self.dispatch_motion(
+                            generation,
+                            lambda: self.adapter.task_invoke(
+                                task, "set_target",
+                                {"pose": self.pose(body), "value": body["speed_scale"], "t_now": None},
+                            ),
                         )
                         failure = self.adapter.task_invoke(task, "get_failure", {})
                         if isinstance(failure, (str, dict)) and failure:
@@ -1955,6 +2461,9 @@ class ManipulationRuntime:
             stopped = self.session.stopped
         finished = operation.advance(
             self.adapter, stopped=stopped, feedback_max_age_s=self.config.feedback_max_age_s,
+            gripper_effect=lambda group, value: self.dispatch_motion(
+                generation, lambda: self.adapter.set_gripper_position(value, planning_group=group),
+            ),
             task_endpoint_samples=lambda group, after: self._owned_endpoint_samples(
                 generation, operation_id, group, after,
             ),
@@ -1971,12 +2480,21 @@ class ManipulationRuntime:
         def owns() -> bool:
             with self.lock, self.tasks.lock:
                 task, plan = self.tasks.current, self.operation.plan
+                request = self._priority_reset
+                reset_owner = request is not None and task is not None and (
+                    task.actor_session == request.actor and self._priority_reset_pending()
+                )
                 return (
                     not self.session.stopped and self.session.generation == generation
                     and self.operation.id == operation_id and task is not None
                     and plan is not None and task.group_id == group
-                    and task.control_epoch == self._control_epoch
-                    and time.monotonic() < min(task.deadline, self._control_deadline)
+                    and (
+                        reset_owner or (
+                            task.control_epoch == self._control_epoch
+                            and time.monotonic() < self._control_deadline
+                        )
+                    )
+                    and time.monotonic() < task.deadline
                     and self.adapter.protection.get("state") not in {"paused", "fault"}
                     and (plan.get("task_id"), plan.get("task_generation"))
                     == (task.task_id, task.task_generation)

@@ -4,8 +4,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   ExecutionTrace, PoweredHoldMonitor, ResetReceipt, ScanReceipt, canCorrectRestingPlacement, motorCooldown, placementVerification, poll,
   BenchPreflightMiss, requiresAdvisoryPreview, retryMeasuredPlacement, retryPreflight,
-  placementForObservation, reusableRestingObservation, selectFreshScanTarget, selectPlacement, validateConfig,
-  verifiedHome, verifiedPickupStart, verifiedRoutineHome,
+  placementForObservation, planDisplacementForObservation, reusableRestingObservation, selectFreshScanTarget,
+  selectPlacement, validateConfig, verifyStagedDestination,
+  nonresumableProtectionReason, resetAdmissionAction, verifiedPhysicalAttempt, verifiedHome, verifiedPickupStart, verifiedRoutineHome,
 } from "./run-webxr-bench.mjs";
 
 test("Reset waits for the matching terminal controller reply", () => {
@@ -50,12 +51,21 @@ test("only the matched completed scan ends an empty detection", () => {
   assert.match(receipt.failure, /no detections/);
 });
 
-test("placement scoring uses the fresh resting object's horizontal error", () => {
+test("placement scoring checks horizontal error and height of the fresh resting object", () => {
   const target = [0, 0, .05];
-  const resting = { position: [.015, .020, .03], observation_revision: 9 };
-  assert.equal(placementVerification(target, resting).verified, true);
-  assert.equal(placementVerification(target, resting).observation_revision, 9);
-  assert.equal(placementVerification(target, { ...resting, position: [.015, .021, .03] }).verified, false);
+  const source = { object_id: "one", observation_revision: 8 };
+  const resting = { object_id: "one", position: [.015, .020, .03], observation_revision: 9 };
+  assert.equal(placementVerification(target, resting, source).verified, true);
+  assert.equal(placementVerification(target, resting, source).observation_revision, 9);
+  assert.equal(placementVerification(target, { ...resting, position: [.015, .021, .03] }, source).verified, false);
+  const wrongHeight = placementVerification(target, { ...resting, position: [.015, .020, .08] }, source);
+  assert.equal(wrongHeight.verified, false);
+  assert.match(wrongHeight.reason, /height missed the target support/);
+  for (const mismatch of [{ object_id: "two" }, { observation_revision: 8 }]) {
+    const result = placementVerification(target, { ...resting, ...mismatch }, source);
+    assert.equal(result.verified, false);
+    assert.equal(result.resting_m, undefined);
+  }
 });
 
 test("the next step reuses only a fresh, unique resting observation still in the scene", () => {
@@ -80,6 +90,11 @@ test("a completed scan retries a missing target only after its full fresh scene 
     /Fresh scan did not detect/);
   assert.equal(selectFreshScanTarget(prior, { revision: 4, objects: [next, other] }, 2, "^apple$"),
     next);
+  assert.equal(selectFreshScanTarget(prior, { revision: 4, objects: [next] }, 1, "^apple$", { one: 5 }),
+    null);
+  const matched = { ...old, observation_revision: 5 };
+  assert.equal(selectFreshScanTarget(prior, { revision: 5, objects: [matched] }, 1, "^apple$", { one: 5 }),
+    matched);
 });
 
 test("a measured miss can retry the original target anywhere inside the checked workspace", () => {
@@ -191,14 +206,16 @@ test("a lost task receipt reconciles only through a matched status request", () 
     type: "spatial_intent_request", action: "status", request_id: "query", ...target,
   });
   trace.observe("framereceived", {
-    type: "spatial_task", task_id: "new", outcome: "failed", reason: "Grasp did not fit",
+    type: "spatial_task", task_id: "new", outcome: "failed", reason: "Return blocked",
+    object_release_verified: true, placement_verified: true, arm_recovery_verified: false,
   });
   assert(trace.observe("framereceived", {
     type: "spatial_intent_result", request_id: "query", status: "accepted", task_id: "new",
   }));
   assert.deepEqual(attempt, {
     request_id: "execute", task_id: "new", outcome: "failed",
-    reason: "Grasp did not fit", uncertain: false,
+    reason: "Return blocked", uncertain: false,
+    object_release_verified: true, placement_verified: true, arm_recovery_verified: false,
   });
 });
 
@@ -298,6 +315,19 @@ test("preflight retries never consume fatal errors or run after interruption", a
   assert.equal(calls, 2);
 });
 
+test("physical batch success requires motion, verified placement, and settled recovery", () => {
+  const complete = {
+    outcome: "completed", arm_moved: true, ready_verified: true, placement: { verified: true },
+  };
+  assert(verifiedPhysicalAttempt(complete));
+  assert(verifiedPhysicalAttempt({ ...complete, ready_verified: false, home_verified: true }));
+  for (const incomplete of [
+    undefined, { ...complete, outcome: "failed" }, { ...complete, arm_moved: false },
+    { ...complete, ready_verified: false }, { ...complete, uncertain: true },
+    { ...complete, placement: { verified: false }, placement_verified: true },
+  ]) assert.equal(verifiedPhysicalAttempt(incomplete), false);
+});
+
 test("outer Place repeats only a measured miss after a confirmed completion and Reset", () => {
   const policy = { mode: "workspace", min_m: [-0.1, -0.4, 0.01], max_m: [0.1, -0.2, 0.05] };
   const locked = { choice: { authorization: policy }, target: { position: [0, -0.3, 0.02] } };
@@ -338,6 +368,22 @@ test("bench cooldown uses fresh hottest motor feedback and resumes at 55 degrees
   assert.deepEqual(motorCooldown(state, group, now, true), { temperature_c: 55, wait: false });
 });
 
+test("priority Reset admission can record a blocker when Resume is unavailable", () => {
+  assert.equal(resetAdmissionAction({ stopped: true, canReset: true, canResume: false }), "reset");
+  assert.equal(resetAdmissionAction({ stopped: true, canReset: true, canResume: true }), "resume");
+  assert.equal(resetAdmissionAction({ stopped: true, canReset: false, canResume: false }), null);
+  assert.equal(resetAdmissionAction({ stopped: false, canReset: true, canResume: false }), "reset");
+});
+
+test("pickup polling can stop on explicit nonresumable protection", () => {
+  const reason = "OpenYAM feedback failed: send buffer full after retries";
+  assert.equal(nonresumableProtectionReason({
+    protection: { state: "fault", reason, resumable: false },
+  }), reason);
+  for (const protection of [{ state: "paused", resumable: true }, { state: "normal" }, undefined])
+    assert.equal(nonresumableProtectionReason({ protection }), null);
+});
+
 test("only a thermal derate can qualify as reset while cooling", () => {
   const group = "manipulator";
   const joints = { "arm/yam_joint1": 0 };
@@ -372,4 +418,129 @@ test("routine Reset requires a fresh open jaw observation alongside home joints"
   observation.gripper = 1;
   assert.equal(verifiedRoutineHome(state, "arm", joints, 10.1, false, 10.05), null);
   assert(verifiedRoutineHome(state, "arm", joints, 10.1, false, 10));
+});
+
+test("the placement margin rejects edge targets while admitting a safe pickup outside it", () => {
+  const authorization = {
+    mode: "workspace", min_m: [-.14, -.53, .009], max_m: [.14, -.15, .08],
+    destination_bounds: { min_m: [-.11, -.505, .009], max_m: [.11, -.175, .08] },
+  };
+  const makeAttempt = shift_m => ({ authorization, shift_m });
+  const inward = placementForObservation(makeAttempt([-.2, 0, 0]), {
+    position: [.114, -.213, .017], orientation: [0, 0, 0, 1],
+  });
+  assert.equal(inward.target.position[0], .114 - .2);
+  assert.throws(() => placementForObservation(makeAttempt([.2, 0, 0]), {
+    position: [-.086, -.213, .017], orientation: [0, 0, 0, 1],
+  }), /Destination left the checked placement area/);
+});
+
+test("a batch preserves one metric displacement and optional bearing or range per object attempt", () => {
+  const authorization = { mode: "workspace", min_m: [-1, -1, -1], max_m: [1, 1, 1] };
+  const input = {
+    output: "output", group: "arm", home_joints: { joint: 0 },
+    webxr_url: "https://127.0.0.1:8080", live_color_file: "live.json", camera_pose_file: "pose.json",
+    batch: { object: "wood block", count: 2, distance_m: .2, bearing_deg: 90, speed_scale: .75, authorization },
+  };
+  const config = validateConfig(input, "/tmp");
+  assert.deepEqual(config.attempts.map(attempt => attempt.id), ["01", "02"]);
+  assert.equal(config.attempts[0].target, "^wood block$");
+  assert.equal(config.attempts[0].scan_label, "wood block");
+  assert.equal(config.attempts[0].displacement.distance_m, .2);
+  assert.equal(config.attempts[0].displacement.bearing_deg, 90);
+  assert.equal(config.attempts[0].speed_scale, .75);
+  assert.equal(config.attempts[0].shift_m, undefined);
+  const ranged = validateConfig({
+    ...input, batch: { ...input.batch, bearing_deg: undefined, range_m: [.18, .22] },
+  }, "/tmp");
+  assert.deepEqual(ranged.attempts[0].displacement.range_m, [.18, .22]);
+  assert.equal(ranged.attempts[0].displacement.bearing_deg, undefined);
+  assert.deepEqual(validateConfig(ranged, "/tmp"), ranged);
+  assert.throws(() => validateConfig({
+    ...input, batch: { ...input.batch, range_m: [.21, .22] },
+  }, "/tmp"), /range_m containing distance_m/);
+  assert.throws(() => validateConfig({ ...input, attempts: [] }, "/tmp"),
+    /Specify a batch or explicit attempts/);
+});
+
+test("metric placement rejects a staged pose that differs from its checked destination", () => {
+  const attempt = { displacement: { distance_m: .1 } };
+  const target = [.1, -.4, .04];
+  assert.doesNotThrow(() => verifyStagedDestination(attempt, target, [.10005, -.4, .04], false));
+  assert.throws(() => verifyStagedDestination(attempt, target, [.11, -.4, .04], false),
+    BenchPreflightMiss);
+  assert.throws(() => verifyStagedDestination({}, target, [.11, -.4, .04], true),
+    BenchPreflightMiss);
+});
+
+test("batch displacement uses the advisory tool and stages in the observation frame", async () => {
+  const displacement = { distance_m: .2, bearing_deg: 0, range_m: [.18, .22] };
+  const authorization = { mode: "workspace", min_m: [-1, -1, -1], max_m: [1, 1, 1] };
+  const attempt = { displacement, authorization, speed_scale: .75 };
+  const observed = {
+    object_id: "cube", observation_revision: 3, position: [.1, -.4, .04],
+    orientation: [0, 0, Math.SQRT1_2, Math.SQRT1_2],
+  };
+  const signal = new AbortController().signal;
+  const makeRequest = overrides => async (url, options) => {
+    assert.equal(url, "http://127.0.0.1:9990/mcp");
+    const packet = JSON.parse(options.body);
+    assert.deepEqual(packet.params, {
+      name: "preview_object_displacement",
+      arguments: {
+        ...displacement, object_id: "cube", observation_revision: 3,
+        placement_bounds: [authorization.min_m, authorization.max_m],
+        localized_source_position: observed.position,
+        localized_source_orientation: observed.orientation,
+      },
+    });
+    return new Response(JSON.stringify({
+      jsonrpc: "2.0", id: packet.id,
+      result: { structuredContent: { message: "no supported route", metadata: {
+        success: true, object_id: "cube", observation_revision: 3,
+        object_offset_m: [.19, 0, 0], workbench_offset_m: [.19, 0, 0], speed_scale: .75,
+        ...overrides,
+      } } },
+    }));
+  };
+
+  const placement = await planDisplacementForObservation(attempt, observed, signal, makeRequest({}));
+  assert(Math.abs(placement.target.position[0] - .1) < 1e-10);
+  assert(Math.abs(placement.target.position[1] + .21) < 1e-10);
+  assert.deepEqual(placement.target.orientation, observed.orientation);
+  await assert.rejects(planDisplacementForObservation(attempt, observed, signal,
+    makeRequest({ success: false, closest_feasible_m: [.2, -.3, .04] })), error => {
+    assert(error instanceof BenchPreflightMiss);
+    assert.match(error.message, /no supported route/);
+    assert.deepEqual(error.closestFeasible, [.2, -.3, .04]);
+    return true;
+  });
+  await assert.rejects(planDisplacementForObservation(attempt, observed, signal,
+    makeRequest({ observation_revision: 4 })), /Source observation changed/);
+  await assert.rejects(planDisplacementForObservation(attempt, observed, signal,
+    makeRequest({ object_offset_m: [.15, 0, 0] })), /does not match.*displacement/);
+  await assert.rejects(planDisplacementForObservation(attempt, observed, signal,
+    makeRequest({ workbench_offset_m: [0, .19, 0] })), /does not match.*bearing/);
+  await assert.rejects(planDisplacementForObservation(attempt, observed, signal,
+    makeRequest({ speed_scale: 1 })), /profile does not match.*speed/);
+});
+
+test("Reset matches the native operation and retains the reason when recovery remains blocked", () => {
+  const receipt = new ResetReceipt();
+  const request = { action: "reset_joints", request_id: "reset-current" };
+  receipt.observe("framesent", { ...request, type: "manipulation_request" }, 10);
+  receipt.observe("framereceived", {
+    ...request, type: "manipulation_result", status: "accepted",
+    reset_operation: { id: "reset-op", stage: "interrupt" },
+  }, 11);
+  const state = { type: "manipulation_state" };
+  receipt.observe("framereceived", {
+    ...state, reset_operation: { id: "previous-op", stage: "completed" },
+  }, 12);
+  assert.equal(receipt.result, undefined);
+  const operation = { id: "reset-op", stage: "blocked", reason: "Bench support occupied" };
+  receipt.observe("framereceived", { ...state, reset_operation: operation }, 13);
+  assert.equal(receipt.result.status, "blocked");
+  assert.equal(receipt.result.message, operation.reason);
+  assert.equal(receipt.result.reset_operation.id, "reset-op");
 });

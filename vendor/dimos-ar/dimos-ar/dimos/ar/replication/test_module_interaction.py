@@ -887,3 +887,24 @@ def test_object_acquisition_during_arm_motion_never_supersedes_native_authority(
     assert state.spatial_authority is not None
     assert state.manipulation_motion_pending("reset")
     module._manipulation_service.revoke.assert_not_called()
+
+
+def test_priority_reset_supersedes_motion_and_retires_other_editors():
+    module = arm_module()
+    controller = module._interaction_controller
+    owner = controller.state
+    service = module._manipulation_service
+    service.priority_reset = True
+    owner.connect("recovery-client")
+    owner.begin_manipulation_motion("old")
+    controller.handle_manipulation(
+        ManipulationRequest("new", "reset_joints", "arm", {"epoch": owner.epoch}),
+        "recovery-client", 0.0,
+    )
+    service.submit.assert_called_once()
+    request = service.submit.call_args.args[0]
+    assert request.payload["authority_epoch"] == owner.epoch
+    assert owner.authority is None
+    assert owner.target is None
+    assert not owner.manipulation_motion_pending("old")
+    assert owner.manipulation_motion_pending("new")

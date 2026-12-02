@@ -95,6 +95,7 @@ def test_package_gateway_fences_delayed_native_rpc_after_successor_admission(mon
     adapter = SimpleNamespace(
         config=SimpleNamespace(following_tasks={}, feedback_max_age_s=0.5),
         module=module,
+        protection={"state": "normal"},
         get_state=lambda: SimpleNamespace(
             groups={"manipulator": SimpleNamespace(joints=SimpleNamespace(ts=time.time()))}
         ),

@@ -99,6 +99,9 @@ class TaskProgress:
     uncertain: bool = False
     revision: int = 0
     arrived_operation_id: str | None = None
+    object_release_verified: bool | None = None
+    placement_verified: bool | None = None
+    arm_recovery_verified: bool | None = None
 
 
 class PublicationNotStarted(RuntimeError):
@@ -243,12 +246,29 @@ class IntentLedger:
             return current
 
     def finish(
-        self, task_id: str, outcome: str, reason: str = "", *, uncertain: bool = False
+        self, task_id: str, outcome: str, reason: str = "", *, uncertain: bool = False,
+        object_release_verified: bool | None = None, placement_verified: bool | None = None,
+        arm_recovery_verified: bool | None = None,
     ) -> TaskProgress:
         with self._lock:
             previous = self._progress[task_id]
             if previous.outcome is not None:
-                return previous
+                # A retired operation stays terminal. An acknowledged physical
+                # effect may reach the caller after retirement.
+                facts = {
+                    "object_release_verified": object_release_verified,
+                    "placement_verified": placement_verified,
+                    "arm_recovery_verified": arm_recovery_verified,
+                }
+                updated = {
+                    field: True for field, verified in facts.items()
+                    if verified is True and getattr(previous, field) is not True
+                }
+                if not updated:
+                    return previous
+                revised = replace(previous, revision=previous.revision + 1, **updated)
+                self._progress[task_id] = revised
+                return revised
             current = replace(
                 previous,
                 revision=previous.revision + 1,
@@ -256,6 +276,9 @@ class IntentLedger:
                 outcome=outcome,
                 reason=reason,
                 uncertain=uncertain,
+                object_release_verified=object_release_verified,
+                placement_verified=placement_verified,
+                arm_recovery_verified=arm_recovery_verified,
             )
             self._progress[task_id] = current
             if self._active == task_id and not uncertain:
@@ -354,6 +377,7 @@ class TaskManipulationGateway:
     def __init__(self, runtime: TaskRuntime, context: Any) -> None:
         self.runtime = runtime
         self.context = context
+        self.created_at = time.monotonic()
         self._retired = threading.Event()
 
     def reserve(self) -> Any:

@@ -158,3 +158,20 @@ def test_arrival_advances_progress_once_per_native_operation():
     assert second is not None
     assert second.revision == first.revision + 1
     assert second.phase == "executing" and second.arrived_operation_id == "operation-2"
+
+
+def test_release_acknowledged_after_retirement_preserves_cancelled_outcome():
+    ledger = IntentLedger()
+    task = admit(ledger).task_id
+    cancelled = ledger.finish(task, "cancelled", "Reset took ownership", uncertain=True)
+
+    updated = ledger.finish(task, "completed", object_release_verified=True)
+    repeated = ledger.finish(task, "failed", object_release_verified=False)
+
+    assert updated == repeated
+    assert updated.revision == cancelled.revision + 1
+    assert updated.outcome == "cancelled"
+    assert updated.reason == "Reset took ownership"
+    assert updated.uncertain
+    assert updated.object_release_verified is True
+    assert updated.arm_recovery_verified is None

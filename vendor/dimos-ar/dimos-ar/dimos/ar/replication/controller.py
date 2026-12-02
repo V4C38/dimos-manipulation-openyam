@@ -667,6 +667,8 @@ class InteractionController:
         service = self._ports.manipulation()
         if self._closed or service is None or not service.has_client(client_id):
             return {"status": "rejected", "message": "Arm control unavailable"}
+        if request.action == "reset_joints" and service.priority_reset is True:
+            return {"status": "rejected", "message": "Use WebXR Reset to recover the arm"}
         self._state.poll()
         self.drain_retirements()
         if request.action != "cancel" and (
@@ -692,7 +694,8 @@ class InteractionController:
         self._state.poll()
         self.drain_retirements()
         admitted: ManipulationRequest | dict[str, Any]
-        if request.action not in {"cancel", "resume", "release"} and (
+        priority_reset = request.action == "reset_joints" and service.priority_reset is True
+        if not priority_reset and request.action not in {"cancel", "resume", "release"} and (
             self.mode_task is not None
             or self._native_mode_uncertain
             or self._ports.operation_stopped()
@@ -702,9 +705,13 @@ class InteractionController:
             admitted = admit_manipulation(
                 request, client_id, self._state,
                 following_retirement_pending=self.following_retirement_pending,
+                priority_reset=priority_reset,
             )
         if isinstance(admitted, ManipulationRequest):
             service.submit(admitted, client_id, clock_offset)
+            if priority_reset:
+                self.drain_retirements()
+                self.broadcast()
             return True
         else:
             self._ports.send(

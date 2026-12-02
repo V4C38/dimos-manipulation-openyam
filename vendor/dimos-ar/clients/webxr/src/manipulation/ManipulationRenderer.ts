@@ -220,14 +220,16 @@ export class ManipulationRenderer {
     this.modelRenderer.tick(now, (fresh || recorded) && !!state?.available && !!origin);
     if (intent.retainingFeedback && origin && !recorded) {
       this.framePresenter.hold(now);
-      for (const [key, button] of this.controlsView.buttons) button.setEnabled(key === "estop" || key === "stop");
+      for (const [key, button] of this.controlsView.buttons) {
+        button.setEnabled(key === "estop" || key === "stop" || (key === "reset" && intent.canReset));
+      }
       this.speedSlider.hit.userData.interactionEnabled = false;
       if(target) placeObjectAtMapPose(this.handle.object,target,origin);
       this.correction.update(this.handle.object.visible ? origin : null, now);
       this.statusView.update(this.handle.object.position, now, { blocked: false, fresh: false,
         stopped: intent.stopped, moving: false, rejection: null });
       this.statusView.faceViewer(this.viewerPosition);
-      this.controlsView.baseLabel.setFeedback(robotTitle,"No feedback",`Movement speed ${Math.round(input.speedScale*100)}%`,0xff9f0a);
+      this.controlsView.baseLabel.setFeedback(robotTitle,"No feedback",intent.resetBlocker ?? `Movement speed ${Math.round(input.speedScale * 100)}%`,0xff9f0a);
       return;
     }
     this.object.visible = !!origin && (!!state?.available || this.modelRenderer.model !== null);
@@ -241,8 +243,13 @@ export class ManipulationRenderer {
       this.gripperMenu.visible = this.previewMenu.visible = this.path.visible = false;
       for (const node of this.modelRenderer.previewMeshes.values()) node.visible = false;
       for (const node of this.modelRenderer.ghosts.values()) node.visible = false;
-      this.controlsView.baseLabel.setFeedback(robotTitle, "No feedback", `Movement speed ${Math.round(input.speedScale * 100)}%`, 0xff9f0a);
-      for (const [key, button] of this.controlsView.buttons) button.setEnabled(key === "estop" ? intent.canStop || intent.canResume : key === "stop" && intent.canStop);
+      this.controlsView.baseLabel.setFeedback(robotTitle, "No feedback", intent.resetBlocker ?? `Movement speed ${Math.round(input.speedScale * 100)}%`, 0xff9f0a);
+      for (const [key, button] of this.controlsView.buttons) {
+        button.setEnabled(
+          key === "estop" ? intent.canStop || intent.canResume :
+          key === "stop" ? intent.canStop : key === "reset" && intent.canReset,
+        );
+      }
       this.speedSlider.hit.userData.interactionEnabled = false;
       this.statusView.update(this.handle.object.position, now, { blocked: false, fresh: false,
         stopped: intent.stopped, moving: false, rejection: null });
@@ -268,7 +275,7 @@ export class ManipulationRenderer {
     this.basePosition.fromArray(base.position);
     this.baseMarker.position.copy(this.basePosition);
     this.controlsView.baseLabel.setFeedback(robotTitle, intent.activity,
-      `Movement speed ${Math.round(input.speedScale * 100)}%`,
+      intent.resetBlocker ?? `Movement speed ${Math.round(input.speedScale * 100)}%`,
       !fresh ? 0xff9f0a : state.stopped ? 0xff453a : 0x30d158);
     const dtOutline = Math.max(0, Math.min(0.1, now - this.lastFrameTime));
     this.lastFrameTime = now;

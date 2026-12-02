@@ -20,6 +20,14 @@ function records(path) {
   });
 }
 
+export function nativeSessionIdentity(path) {
+  const identities = new Set(records(path).filter(record => record.type === "native-session")
+    .map(record => record.odom_reference_id));
+  if (identities.size !== 1) return null;
+  const [identity] = identities;
+  return typeof identity === "string" && identity ? identity : null;
+}
+
 export function resetProof(path, now = Date.now()) {
   const entry = records(path).findLast(record =>
     ["shutdown-ready", "recovery-reset", "routine-reset-blocked"].includes(record.type));
@@ -80,6 +88,8 @@ async function waitFor(probe, label, timeoutMs, check = () => {}) {
   throw Error(`Timed out waiting for ${label}`);
 }
 
+class LauncherStatusUnavailable extends Error {}
+
 async function runPhysicalBench(inputPath, launcherUrl) {
   const input = resolve(inputPath);
   const directory = dirname(input);
@@ -113,6 +123,7 @@ async function runPhysicalBench(inputPath, launcherUrl) {
   let startClickAt, startRequestedAt;
   let startRejected = false;
   let launcherInactive = false;
+  let stopStarted = false;
   let shutdown = false;
   let interrupted, failure;
   const eventsStop = new AbortController();
@@ -130,7 +141,13 @@ async function runPhysicalBench(inputPath, launcherUrl) {
     if (!response.ok) throw Error(`Launcher GET ${path} returned HTTP ${response.status}`);
     return response.json();
   };
-  const status = () => json("/api/status");
+  const status = async () => {
+    try {
+      return await json("/api/status");
+    } catch (error) {
+      throw new LauncherStatusUnavailable(error.message, { cause: error });
+    }
+  };
   const readyState = state => ["ready", "idle", "stopped"].includes(state.phase);
   const owned = state => state.phase === "running" && state.blueprint === launcherBlueprint &&
     state.running_since_ms === ownedSession?.running_since_ms;
@@ -251,6 +268,18 @@ async function runPhysicalBench(inputPath, launcherUrl) {
     report("supervisor-failure", { reason: error.message });
   }
 
+  const recover = async (webxrUrl, expectedOdom, name = "recovery") => {
+    const recoveryConfig = join(directory, `${name}-config.json`);
+    const recoveryLog = join(directory, `${name}.log`);
+    writeJson(recoveryConfig, {
+      ...config, output: join(directory, name), webxr_url: webxrUrl,
+      ...(expectedOdom && { expected_odom_reference_id: expectedOdom }),
+    });
+    const recovery = startProcess(process.execPath, [runnerTool, recoveryConfig, "--reset"], recoveryLog);
+    report("webxr-recovery-started", { pid: recovery.child.pid, expected_odom_reference_id: expectedOdom });
+    const result = await recovery.done;
+    return result.code === 0 ? resetProof(recoveryLog) : null;
+  };
   const attemptedStart = startRequestedAt !== undefined && !startRejected;
   try {
     if (attemptedStart) {
@@ -267,29 +296,38 @@ async function runPhysicalBench(inputPath, launcherUrl) {
         if (!owned(state)) throw Error("Launcher is not running this supervisor's blueprint");
         let proof = resetProof(runnerLog);
         if (!proof) {
-          const blocked = records(runnerLog).findLast(row => row.type === "routine-reset-blocked");
-          if (blocked) throw Error(blocked.reason);
           const webxr = await waitFor(async () => {
             const current = await status();
             if (!owned(current)) throw Error("Launcher session changed during recovery");
             if (current.webxr_phase === "error") throw Error(current.webxr_error || "WebXR is unavailable");
             return current.webxr_local_url ? current : null;
           }, "launcher-managed WebXR recovery", 20_000);
-          const recoveryConfig = join(directory, "recovery-config.json");
-          const recoveryLog = join(directory, "recovery.log");
-          writeJson(recoveryConfig, {
-            ...config, output: join(directory, "recovery"), webxr_url: webxr.webxr_local_url,
-          });
-          const recovery = startProcess(process.execPath, [runnerTool, recoveryConfig, "--reset"], recoveryLog);
-          report("webxr-recovery-started", { pid: recovery.child.pid });
-          const result = await recovery.done;
-          proof = result.code === 0 ? resetProof(recoveryLog) : null;
+          proof = await recover(webxr.webxr_local_url, nativeSessionIdentity(runnerLog));
         }
         if (!proof) throw Error("Fresh WebXR Reset feedback with gripper open unavailable. Recovery controls remain open.");
         writeJson(join(directory, "shutdown-reset.json"), proof);
         const stopRequested = Date.now() / 1000;
+        stopStarted = true;
         report("launcher-stop-requested", { reset_error_rad: proof.error_rad, jaws: proof.jaws });
-        await clickLauncher("#stopBtn", "stop");
+        try {
+          await clickLauncher("#stopBtn", "stop");
+        } catch (error) {
+          const current = await status();
+          if (owned(current)) {
+            const expectedOdom = nativeSessionIdentity(runnerLog);
+            if (!expectedOdom || !current.webxr_local_url) throw error;
+            const retryProof = await recover(current.webxr_local_url, expectedOdom, "recovery-stop-retry");
+            if (!retryProof || !owned(await status())) throw error;
+            writeJson(join(directory, "shutdown-reset.json"), retryProof);
+            report("launcher-stop-retried", { reason: error.message, reset_error_rad: retryProof.error_rad });
+            const response = await fetch(new URL("/api/armodule/stop", launcher), {
+              method: "POST", headers: { Origin: launcher.origin }, signal: AbortSignal.timeout(35_000),
+            });
+            if (!response.ok) throw Error(`Launcher Stop retry returned HTTP ${response.status}`);
+          } else if (!readyState(current) && current.phase !== "stopping") {
+            throw error;
+          }
+        }
         await waitFor(async () => readyState(await status()), "launcher shutdown", 35_000);
         shutdown = true;
         const disable = await waitFor(() => {
@@ -302,6 +340,22 @@ async function runPhysicalBench(inputPath, launcherUrl) {
     }
   } catch (error) {
     failure ||= error;
+    if (error instanceof LauncherStatusUnavailable && ownedSession && !stopStarted) {
+      const expectedOdom = nativeSessionIdentity(runnerLog);
+      const endpoint = config.webxr_url;
+      if (expectedOdom) {
+        try {
+          const proof = resetProof(runnerLog) ??
+            await recover(endpoint, expectedOdom, "recovery-launcher-unavailable");
+          if (proof) {
+            writeJson(join(directory, "shutdown-reset.json"), proof);
+            report("launcher-unavailable-reset-verified", { odom_reference_id: expectedOdom });
+          }
+        } catch (recoveryError) {
+          report("launcher-unavailable-reset-failed", { reason: recoveryError.message });
+        }
+      }
+    }
     report("safe-shutdown-incomplete", { reason: error.message });
   } finally {
     if (shutdown || launcherInactive || !attemptedStart) {

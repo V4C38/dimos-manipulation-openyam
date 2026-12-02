@@ -15,6 +15,7 @@ from dimos.ar.manipulation.model import pose_error
 from dimos.ar.manipulation.ports import ManipulationBackend
 from dimos.ar.manipulation.protocol import ManipulationError
 from dimos.ar.numeric import measurement_is_fresh, wrapped_angle
+from dimos.manipulation.manipulation_spec import CommandResult
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.utils.logging_config import setup_logger
@@ -304,6 +305,7 @@ class ManipulationOperation:
         task_endpoint_samples: Callable[
             [str, float], Sequence[tuple[JointState, PoseStamped]]
         ] | None = None,
+        gripper_effect: Callable[[str, float], CommandResult] | None = None,
     ) -> bool:
         operation = self.active
         if operation is None or operation.admitting or operation.kind in {"resetting", "parking"}:
@@ -536,7 +538,10 @@ class ManipulationOperation:
                 )
                 if not isinstance(current, (int, float)) or abs(current - value) > 0.02:
                     try:
-                        command = backend.set_gripper_position(value, planning_group=group)
+                        command = (
+                            gripper_effect(group, value) if gripper_effect is not None
+                            else backend.set_gripper_position(value, planning_group=group)
+                        )
                     except Exception as exc:  # noqa: BLE001 — uncertain hardware RPCs must not be retried
                         return self.finish("failed", f"Gripper acknowledgement failed: {exc}")
                     if command.status.name != "SUCCEEDED":
@@ -737,9 +742,33 @@ class FollowingTail:
         return delta
 
 
+def limit_clamped_zero_target(model_xml: str, joints: list[str]) -> JointState:
+    bounds = {
+        j.attrib["name"]: dict(limit.attrib)
+        for j in ET.fromstring(model_xml).findall("joint")
+        if (limit := j.find("limit")) is not None
+    }
+    positions = [
+        max(
+            float(bounds[n]["lower"]) + math.radians(3),
+            min(0.0, float(bounds[n]["upper"]) - math.radians(3)),
+        )
+        if bounds.get(n) is not None
+        else 0.0
+        for n in joints
+    ]
+    return JointState(name=joints, position=positions)
+
+
 class JointZeroOperation:
     def __init__(self, runtime: ManipulationRuntime) -> None:
         self.runtime = runtime
+
+    def target(self, group: str) -> JointState:
+        runtime = self.runtime
+        definition = next(g for g in runtime.adapter.list_planning_groups() if g.id == group)
+        joints = list(definition.joint_names)
+        return limit_clamped_zero_target(runtime.config.model.model.load().xml, joints)
 
     def run(self, client_id: str, group: str, speed: float, shutdown: bool) -> dict[str, Any]:
         runtime = self.runtime
@@ -759,23 +788,9 @@ class JointZeroOperation:
             require_current()
             ready = runtime.adapter.reset()
             runtime.confirm_zero_reset(epoch, ready)
-            definition = next(g for g in runtime.adapter.list_planning_groups() if g.id == group)
-            joints = list(definition.joint_names)
-            bounds = {
-                j.attrib["name"]: dict(limit.attrib)
-                for j in ET.fromstring(runtime.config.model.model.load().xml).findall("joint")
-                if (limit := j.find("limit")) is not None
-            }
-            positions = [
-                max(
-                    float(bounds[n]["lower"]) + math.radians(3),
-                    min(0.0, float(bounds[n]["upper"]) - math.radians(3)),
-                )
-                if bounds.get(n) is not None
-                else 0.0
-                for n in joints
-            ]
-            target = JointState(name=joints, position=positions)
+            target = self.target(group)
+            joints = target.name
+            positions = target.position
             expected = dict(zip(joints, positions, strict=True))
             logger.info("Safe zero target", joints=expected)
             # An arm already at zero needs only new settled observations, no new trajectory.
@@ -795,7 +810,10 @@ class JointZeroOperation:
             if planned is not None and (not planned.succeeded or planned.plan is None):
                 raise ValueError(planned.message)
             if planned is not None:
-                result = runtime.adapter.execute(blocking=False, plan_id=planned.plan.plan_id)
+                plan_id = planned.plan.plan_id
+                result = runtime.dispatch_motion(
+                    epoch, lambda: runtime.adapter.execute(blocking=False, plan_id=plan_id),
+                )
                 require_current()
                 if result.status.name not in {"ACCEPTED", "COMPLETED", "SUCCEEDED"}:
                     raise ValueError(result.message)
@@ -865,7 +883,7 @@ class JointZeroOperation:
                 f"(tolerance {tolerance:.4f} rad); settling deadline reached"
             )
         except Exception:
-            runtime.fail_zero(epoch, shutdown)
+            runtime.fail_zero(epoch)
             raise
         finally:
             runtime.finish_zero(epoch)

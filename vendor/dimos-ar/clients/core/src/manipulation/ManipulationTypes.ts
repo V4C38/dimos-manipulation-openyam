@@ -63,7 +63,16 @@ export interface FollowingTail { generation: number; group_id: string; target_re
 export interface ManipulationEvaluation { group_id: string; target_revision: number; joints: Record<string, number>; pose: ManipulationPose | null; }
 export type ManipulationRestPhase = "ready" | "holding" | "returning" | "resting" | "manual_idle";
 
+export interface ManipulationResetOperation {
+  readonly id: string;
+  readonly group_id: string;
+  readonly stage: "interrupt" | "recover" | "return" | "verify" | "blocked" | "completed";
+  readonly reason: string | null;
+}
+
 export interface ManipulationState {
+  readonly priority_reset?: boolean;
+  readonly reset_operation?: ManipulationResetOperation;
   source_generation?: number;
   evaluation?: ManipulationEvaluation | null;
   protection?: {state: "normal" | "derated" | "paused" | "fault"; reason?: string; joints?: string[]; effective_speed_scale: number; resumable?: boolean} | null;
@@ -91,6 +100,7 @@ export interface ManipulationState {
   operation_id?: string | null;
 }
 export interface ManipulationResult {
+  readonly reset_operation?: ManipulationResetOperation;
   target_revision?: number;
   type: "manipulation_result";
   request_id: string;

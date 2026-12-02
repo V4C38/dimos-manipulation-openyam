@@ -147,7 +147,7 @@ def test_apple_boundary_restores_only_nearby_masked_measured_surface():
     owned_mask = np.array([[True, False, False, False]])
     boundary_mask = np.array([[True, True, False, True]])
 
-    updated, restored_mask = registration._restore_apple_mask_boundary(
+    updated, restored_mask = registration._restore_shell_mask_boundary(
         cloud, owned_mask, depth, info, SimpleNamespace(to_matrix=lambda: transform),
         -0.02, 0.002, shell_fit, boundary_mask=boundary_mask,
     )
@@ -176,7 +176,7 @@ def test_apple_boundary_continuity_checks_raw_neighbors_before_voxelizing():
     cloud = PointCloud2.from_numpy(np.array([[.00054, .00054, .04]]), "world", 3)
     transform = np.eye(4)
     transform[2, 3] = -.5
-    _, updated = registration._restore_apple_mask_boundary(
+    _, updated = registration._restore_shell_mask_boundary(
         cloud, mask, SimpleNamespace(data=frame),
         SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel()),
         SimpleNamespace(to_matrix=lambda: transform), -.02, .002, shell_fit, boundary_mask=boundary,
@@ -202,7 +202,7 @@ def test_live_apple_ownership_continues_only_through_measured_depth():
     transform = np.eye(4)
     transform[2, 3] = -.5
     cloud = PointCloud2.from_numpy(np.array([[0, 0, .03]]), "world", 3)
-    _, updated = registration._restore_apple_mask_boundary(
+    _, updated = registration._restore_shell_mask_boundary(
         cloud, mask, SimpleNamespace(data=frame),
         SimpleNamespace(K=np.diag([1000, 1000, 1]).ravel()),
         SimpleNamespace(to_matrix=lambda: transform),
@@ -214,12 +214,12 @@ def test_live_apple_ownership_continues_only_through_measured_depth():
     )
 
 
-def test_live_raw_mask_requires_a_supported_apple_shell():
+def test_live_raw_mask_requires_a_supported_round_shell():
     from openyam_coordinator_agentic import dense_scene_registration as registration
 
     cloud = PointCloud2.from_numpy(np.array([[0, 0, .03]]), "world", 3)
     mask = np.ones((2, 2), dtype=bool)
-    original, owned_rays = registration._restore_apple_mask_boundary(
+    original, owned_rays = registration._restore_shell_mask_boundary(
         cloud, mask, SimpleNamespace(), SimpleNamespace(), None, -.02, .002, None, unclaimed=~mask,
     )
 
@@ -243,7 +243,7 @@ def test_live_apple_rim_checks_depth_color_and_other_ownership():
     color = np.full((*frame.shape, 3), [0, 0, 180], dtype=np.uint8)
     color[:, 3] = [170, 170, 170]
 
-    registration._extend_apple_depth_boundary(
+    registration._extend_shell_depth_boundary(
         mask, unclaimed, depth, info, transform, np.array([0., 0., .019]),
         np.repeat(.020, 3), 0., color_bgr=color,
     )
@@ -311,7 +311,7 @@ def test_fresh_apple_scene_excludes_owned_rays_before_voxelization():
         config=SimpleNamespace(support_plane_z_m=0.),
         _project_scene_cloud=DenseObjectSceneRegistrationModule._project_scene_cloud,
     )
-    result = DenseObjectSceneRegistrationModule._project_apple_pickup_scene(
+    result = DenseObjectSceneRegistrationModule._project_owned_pickup_scene(
         owner, (depth, world_from_optical, info), np.array([[True, True, False]]),
     )
     np.testing.assert_allclose(result.points_f32(), [[0, 0, 0], [.00216, 0, .04]], atol=1e-6)
@@ -363,11 +363,11 @@ def test_live_apple_match_uses_unique_projected_depth_pixels():
     apple = SimpleNamespace(name="apple", mask=mask)
     overlapping_apple = SimpleNamespace(name="apple", mask=np.roll(mask, 3, axis=1))
     competing_label = SimpleNamespace(name="ipad", mask=mask)
-    match = DenseObjectSceneRegistrationModule._match_live_apple
+    match = DenseObjectSceneRegistrationModule._match_live_object
 
-    assert match([apple, competing_label], cloud, snapshot) is apple
-    assert match([overlapping_apple], cloud, snapshot) is None
-    assert match([apple, SimpleNamespace(name="apple", mask=mask.copy())], cloud, snapshot) is None
+    assert match([apple, competing_label], cloud, snapshot, "apple") is apple
+    assert match([overlapping_apple], cloud, snapshot, "apple") is None
+    assert match([apple, SimpleNamespace(name="apple", mask=mask.copy())], cloud, snapshot, "apple") is None
 
 
 @pytest.mark.parametrize("surface,expected", [(1000, True), (1040, False), (0, False)])
@@ -393,11 +393,11 @@ def test_measured_apple_edge_claims_one_pixel_and_preserves_competing_depth(monk
     claimable = np.ones_like(mask)
     claimable[4, 7] = False
     depth.data[5, 7] = 1004
-    monkeypatch.setattr(scene, "fit_apple_shell", lambda *_: (
+    monkeypatch.setattr(scene, "fit_round_shell", lambda *_: (
         np.array([.004, .004, .96]), np.full(3, .04), .001, np.zeros(2),
     ))
 
-    scene._claim_measured_apple_edge(mask, claimable, cloud, depth, info, transform, .9)
+    scene._claim_measured_shell_edge(mask, claimable, cloud, depth, info, transform, .9)
 
     assert mask[3, 7]
     assert not mask[4, 7]  # Competing instance.
@@ -426,23 +426,24 @@ def test_live_apple_annotation_reuses_shared_lift_and_rejects_drift():
         config=SimpleNamespace(max_rgb_depth_skew_s=.03),
         _frames_lock=Lock(), _scan_lock=Lock(), _recent_color=[color],
         _scan_detector=Mock(return_value=detector),
-        _match_live_apple=Registration._match_live_apple,
+        _match_live_object=Registration._match_live_object,
         _lift_scan_candidates=lift,
     )
-    refresh = Registration._refresh_live_apple
-    updated_cloud, updated_mask = refresh(owner, cloud, snapshot)
+    owner._synchronized_color = Registration._synchronized_color.__get__(owner)
+    refresh = Registration._refresh_live_object
+    updated_cloud, updated_mask = refresh(owner, cloud, snapshot, "apple")
     detector.predict_image.assert_called_once_with(color)
     # The shared lifter must see the whole batch for competing-pixel ownership.
     lift.assert_called_once_with(detections, color, snapshot[0], snapshot[2], -snapshot[1],
-                                 prompt_free=True, only=apple, verify_weak_apple=True)
+                                 prompt_free=True, only=apple, verify_weak_detection=True)
     assert updated_cloud is fresh and updated_cloud.ts == snapshot[0].ts
     assert updated_mask is mask
     geometry.pointcloud = PointCloud2.from_numpy(cloud.points_f32() + [.1, 0, 0], "world", 3)
-    assert refresh(owner, cloud, snapshot) is None
+    assert refresh(owner, cloud, snapshot, "apple") is None
     apple.mask[1, 2] = True
     lift.reset_mock()
     with pytest.raises(ValueError, match="clipped by the RGB-D frame"):
-        refresh(owner, cloud, snapshot)
+        refresh(owner, cloud, snapshot, "apple")
     lift.assert_not_called()
 
 
@@ -475,13 +476,14 @@ def test_focused_live_apple_preserves_distinct_competing_mask():
         config=SimpleNamespace(max_rgb_depth_skew_s=.03),
         _frames_lock=Lock(), _scan_lock=Lock(), _recent_color=[color],
         _scan_detector=lambda prompt_free: broad if prompt_free else prompted,
-        _match_live_apple=Registration._match_live_apple,
+        _match_live_object=Registration._match_live_object,
         _same_detection_mask=Registration._same_detection_mask,
-        _detect_focused_apple=Registration._detect_focused_apple,
+        _detect_focused_label=Registration._detect_focused_label,
         _lift_scan_candidates=Mock(return_value=[("apple", (0., 0., 1.), color.ts, geometry)]),
     )
 
-    assert Registration._refresh_live_apple(owner, cloud, snapshot) is not None
+    owner._synchronized_color = Registration._synchronized_color.__get__(owner)
+    assert Registration._refresh_live_object(owner, cloud, snapshot, "apple") is not None
     assert owner._lift_scan_candidates.call_args.args[0].detections == [distinct, apple]
     assert owner._lift_scan_candidates.call_args.kwargs["only"] is apple
     assert prompted.conf == .6
@@ -514,30 +516,30 @@ def test_live_pickup_annotates_only_after_existing_depth_and_preserves_registry(
         _scene_commit_lock=RLock(),
         _live_depth_snapshot=lambda: snapshot,
         _verify_pickup_depth=Mock(side_effect=lambda *_: order.append("verify") or cloud),
-        _refresh_live_apple=Mock(side_effect=lambda *_: order.append("annotate") or (refreshed, mask)),
+        _refresh_live_object=Mock(side_effect=lambda *_: order.append("annotate") or (refreshed, mask)),
         confirm_pickup_source=Mock(return_value=True),
         _project_scene_cloud=Mock(return_value=projected),
-        _project_apple_pickup_scene=Mock(return_value=result),
+        _project_owned_pickup_scene=Mock(return_value=result),
         _exclude_observed_geometry=Mock(return_value=fallback),
     )
     pickup = Registration.get_live_pickup_snapshot
     assert pickup(owner, "recorded-apple", 7) == (refreshed, "fresh scene")
     assert order == ["verify", "annotate"]
-    owner._project_apple_pickup_scene.assert_called_once_with(snapshot, mask)
+    owner._project_owned_pickup_scene.assert_called_once_with(snapshot, mask)
     assert (observation.object_id, observation.revision, observation.geometry.pointcloud) == (
         "recorded-apple", 7, cloud,
     )
 
-    owner._refresh_live_apple.side_effect = None
-    owner._refresh_live_apple.return_value = None
+    owner._refresh_live_object.side_effect = None
+    owner._refresh_live_object.return_value = None
     assert pickup(owner, "recorded-apple", 7) == (cloud, "original scene")
     owner._exclude_observed_geometry.assert_called_once_with(projected, cloud, observation)
 
-    owner._refresh_live_apple.reset_mock()
+    owner._refresh_live_object.reset_mock()
     owner._verify_pickup_depth.side_effect = ValueError("Object moved or is obscured. Detect again.")
     with pytest.raises(ValueError, match="Object moved"):
         pickup(owner, "recorded-apple", 7)
-    owner._refresh_live_apple.assert_not_called()
+    owner._refresh_live_object.assert_not_called()
 
 
 def test_cold_apple_annotation_rechecks_new_depth_instead_of_using_aged_scene(monkeypatch):
@@ -561,7 +563,7 @@ def test_cold_apple_annotation_rechecks_new_depth_instead_of_using_aged_scene(mo
         config=SimpleNamespace(max_frame_age_s=2.0), _scene_commit_lock=RLock(),
         _live_depth_snapshot=Mock(side_effect=[first, newer]),
         _verify_pickup_depth=Mock(return_value=cloud),
-        _refresh_live_apple=Mock(return_value=(cloud, mask)),
+        _refresh_live_object=Mock(return_value=(cloud, mask)),
         confirm_pickup_source=Mock(return_value=True),
         _project_scene_cloud=Mock(),
         _exclude_scene_object=Mock(),

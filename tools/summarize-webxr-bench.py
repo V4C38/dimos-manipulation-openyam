@@ -12,9 +12,13 @@ Record = dict[str, Any]
 
 STAGE_EVENTS = {
     "Trajectory completed", "OpenYAM grasp tracking", "OpenYAM attained contact",
-    "OpenYAM measured apple bite", "OpenYAM close requested", "OpenYAM close completed",
-    "OpenYAM release requested", "OpenYAM release completed", "Arm operation finished",
+    "OpenYAM measured apple bite", "OpenYAM measured round-shell bite",
+    "OpenYAM close requested", "OpenYAM close completed",
+    "OpenYAM release requested", "OpenYAM release completed", "OpenYAM placement release verified",
+    "OpenYAM Ready settled", "Arm operation finished",
 }
+
+VERIFICATION_FIELDS = ("object_release_verified", "placement_verified", "arm_recovery_verified")
 
 
 def read_events(path: Path) -> list[Record]:
@@ -44,6 +48,18 @@ def attempt_report(path: Path, events: list[Record], checkpoint: Record) -> Reco
     task_id = checkpoint.get("task_id", receipt.get("task_id"))
     task = next((event for event in reversed(control) if event["type"] == "spatial_task"
                  and task_id and event.get("task_id") == task_id and event.get("outcome")), {})
+    attempt_receipt = next(
+        (event for event in reversed(control)
+         if event["type"] == "attempt_result" and event.get("task_id") == task_id),
+        {},
+    )
+    verification_receipt = attempt_receipt.get("controller_verification", {})
+    controller_verification = {}
+    for field in VERIFICATION_FIELDS:
+        for record in (checkpoint, task, verification_receipt):
+            if isinstance(record.get(field), bool):
+                controller_verification[field] = record[field]
+                break
     verification = next(
         (event for event in reversed(control) if event["type"] == "placement-verification"), {}
     )
@@ -85,12 +101,17 @@ def attempt_report(path: Path, events: list[Record], checkpoint: Record) -> Reco
         "uncertain": checkpoint.get("uncertain", task.get("uncertain", bool(execute and not task))),
         "source_m": ready.get("source_m", observed.get("source_m")),
         "destination_m": ready.get("destination_m", staged.get("destination_m")),
+        "closest_feasible_m": checkpoint.get("closest_feasible_m", attempt_receipt.get("closest_feasible_m")),
         "preview_to_execute_s": (execute["at"] - preview["at"]) / 1000 if execute and preview else None,
         "execute_to_terminal_s": (task["at"] - execute["at"]) / 1000 if execute and task else None,
         "home_error_rad": home.get("error_rad") if home else None,
+        "controller_verification": controller_verification,
         "placement": checkpoint.get("placement", {
             field: value for field, value in verification.items()
-            if field in {"verified", "resting_m", "horizontal_error_m", "observation_revision", "reason"}
+            if field in {
+                "verified", "object_id", "resting_m", "horizontal_error_m", "vertical_error_m",
+                "observation_revision", "reason",
+            }
         } or None),
         "dispatches": [
             {key: event.get(key) for key in ("plan_id", "presentation_s", "admission_s", "status")}
@@ -193,9 +214,15 @@ def main() -> None:
         "batch": str(args.batch.resolve()), "backend": str(args.backend.resolve()),
         "attempts": reports, "retained_dispatch_timing": timings,
         "not_started": [row["id"] for row in results.values() if row["outcome"] == "not_started"],
+        "planned_attempts": batch.get("planned_attempts"),
+        "verified_physical_attempts": batch.get("verified_physical_attempts"),
         "physical_runs": batch.get("physical_runs"),
         "motion_tries": batch.get("motion_tries"),
         "reason": batch.get("reason"),
+        "controller_verification_counts": {
+            field: sum(row["controller_verification"].get(field) is True for row in reports)
+            for field in VERIFICATION_FIELDS
+        },
         "verified_placements": sum((row.get("placement") or {}).get("verified") is True
                                     for row in reports),
     }
@@ -203,11 +230,14 @@ def main() -> None:
     print(json.dumps({
         "attempts": [{key: row[key] for key in (
             "id", "try_number", "arm_moved", "task_id", "outcome", "reason", "execute_to_terminal_s",
-            "home_error_rad", "rgbd_matches", "placement",
+            "home_error_rad", "rgbd_matches", "placement", "controller_verification",
         )} for row in reports],
         "not_started": summary["not_started"], "reason": summary["reason"],
+        "planned_attempts": summary["planned_attempts"],
+        "verified_physical_attempts": summary["verified_physical_attempts"],
         "physical_runs": summary["physical_runs"], "motion_tries": summary["motion_tries"],
         "verified_placements": summary["verified_placements"],
+        "controller_verification_counts": summary["controller_verification_counts"],
         "retained_dispatch_timing": timings,
     }, indent=2))
 

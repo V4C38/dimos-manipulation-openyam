@@ -1021,7 +1021,17 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
             self._broadcast_state()
 
     def _on_manipulation_result(self, request: ManipulationRequest, result: dict[str, Any]) -> None:
-        return self._interaction_controller.observe_manipulation_result(request, result)
+        state = self._interaction_controller.state
+        reset = result.get("reset_operation")
+        if (
+            request.action == "reset_joints" and isinstance(reset, dict)
+            and reset.get("stage") == "interrupt"
+            and state.manipulation_motion_pending(request.request_id)
+        ):
+            # The native admission already fenced the previous motion; retire
+            # application reservations and previews without waiting for a client.
+            self._retire_spatial_task("Reset superseded arm work", defer_rpc=True)
+        self._interaction_controller.observe_manipulation_result(request, result)
 
     def _on_manipulation_request(
         self, request: ManipulationRequest, client_id: str, clock_offset: float

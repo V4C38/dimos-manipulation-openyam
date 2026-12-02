@@ -1314,3 +1314,24 @@ it("keeps a checked plan independent of an overlapping advisory request", () => 
   f.advance(0);
   expect(f.sent.at(-1)).toMatchObject({ action: "execute", plan_id: "independent-artifact" });
 });
+
+it("sends a priority Reset during a stopped operation without automatically resuming", () => {
+  const f = fixture();
+  f.view.manipulation.priority_reset = true;
+  f.view.manipulation.operation = "resetting";
+  f.view.manipulation.stopped = true;
+  f.view.capabilities.estop = { available: true };
+  f.view.state = { safety: { stopped: true, can_resume: true, stop_id: "explicit-stop" } };
+  f.advance(0);
+  expect(f.interaction.snapshot().canReset).toBe(true);
+  f.interaction.resetJoints();
+  expect(f.sent).toEqual([expect.objectContaining({ action: "reset_joints", lease_id: "unowned" })]);
+
+  f.view.manipulation.reset_operation = {
+    id: "robot-owned", group_id: "arm", stage: "blocked", reason: "Reset waiting for explicit Resume",
+  };
+  f.advance(0);
+  expect(f.interaction.snapshot()).toMatchObject({
+    activity: "Stopped", resetBlocker: "Reset waiting for explicit Resume", canResume: true,
+  });
+});

@@ -251,7 +251,9 @@ it("keeps the panel upright while grabbing with a rolled and pitched controller"
 it("shows separate response and draft fields, moves robot controls into settings and gates Send", () => {
   const noop = () => {};
   const onMode = vi.fn(), onRobot = vi.fn(), onDebug = vi.fn();
-  const view = new MainMenuView({ onSetup: noop, onBack: noop, onRetry: noop, onRestart: noop, onMenu: noop, onMode, onRobot, onDebug, onLocalize: noop, onRealign: noop, onEstop: noop, onDraft: noop, onAgentText: () => true });
+  const onResetArm = vi.fn();
+  let canResetArm = true;
+  const view = new MainMenuView({ onSetup: noop, onBack: noop, onRetry: noop, onRestart: noop, onMenu: noop, onMode, onRobot, onDebug, onLocalize: noop, onRealign: noop, onEstop: noop, onDraft: noop, onAgentText: () => true, onResetArm, canResetArm: () => canResetArm });
   const buttons: xb.TextButton[] = [];
   view.panel.traverse(object => { if (object instanceof xb.TextButton) buttons.push(object); });
   const snap = {
@@ -260,9 +262,22 @@ it("shows separate response and draft fields, moves robot controls into settings
     agentAvailable: true, lidarAvailable: true, manipulationAvailable: true, localizationAvailable: true, estopAvailable: true, estopReason: null, activity: "Idle", hasTrackingOrigin: false, lidarMode: "off", debugText: "Connection: ready",
     wizardTitle: "", wizardDescription: "", wizardCardTitle: "", wizardCardBody: "", nextLabel: "", localizationIssue: null, captureText: "", captureTone: "muted", backVisible: false, agentMessage: null, hudText: null, hudTone: null,
   } satisfies import("../src/presentation/WebXRUIPresenter").WebXRUISnapshot;
+  const armReset = buttons.find(button => button.text === "Reset arm")!;
+  const robot = buttons.find(button => button.name === "Robot selection button")!;
+  view.apply({ ...snap, setupCompleted: false, menuOpen: false, wizardStep: "localization" });
+  expect(view.isArmResetTarget(armReset.mesh)).toBe(true);
+  expect(armReset.position.y).toBe(robot.position.y);
+  expect(robot.position.x + robot.rangeX * robot.scale.x / 2)
+    .toBeLessThan(armReset.position.x - armReset.rangeX * armReset.scale.x / 2);
+  armReset.onTriggered(0);
+  expect(onResetArm).toHaveBeenCalledOnce();
+  canResetArm = false;
+  view.apply({ ...snap, setupCompleted: false, menuOpen: false, wizardStep: "localization" });
+  expect(view.isArmResetTarget(armReset.mesh)).toBe(false);
+  armReset.onTriggered(0);
+  expect(onResetArm).toHaveBeenCalledOnce();
   view.apply(snap);
   expect(view.panel.scale.x).toBeCloseTo(DIMOS_AR_DESIGN.panel.height * 0.432 * 0.8);
-  const robot = buttons.find(button => button.name === "Robot selection button")!;
   expect(robot.text).toContain("Unitree Go2"); expect(robot.text).toContain("Idle"); expect(robot.fontColor).toBe("#ffffff");
   expect(robot.position.y).toBeGreaterThan(0.5);
   expect(view.ownsTarget(robot.mesh!)).toBe(true); expect(view.isControl(robot.mesh!)).toBe(true);
@@ -336,7 +351,10 @@ it("keeps every panel action inside its inset and leaves Emergency Stop a clear 
   const noop = () => {};
   const view = new MainMenuView({ onSetup: noop, onBack: noop, onRetry: noop, onRestart: noop, onMenu: noop, onMode: noop, onRobot: noop, onDebug: noop, onLocalize: noop, onRealign: noop, onEstop: noop, onDraft: noop, onAgentText: () => true });
   const buttons: xb.TextButton[] = [];
-  view.panel.traverse(object => { if (object instanceof xb.TextButton && object.name !== "Robot selection button") buttons.push(object); });
+  view.panel.traverse(object => {
+    if (object instanceof xb.TextButton && !["Robot selection button", "Robot reset button"].includes(object.name))
+      buttons.push(object);
+  });
   for (const button of buttons) {
     expect(Math.abs(button.position.x) + button.rangeX * button.scale.x / 2).toBeLessThanOrEqual((0.45 - 0.05) / DIMOS_AR_DESIGN.panel.height + 1e-8);
     expect(Math.abs(button.position.y) + button.rangeY * button.scale.y / 2).toBeLessThanOrEqual((DIMOS_AR_DESIGN.panel.height / 2 - 0.05) / DIMOS_AR_DESIGN.panel.height + 1e-8);

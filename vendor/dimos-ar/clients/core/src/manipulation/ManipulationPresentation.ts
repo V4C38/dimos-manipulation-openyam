@@ -67,6 +67,7 @@ export interface ManipulationSnapshot {
   readonly canPreview: boolean;
   readonly canExecute: boolean;
   readonly canReset: boolean;
+  readonly resetBlocker?: string;
   readonly canManipulate: boolean;
   readonly canStop: boolean;
   readonly canResume: boolean;
@@ -75,6 +76,8 @@ export interface ManipulationSnapshot {
 export interface ManipulationFacts {
   available: boolean;
   payloadHeld?: boolean;
+  priorityResetAvailable?: boolean;
+  resetBlocker?: string;
   fresh: boolean;
   selected: boolean;
   targetOffset: boolean;
@@ -111,10 +114,11 @@ export function deriveManipulationSnapshot(
     !facts.stopped &&
     !facts.executing &&
     !facts.resetting &&
+    !facts.resetBlocker &&
     !facts.pendingControl;
   const canManipulate = canControl && !facts.payloadHeld;
   const idle = !facts.planning && !facts.dragging;
-  const canReset = (canControl && idle) || (
+  const canReset = facts.priorityResetAvailable || (canControl && idle) || (
     facts.stopped && facts.fresh && !facts.readOnly && !facts.pendingControl &&
     facts.resetAfterResumeAvailable === true
   );
@@ -142,6 +146,7 @@ export function deriveManipulationSnapshot(
     canPreview: facts.selected && facts.targetOffset && ready,
     canExecute: facts.selected && hasDraft && ready,
     canReset,
+    ...(facts.resetBlocker ? { resetBlocker: facts.resetBlocker } : {}),
     canManipulate,
     canStop: !facts.readOnly && !facts.stopped,
     canResume: !facts.readOnly && facts.stopped &&

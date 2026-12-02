@@ -18,12 +18,12 @@ from dimos.msgs.manipulation_msgs.GraspCandidateArray import GraspCandidateArray
 from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
 from dimos.msgs.std_msgs.Header import Header
 from openyam_coordinator_agentic.grasp_quality import (
-    APPLE_PREFERRED_BITE_DEPTH_M,
+    SHELL_PREFERRED_BITE_DEPTH_M,
     GraspQualityConfig,
     GraspQualityFilter,
     _closing_span_bounds,
-    carried_apple_center,
-    fit_apple_shell,
+    carried_surface_translation,
+    fit_round_shell,
 )
 from openyam_coordinator_agentic.gripper_geometry import GripperGeometry
 from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModule
@@ -63,23 +63,36 @@ def test_shorter_sweep_reuses_only_exact_approach_samples(monkeypatch, collision
     assert checked
 
 
-def test_carried_apple_center_fits_visible_shell_and_rejects_flat_patch():
-    expected = (.04, -.30, .06)
-    center = np.array([.039, -.336, .058])
+def test_contact_opening_fraction_uses_projected_grasp_width():
+    quality = object.__new__(GraspQualityFilter)
+    quality._open_extents = np.array([.1, .02, .04])
+    assert quality.contact_opening_fraction({"retained": []}) is None
+    assert quality.contact_opening_fraction({"retained": [{"closing_span_m": .05}]}) == .50
+    assert quality.contact_opening_fraction({"retained": [{"closing_span_m": .08}]}) == pytest.approx(.80)
+    assert quality.contact_opening_fraction({"retained": [{"closing_span_m": .11}]}) is None
+
+
+@pytest.mark.parametrize("shape", ["round", "box", "irregular"])
+def test_carried_surface_translation_uses_measured_geometry(shape):
     phi, theta = np.meshgrid(np.linspace(0.20, 1.40, 20), np.linspace(0, 2 * np.pi, 25))
-    surface = np.column_stack((
+    points = 0.035 * np.column_stack((
         (np.sin(phi) * np.cos(theta)).ravel(),
         (np.sin(phi) * np.sin(theta)).ravel(),
         np.cos(phi).ravel(),
     ))
-    points = center + .035 * surface
-    measured = carried_apple_center(points, expected, .07)
-    np.testing.assert_allclose(measured, center, atol=.001)
-    points[:, 2] = .06
-    assert carried_apple_center(points, expected, .07) is None
+    if shape == "box":
+        points *= .035 / np.abs(points).max(axis=1, keepdims=True)
+    if shape == "irregular":
+        points[:, 0] *= 0.7 + 0.2 * np.sin(theta.ravel() * 3)
+    displacement = np.array([-.001, -.036, -.002])
+    observed = points + displacement
+    measured = carried_surface_translation(points, observed)
+    np.testing.assert_allclose(measured, displacement, atol=.001)
+    observed[:, 2] = .06
+    assert carried_surface_translation(points, observed) is None
 
 
-def test_apple_geometry_seed_keeps_measured_clearance_checks(monkeypatch):
+def test_round_shell_seed_keeps_measured_clearance_checks(monkeypatch):
     workspace = Path(__file__).resolve().parents[1] / "docs/workspace"
     profile = json.loads((workspace / "openyam_bench.json").read_text())
     geometry = GripperGeometry(workspace / "yam_collision.urdf")
@@ -99,33 +112,33 @@ def test_apple_geometry_seed_keeps_measured_clearance_checks(monkeypatch):
                                    "world", 4.0)
 
     shuffled = PointCloud2.from_numpy(np.random.default_rng(7).permutation(points), "world", 4.0)
-    shell_fit = fit_apple_shell(cloud, -.02)
-    shuffled_fit = fit_apple_shell(shuffled, -.02)
+    shell_fit = fit_round_shell(cloud, -.02)
+    shuffled_fit = fit_round_shell(shuffled, -.02)
     assert shell_fit is not None and shuffled_fit is not None
     np.testing.assert_allclose(shell_fit[:2], shuffled_fit[:2], atol=1e-7)
     assert shell_fit[2] == pytest.approx(shuffled_fit[2], abs=1e-7)
 
-    clear, report = quality.apple_candidates(
+    clear, report = quality.shell_candidates(
         cloud, scene, support_z=-0.02, approach_distance=0.04,
     )
     assert 0 < len(clear.candidates) <= 3
-    assert report["proposal_source"] == "apple_geometry"
+    assert report["proposal_source"] == "round_shell"
     preferred_axes = clear.candidates[0].pose.orientation.to_rotation_matrix()
     assert abs(preferred_axes[2, 1]) < 1e-9
     assert preferred_axes[2, 2] >= np.cos(np.deg2rad(5)) - 1e-9
     tracking_counts = [item["tracking_samples_passed"] for item in report["retained"]]
     assert tracking_counts[0] == max(tracking_counts)
-    assert 0 < tracking_counts[0] <= len(profile["grasp_quality"]["apple_tracking_samples"])
+    assert 0 < tracking_counts[0] <= len(profile["grasp_quality"]["tracking_error_samples"])
     for candidate in report["retained"]:
         assert candidate["checked_standoff"] == 0.04
         assert candidate["fitted_sweep_margin_m"] >= 0.0035
         assert np.ptp(candidate["fitted_pad_contact_travel_m"]) <= 0.005
 
     worst_tracking = quality.config.model_copy(
-        update={"apple_tracking_samples": (((0.0, -0.09, 0.015), (0.0, 0.0, 0.0)),)},
+        update={"tracking_error_samples": (((0.0, -0.09, 0.015), (0.0, 0.0, 0.0)),)},
     )
     quality.config = worst_tracking
-    clear, report = quality.apple_candidates(cloud, scene, support_z=-.02, approach_distance=.04)
+    clear, report = quality.shell_candidates(cloud, scene, support_z=-.02, approach_distance=.04)
     assert clear.candidates
     assert all(item["tracking_samples_passed"] == 0 for item in report["retained"])
 
@@ -136,7 +149,7 @@ def test_apple_geometry_seed_keeps_measured_clearance_checks(monkeypatch):
         return "scene_insertion_collision"
 
     monkeypatch.setattr(geometry, "obstruction", block)
-    blocked, report = quality.apple_candidates(
+    blocked, report = quality.shell_candidates(
         cloud, scene, support_z=-0.02, approach_distance=0.041,
     )
     assert not blocked.candidates
@@ -144,7 +157,76 @@ def test_apple_geometry_seed_keeps_measured_clearance_checks(monkeypatch):
     assert report["rejected"]["scene_insertion_collision"] == len(collision_checks)
 
 
-def test_apple_contact_correction_rebalances_jaws_with_a_checked_short_path(monkeypatch):
+def test_recorded_pickup_geometry_replays_the_same_after_relabeling():
+    from dimos.msgs.geometry_msgs.Transform import Transform
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        DenseObjectSceneRegistrationModule,
+    )
+    from openyam_coordinator_agentic.grasp_quality import pose_matrix
+    from openyam_coordinator_agentic.pick_and_place_module import OpenYamPickAndPlaceModule
+
+    recording = Path(__file__).parent / "recordings/run-id-20261201T150408Z-apple10-supported-reset"
+    events = map(
+        json.loads, (recording / "batch/attempts/02/backend.jsonl").read_text().splitlines(),
+    )
+    measured = next(event for event in events if event["event"] == "OpenYAM grasp perception")
+    camera = json.loads((recording / "camera-pose.json").read_text())
+    optical = Transform(
+        frame_id="world", child_frame_id="optical", translation=Vector3(*camera["position"]),
+        rotation=Quaternion(*camera["orientation"]),
+    )
+    with np.load(recording / "rgbd/1796137540.463193.npz") as data:
+        stamp = float(data["depth_ts"])
+        snapshot = (
+            SimpleNamespace(data=data["depth"], ts=stamp), optical,
+            SimpleNamespace(K=data["K"].ravel()),
+        )
+    points = DenseObjectSceneRegistrationModule._project_scene_cloud(snapshot).points_f32()
+    lower = np.asarray(measured["bounds_min_m"]) - .001
+    upper = np.asarray(measured["bounds_max_m"]) + .001
+    selected = ((points >= lower) & (points <= upper)).all(axis=1)
+    cloud = PointCloud2.from_numpy(points[selected], "world", stamp).voxel_downsample(.002)
+    scene = PointCloud2.from_numpy(points[~selected], "world", stamp).voxel_downsample(.003)
+    workspace = Path(__file__).resolve().parents[1] / "docs/workspace"
+    profile = json.loads((workspace / "openyam_bench.json").read_text())
+    quality = GraspQualityFilter(
+        profile["gripper"], profile["grasp_frame_to_tcp"],
+        GraspQualityConfig(**profile["grasp_quality"]),
+        GripperGeometry(workspace / "yam_collision.urdf"),
+    )
+    owner = SimpleNamespace(
+        config=SimpleNamespace(support_plane_z_m=-.020, fitted_shell_standoff_m=.025),
+        _grasp_quality=quality, _clear_selection=lambda: None,
+        _pickup_geometry=lambda _: (cloud, scene), _observation_failure=lambda _: None,
+        _failed_grasps=[],
+    )
+    hypotheses = []
+
+    class AdmissionObserved(Exception):
+        """End offline replay before a motion reservation is possible."""
+
+    def record_admission(_, __, object_cloud, scene_cloud, failures, *, round_shell):
+        assert round_shell is not None
+        candidates, report, _ = OpenYamPickAndPlaceModule._fitted_shell_batch(
+            owner, object_cloud, scene_cloud, round_shell, failures,
+        )
+        assert candidates.candidates
+        hypotheses.append(
+            ([pose_matrix(candidate).tolist() for candidate in candidates.candidates], report)
+        )
+        raise AdmissionObserved
+
+    owner._preferred_grasp_batch = record_admission
+    for label in ("apple", "rigid red sphere", "unlabeled object"):
+        observation = {"object_id": "recorded-instance", "label": label}
+        owner._scene = SimpleNamespace(get_objects=lambda: [observation])
+        with pytest.raises(AdmissionObserved):
+            OpenYamPickAndPlaceModule._pick_once(owner, "recorded-instance", None)
+
+    assert len(hypotheses) == 3 and all(item == hypotheses[0] for item in hypotheses)
+
+
+def test_shell_contact_correction_rebalances_jaws_with_a_checked_short_path(monkeypatch):
     workspace = Path(__file__).resolve().parents[1] / "docs/workspace"
     profile = json.loads((workspace / "openyam_bench.json").read_text())
     geometry = GripperGeometry(workspace / "yam_collision.urdf")
@@ -170,16 +252,16 @@ def test_apple_contact_correction_rebalances_jaws_with_a_checked_short_path(monk
     requested = attained.copy()
     requested[:3, 3] -= [0.00287, -0.00761, 0.00744]
     options = dict(support_z=-0.02, raw_score=0.8, historical_fallback=True, requested=requested)
-    usable, initial_depth, initial_balance = quality.apple_bite(attained, fitted)
+    usable, initial_depth, initial_balance = quality.shell_bite(attained, fitted)
     assert not usable and initial_balance is not None and initial_balance > 0.009
-    assert APPLE_PREFERRED_BITE_DEPTH_M < initial_depth <= 0.046
+    assert SHELL_PREFERRED_BITE_DEPTH_M < initial_depth <= 0.046
 
-    corrections = quality.apple_contact_corrections(attained, fitted, cloud, scene, **options)
+    corrections = quality.shell_contact_corrections(attained, fitted, cloud, scene, **options)
     assert 0 < len(corrections) <= 3
-    assert quality.apple_bite(corrections[0], fitted)[1] <= APPLE_PREFERRED_BITE_DEPTH_M
+    assert quality.shell_bite(corrections[0], fitted)[1] <= SHELL_PREFERRED_BITE_DEPTH_M
     assert (corrections[0][:3, 3] - attained[:3, 3]) @ attained[:3, 2] < 0
     for pose in corrections:
-        valid, depth, balance = quality.apple_bite(pose, fitted)
+        valid, depth, balance = quality.shell_bite(pose, fitted)
         assert valid and depth <= 0.046 and balance is not None and balance < initial_balance
         shift = pose[:3, 3] - attained[:3, 3]
         assert 0 < np.linalg.norm(shift) <= 0.014
@@ -194,7 +276,7 @@ def test_apple_contact_correction_rebalances_jaws_with_a_checked_short_path(monk
         return obstruction(pose, *args, **kwargs)
 
     monkeypatch.setattr(geometry, "obstruction", block_depth_change)
-    lateral = quality.apple_contact_corrections(attained, fitted, cloud, scene, **options)
+    lateral = quality.shell_contact_corrections(attained, fitted, cloud, scene, **options)
     assert lateral
     for pose in lateral:
         shift = pose[:3, 3] - attained[:3, 3]
@@ -204,20 +286,51 @@ def test_apple_contact_correction_rebalances_jaws_with_a_checked_short_path(monk
     # correction leaves the already verified stationary pose available.
     balanced = attained.copy()
     balanced[:3, 3] += 0.006 * attained[:3, 1]
-    baseline = quality.apple_bite(balanced, fitted)
+    baseline = quality.shell_bite(balanced, fitted)
     assert baseline[0]
-    assert baseline[1] > APPLE_PREFERRED_BITE_DEPTH_M
-    assert not quality.apple_contact_corrections(balanced, fitted, cloud, scene, **options)
-    assert quality.apple_bite(balanced, fitted) == baseline
+    assert baseline[1] > SHELL_PREFERRED_BITE_DEPTH_M
+    assert not quality.shell_contact_corrections(balanced, fitted, cloud, scene, **options)
+    assert quality.shell_bite(balanced, fitted) == baseline
 
     monkeypatch.setattr(geometry, "obstruction", obstruction)
-    deeper = quality.apple_contact_corrections(balanced, fitted, cloud, scene, **options)
+    deeper = quality.shell_contact_corrections(balanced, fitted, cloud, scene, **options)
     assert deeper
     for pose in deeper:
-        valid, depth, _ = quality.apple_bite(pose, fitted)
-        assert valid and depth <= APPLE_PREFERRED_BITE_DEPTH_M
+        valid, depth, _ = quality.shell_bite(pose, fitted)
+        assert valid and depth <= SHELL_PREFERRED_BITE_DEPTH_M
         shift = pose[:3, 3] - balanced[:3, 3]
         assert -0.006 - 1e-9 <= shift @ balanced[:3, 2] < 0
+
+    # The hardware can settle just outside the closing-depth limit while
+    # already centered. Keep the jaws open and check a deeper attained pose.
+    shallow = balanced.copy()
+    shallow[:3, 3] += (0.048 - baseline[1]) * balanced[:3, 2]
+    allowed, depth, imbalance = quality.shell_bite(shallow, fitted)
+    assert not allowed and depth == pytest.approx(0.048)
+    assert imbalance is not None and imbalance <= 0.009
+    recovered = quality.shell_contact_corrections(shallow, fitted, cloud, scene, **options)
+    assert recovered
+    for target in recovered:
+        valid, depth, _ = quality.shell_bite(target, fitted)
+        assert valid and depth <= 0.044 + 1e-9
+        displacement = target[:3, 3] - shallow[:3, 3]
+        assert np.linalg.norm(displacement) <= 0.014
+        assert displacement @ shallow[:3, 2] < 0
+
+    requested_capture = deeper[0]
+    missed_capture = requested_capture.copy()
+    missed_capture[:3, 3] += .0072 * requested_capture[:3, 2]
+    capture_corrections = quality.shell_contact_corrections(
+        missed_capture, fitted, cloud, scene,
+        **(options | {"requested": requested_capture, "capture_missed": True}),
+    )
+    assert capture_corrections
+    assert any(np.allclose(target, requested_capture) for target in capture_corrections)
+    assert all(
+        np.linalg.norm(target[:3, 3] - missed_capture[:3, 3]) <= .014
+        and quality.shell_bite(target, fitted)[0]
+        for target in capture_corrections
+    )
 
     # Secure deep contacts do not inspect scene points or build a tree.
     already_deep = deeper[0]
@@ -225,7 +338,7 @@ def test_apple_contact_correction_rebalances_jaws_with_a_checked_short_path(monk
         frame_id=scene.frame_id,
         points_f32=lambda: pytest.fail("secure bite requested scene geometry"),
     )
-    assert not quality.apple_contact_corrections(already_deep, fitted, cloud, unused_scene, **options)
+    assert not quality.shell_contact_corrections(already_deep, fitted, cloud, unused_scene, **options)
 
     checked_start = []
 
@@ -234,7 +347,7 @@ def test_apple_contact_correction_rebalances_jaws_with_a_checked_short_path(monk
         return "scene_insertion_collision"
 
     monkeypatch.setattr(geometry, "obstruction", block_start)
-    assert not quality.apple_contact_corrections(attained, fitted, cloud, scene, **options)
+    assert not quality.shell_contact_corrections(attained, fitted, cloud, scene, **options)
     assert len(checked_start) == 1
     np.testing.assert_array_equal(checked_start[0], attained)
 
@@ -632,8 +745,8 @@ def test_repeated_grasp_checks_reuse_geometry_until_cloud_coordinates_change():
     assert geometry.checks == 6
 
 
-def test_apple_closing_center_completes_the_visible_surface_using_the_bench():
-    from openyam_coordinator_agentic.grasp_quality import apple_closing_center
+def test_round_object_center_completes_the_visible_surface_using_the_bench():
+    from openyam_coordinator_agentic.grasp_quality import round_object_center
 
     radius = 0.035
     center = np.array([0.03, -0.36, 0.015])
@@ -645,7 +758,7 @@ def test_apple_closing_center_completes_the_visible_surface_using_the_bench():
     ))
     cloud = PointCloud2.from_numpy(points, "world", 10)
 
-    fitted = apple_closing_center(cloud, -0.02)
+    fitted = round_object_center(cloud, -0.02)
 
     assert fitted is not None
     np.testing.assert_allclose(fitted, center, atol=0.001)

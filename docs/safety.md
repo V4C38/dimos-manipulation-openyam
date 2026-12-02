@@ -11,18 +11,16 @@ send WebXR **Reset**, wait for completion, and stop the blueprint through
 the launcher. **WebXR Reset is the only arm reset command.** Start recovery
 immediately if a failed or interrupted run leaves the arm away from Reset.
 
-Before beginning the routine return to Reset, the WebXR Reset handler uses
-fresh jaw and scene feedback. If the gripper holds an object, the handler
-moves it to the nearest reachable, collision-checked workbench location that
-can support it. It opens at support and verifies release and gripper opening
-before starting the return. When the gripper is empty, Reset confirms the
-jaws are open before starting the return. If a supported set-down cannot be executed,
-report blocked recovery immediately and keep the recovery controls available.
-The routine sequence must not carry an object to Reset, open over an unsupported
-location, or shut off torque as a way to release an object.
+An explicit WebXR **Reset** interrupts active work, opens the gripper in
+place, verifies open jaws, and requests the native collision-checked
+return. It may drop the held object. Keep the area beneath the gripper clear.
+Workbench coverage and set-down planning do not gate commanded Reset.
+Emergency stops, motor protection, and native motion checks remain authoritative.
 
-The backend uses that same checked recovery when the 30-second Ready or
-verified-pickup hold expires. Reset stays powered after automatic return.
+Automatic return after the 30-second Ready or verified-pickup hold uses a
+checked set-down before opening. If automatic recovery cannot find support,
+keep the recovery controls available and report the failure.
+Reset stays powered after automatic return.
 Manual motion accepted before expiry clears the idle deadline. Stop and
 controller protection take precedence over a pending return.
 
@@ -33,11 +31,15 @@ take effect immediately. WebXR Reset remains available with a held or uncertain
 payload and plans against the current collision scene.
 
 If a runner disconnect triggers a controlled stop, reconnect and use
-**Resume** when the controller allows it, then continue the supported release
-and **Reset** sequence. If recovery
+**Resume** when the controller allows it, then continue the pending
+**Reset**. If recovery
 is blocked, stop dispatching placements and report the fault immediately.
 Keep recovery controls available. Off-reset torque shutdown is reserved for
 an emergency.
+
+If the native return route fails and the controller reports normal protection,
+an operator can use **Stop**, wait for native stop confirmation, then use
+**Resume** to make a checked manual retreat before commanding **Reset** again.
 
 Recovery is remote. No on-site operator is available. Prioritize WebXR
 recovery over diagnosis and bookkeeping while the arm is under load. If
@@ -65,8 +67,8 @@ WebXR recovery immediately after an off-Reset interruption and treat that
 warning as an escalation signal. If a controller fault
 prevents movement, report the actual arm position, power state, and fault.
 
-On a thermal warning, begin the supported release and WebXR **Reset** sequence
-if the controller permits movement. On a
+On a thermal warning, command WebXR **Reset** if the controller permits
+movement. On a
 protection stop, halt new motion and follow the controller's permitted recovery. Use the supported
 shutdown procedure if recovery is blocked. Resume only after the controller
 reports normal protection and fresh feedback confirms the attained state.

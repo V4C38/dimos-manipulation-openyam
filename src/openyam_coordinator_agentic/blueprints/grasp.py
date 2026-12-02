@@ -43,6 +43,8 @@ def make_openyam_grasp_graspgenx(
 ) -> Blueprint:
     """Assemble the hardware-backed stack without starting any module."""
     mount = config.camera_mount()
+    # Resolve the shared LCM encoder before parallel module deployment.
+    mount.lcm_encode()
     model = model_config(config.collision_model, robot="arm").model_copy(
         update={
             "base_pose": PoseStamped(frame_id="world"),

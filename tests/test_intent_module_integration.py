@@ -76,6 +76,19 @@ def test_actual_intent_rpc_reserves_once_and_publishes_only_immutable_reference(
     assert module.ledger.resolve(accepted["task_id"]).native_destination[0][3] == 0
 
 
+def test_native_reset_open_retires_late_attachment_updates(intent_module):
+    module, _ = intent_module
+    task = module.ar_spatial_admit(*_admission())["task_id"]
+    held = HeldObject.after_closure(module.ledger.resolve(task), np.eye(4), 1)
+    module.ar_record_held_object(task, held)
+    assert module.ar_reset_held_object()[0] == held
+
+    module.ar_confirm_commanded_reset_open(time.monotonic())
+    module.ar_record_held_object(task, held)
+
+    assert module.ar_reset_held_object()[0] is None
+
+
 def test_admitted_preview_uses_exact_plan_without_blocking_on_presentation(intent_module):
     module, _ = intent_module
     task = module.ar_spatial_admit(*_admission())["task_id"]
@@ -302,3 +315,86 @@ def test_manual_execute_dispatches_the_fenced_workflow_once_without_agent_input(
     module._task_runtime.ar_task_reserve.assert_called_once()
     module._task_agent.ar_agent_reserve_task.assert_not_called()
     assert published == []
+
+
+def test_agent_displacement_checks_the_selected_instance_without_reserving_motion(intent_module):
+    module, published = intent_module
+    source = {
+        "object_id": "observed-a", "label": "cup", "state": "observed", "revision": 8,
+        "position": [.1, -.3, .04], "quaternion_xyzw": [0, 0, 0, 1],
+        "size": [.05, .06, .08], "frame_id": "world",
+    }
+    candidate = np.eye(4)
+    candidate[:3, 3] = [.18, -.3, .04]
+    observations = Mock(return_value=[source, dict(source, object_id="observed-b")])
+    module._placement_observations = SimpleNamespace(get_objects=observations)
+    preview = Mock(return_value={
+        "status": "rejected", "reason": "Distance is outside the workbench",
+        "closest_feasible": {"destination": candidate.tolist()},
+    })
+    module._task_workflow = SimpleNamespace(preview_displacement=preview)
+
+    result = module.preview_object_displacement("observed-a", .10, 0, (.09, .11))
+
+    assert result.metadata["error_code"] == "INFEASIBLE_PLACEMENT"
+    assert result.metadata["closest_feasible_m"] == [.18, -.3, .04]
+    object_id, revision, group, pose, request, size, label = preview.call_args.args
+    assert (object_id, revision, group, size, label) == (
+        "observed-a", 8, "manipulator", (.05, .06, .08), "cup",
+    )
+    assert np.asarray(pose)[:3, 3] == pytest.approx(source["position"])
+    assert request.range_m == (.09, .11)
+    assert not published
+    module._task_runtime.ar_task_reserve.assert_not_called()
+
+    observations.return_value = [source, source]
+    result = module.preview_object_displacement("observed-a", .10)
+    assert result.metadata["error_code"] == "PLACEMENT_PREVIEW_FAILED"
+    assert preview.call_count == 1
+
+
+def test_agent_displacement_receipt_binds_offset_to_source_revision_and_box_basis(intent_module):
+    module, _ = intent_module
+    source = {
+        "object_id": "observed-a", "label": "cup", "state": "observed", "revision": 8,
+        "position": [.1, -.3, .04],
+        "quaternion_xyzw": [0, 0, np.sqrt(.5), np.sqrt(.5)],
+        "size": [.05, .06, .08], "frame_id": "world",
+    }
+    module._placement_observations = SimpleNamespace(get_objects=Mock(return_value=[source]))
+    candidate = np.eye(4)
+    candidate[:3, 3] = [.2, -.3, .04]
+    preview = Mock(return_value={
+        "status": "previewed", "destination": candidate.tolist(), "duration": 5.2, "speed_scale": .75,
+    })
+    module._task_workflow = SimpleNamespace(preview_displacement=preview)
+
+    stale = module.preview_object_displacement("observed-a", .10, observation_revision=7)
+    assert stale.metadata["success"] is False
+    preview.assert_not_called()
+
+    result = module.preview_object_displacement("observed-a", .10, observation_revision=8)
+    assert result.metadata["success"] is True
+    assert result.metadata["object_id"] == "observed-a"
+    assert result.metadata["observation_revision"] == 8
+    assert result.metadata["object_offset_m"] == pytest.approx([0, -.10, 0])
+    assert result.metadata["workbench_offset_m"] == pytest.approx([.10, 0, 0])
+    assert result.metadata["speed_scale"] == .75
+    module._task_runtime.ar_task_reserve.assert_not_called()
+
+    bounded = module.preview_object_displacement(
+        "observed-a", .10, observation_revision=8,
+        placement_bounds=((.49, .49, .03), (.51, .51, .05)),
+        localized_source_position=(.5, .6, .04),
+        localized_source_orientation=(0, 0, 0, 1),
+    )
+    assert bounded.metadata["success"] is True
+    region = preview.call_args.args[4].region
+    assert region.contains(candidate.tolist())
+    assert not region.contains(preview.call_args.args[3])
+
+    module._placement_observations.get_objects.side_effect = [[source], [dict(source, revision=9)]]
+    changed = module.preview_object_displacement("observed-a", .10, observation_revision=8)
+    assert changed.metadata["success"] is False
+    assert "changed during displacement preview" in changed.message
+    assert "destination_m" not in changed.metadata

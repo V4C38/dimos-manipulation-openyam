@@ -54,9 +54,12 @@ def test_release_proxy_requires_new_covered_camera_evidence(
     pose[2, 3] = 0.03
     if registered:
         cloud = SimpleNamespace(points_f32=lambda: np.tile(pose[:3, 3], (12, 1)))
-        module.registry.replace_labels(
-            None, [("apple", (0.0, 0.0, 0.03), 10.0, SimpleNamespace(pointcloud=cloud))],
-            scene_snapshot=snapshot,
+        geometry = SimpleNamespace(
+            pointcloud=cloud, size=SimpleNamespace(to_numpy=lambda: np.array([.04, .05, .06])),
+            pose=SimpleNamespace(orientation=SimpleNamespace(to_list=lambda: [0, 0, 0, 1])),
+        )
+        observation, = module.registry.replace_labels(
+            None, [("apple", (0.0, 0.0, 0.03), 10.0, geometry)], scene_snapshot=snapshot,
         )
     module._support_patch_residuals = Mock(
         return_value=np.full(49, height) if visible else None,
@@ -66,7 +69,51 @@ def test_release_proxy_requires_new_covered_camera_evidence(
         ("placed:apple", rigid_matrix(pose), (0.06, 0.06, 0.06), released_at),
     ])
 
-    assert confirmed == (["placed:apple"] if replaced else [])
+    if not replaced:
+        assert confirmed == []
+    elif registered:
+        assert confirmed == [scene.ReleasedFootprintEvidence(
+            "placed:apple",
+            scene.ObservedFootprint(
+                observation.object_id, observation.revision, rigid_matrix(pose),
+                (.04, .05, .06), observation.timestamp,
+            ),
+        )]
+    else:
+        assert confirmed == [scene.ReleasedFootprintEvidence("placed:apple", None)]
+
+
+def test_partial_empty_coverage_keeps_release_proxy():
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    module._latest_scene_snapshot = (SimpleNamespace(ts=10.0), None, None)
+    pose = np.eye(4)
+    pose[2, 3] = 0.03
+    readings = np.zeros(49)
+    readings[-1] = np.nan
+    module._support_patch_residuals = Mock(return_value=readings)
+
+    result = module.corroborate_released_footprints([
+        ("placed:object", rigid_matrix(pose), (0.06, 0.06, 0.06), 9.0),
+    ])
+
+    assert result == []
+
+
+def test_catalog_change_during_footprint_check_retires_camera_evidence():
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    module._latest_scene_snapshot = (SimpleNamespace(ts=10.0), None, None)
+    pose = np.eye(4)
+    pose[2, 3] = 0.03
+
+    def clear_then_sample(*_args):
+        module.registry.clear_observed()
+        return np.zeros(49)
+
+    module._support_patch_residuals = clear_then_sample
+
+    assert module.corroborate_released_footprints([
+        ("placed:object", rigid_matrix(pose), (0.06, 0.06, 0.06), 9.0),
+    ]) == []
 
 
 @pytest.mark.parametrize("names", [[], ["otter"], ["apple", "apple"]])
@@ -114,7 +161,8 @@ def test_pickup_retry_restores_prompted_confidence_on_failure(monkeypatch):
 @pytest.mark.parametrize("confidence,valid_shell,expected", [
     (.47, False, False), (.47, True, True), (.55, False, True),
 ])
-def test_weak_apple_redetection_requires_a_depth_shell(monkeypatch, confidence, valid_shell, expected):
+@pytest.mark.parametrize("label", ["apple", "round rigid object", "block"])
+def test_weak_redetection_requires_a_depth_shell(monkeypatch, confidence, valid_shell, expected, label):
     class Detections:
         def __init__(self, image, detections):
             self.image = image
@@ -133,9 +181,9 @@ def test_weak_apple_redetection_requires_a_depth_shell(monkeypatch, confidence, 
         bbox: tuple = (1, 1, 9, 9)
 
     module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
-    color = SimpleNamespace(ts=time.time())
+    color = SimpleNamespace(ts=time.time(), to_opencv=lambda: np.zeros((10, 10, 3), dtype=np.uint8))
     depth = SimpleNamespace(data=np.ones((10, 10)))
-    raw = Detection(np.ones((10, 10)))
+    raw = Detection(np.ones((10, 10)), name=label)
     points = np.column_stack((np.linspace(.20, .25, 30), np.zeros(30), np.full(30, .04)))
     cloud = PointCloud2.from_numpy(points, "world", timestamp=color.ts)
     lifted = SimpleNamespace(
@@ -143,14 +191,15 @@ def test_weak_apple_redetection_requires_a_depth_shell(monkeypatch, confidence, 
         confidence=confidence, class_id=1,
     )
     shell = (np.array([.22, 0, .04]), np.full(3, .04), .001, np.zeros(2))
-    monkeypatch.setattr(scene, "fit_apple_shell", lambda *args: shell if valid_shell else None)
-    monkeypatch.setattr(scene, "_restore_apple_mask_boundary", lambda cloud, mask, *a, **kw: (cloud, mask))
+    monkeypatch.setattr(scene, "fit_round_shell", lambda *args: shell if valid_shell else None)
+    monkeypatch.setattr(scene, "_restore_shell_mask_boundary", lambda cloud, mask, *a, **kw: (cloud, mask))
+    monkeypatch.setattr(scene, "_claim_measured_shell_edge", Mock())
     monkeypatch.setattr(scene.SnapshotImageDetections3DPC, "from_depth", lambda *a, **kw: [lifted])
     monkeypatch.delenv("OPENYAM_SCAN_EVIDENCE_DIR", raising=False)
 
     candidates = module._lift_scan_candidates(
         Detections(color, [raw]), color, depth, None, Transform(),
-        prompt_free=True, verify_weak_apple=True,
+        prompt_free=True, verify_weak_detection=True,
     )
 
     assert bool(candidates) is expected
@@ -161,7 +210,7 @@ def test_detector_warmup_uses_color_without_publishing(monkeypatch, mode):
     module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
     broad, focused = Mock(), Mock()
     detectors = {True: broad, False: focused}
-    color = SimpleNamespace(ts=time.time())
+    color = SimpleNamespace(ts=time.time(), to_opencv=lambda: np.zeros((10, 10, 3), dtype=np.uint8))
     if mode in {"broad_failed", "focused_failed"}:
         detectors[mode == "broad_failed"].warmup.side_effect = RuntimeError("unavailable")
 
@@ -190,7 +239,7 @@ def test_detector_warmup_uses_color_without_publishing(monkeypatch, mode):
         broad.warmup.assert_called_once_with(color)
         focused.warmup.assert_called_once_with(color)
         broad.set_prompts.assert_not_called()
-        focused.set_prompts.assert_called_once_with(text=["apple"])
+        focused.set_prompts.assert_called_once_with(text=["object"])
         assert load_detector.call_count == 2
         expected = detectors.copy()
         if mode != "warm":
@@ -350,7 +399,7 @@ def test_clear_invalidates_a_scan_during_detector_inference(monkeypatch, label):
     owner._scan_detector = DenseObjectSceneRegistrationModule._scan_detector.__get__(owner)
     owner._lift_scan_candidates = DenseObjectSceneRegistrationModule._lift_scan_candidates.__get__(owner)
     owner._scan = DenseObjectSceneRegistrationModule._scan.__get__(owner)
-    owner._detect_focused_apple = DenseObjectSceneRegistrationModule._detect_focused_apple
+    owner._detect_focused_label = DenseObjectSceneRegistrationModule._detect_focused_label
     monkeypatch.setattr(scene.SnapshotImageDetections3DPC, "from_depth", lambda *a, **kw: [])
     failures = []
 
@@ -412,7 +461,7 @@ def test_scan_excludes_robot_base_flat_surfaces_and_scene_labels(monkeypatch):
     monkeypatch.setattr(scene, "to_detection3d_array", Mock())
     owner = SimpleNamespace(
         _scan_lock=threading.Lock(), _frames_lock=threading.Lock(),
-        _scene_commit_lock=threading.RLock(), _cleared_at=0.0,
+        _scene_commit_lock=threading.RLock(), _cleared_at=0.0, _latest_release_ts=0.0,
         registry=ObservationRegistry(), _scan_frames=lambda: (image, image, image),
         _detectors={True: SimpleNamespace(predict_image=lambda image: Detections(
             image, [SimpleNamespace(name="close-up", mask=np.ones((10, 10)))],
@@ -428,6 +477,11 @@ def test_scan_excludes_robot_base_flat_surfaces_and_scene_labels(monkeypatch):
 
     assert [update["label"] for update in updates] == ["adjacent", "below"]
     assert owner._latest_scene_snapshot[0] is image
+    revision = owner.registry.revision
+    owner._latest_release_ts = image.ts
+    with pytest.raises(ValueError, match="predates the latest object release"):
+        DenseObjectSceneRegistrationModule._scan(owner, None)
+    assert owner.registry.revision == revision
 
 
 def test_scan_uses_the_newest_complete_pair_while_the_next_depth_frame_is_in_flight():
@@ -465,9 +519,9 @@ def test_focused_scan_retry_waits_for_a_different_synchronized_pair(monkeypatch)
     wait = Mock(return_value=(latest, latest, latest))
     owner = SimpleNamespace(
         _scan_lock=threading.Lock(), _scene_commit_lock=threading.RLock(), _cleared_at=0,
-        _last_focused_scan=None, _scan_detector=Mock(return_value=detector),
+        _latest_release_ts=0.0, _last_focused_scan=None, _scan_detector=Mock(return_value=detector),
         _scan_frames=Mock(return_value=(first, first_depth, first)),
-        _wait_for_pickup_frames=wait, _detect_focused_apple=module._detect_focused_apple,
+        _wait_for_pickup_frames=wait, _detect_focused_label=module._detect_focused_label,
         _lift_scan_candidates=Mock(return_value=[]), registry=ObservationRegistry(),
         tfbuffer=Mock(get=lambda *_: Transform()),
         config=module.config, objects=Mock(), detections_3d=Mock(), pointcloud=Mock(),
@@ -554,12 +608,14 @@ def test_old_observation_can_be_verified_against_live_depth(millimeters):
     np.testing.assert_allclose(verified.points_f32(), points, atol=1e-6)
 
 
-def test_preview_uses_the_same_capture_after_scanning_an_unrelated_label():
+@pytest.mark.parametrize("owned_mask", [False, True])
+def test_preview_uses_the_same_capture_after_scanning_an_unrelated_label(owned_mask):
     registry = ObservationRegistry()
     apple_snapshot = (object(), object(), object())
     apple_cloud = PointCloud2.from_numpy(np.array([[.03, 0, .03]]), "world", timestamp=10.)
+    mask = np.array([[True]]) if owned_mask else None
     apple, = registry.replace_labels(
-        ["apple"], [("apple", (.03, 0, .03), 10., SimpleNamespace(pointcloud=apple_cloud))],
+        ["apple"], [("apple", (.03, 0, .03), 10., SimpleNamespace(pointcloud=apple_cloud, mask=mask))],
         scene_snapshot=apple_snapshot,
     )
     latest_snapshot = (object(), object(), object())
@@ -572,6 +628,7 @@ def test_preview_uses_the_same_capture_after_scanning_an_unrelated_label():
         _latest_scene_snapshot=latest_snapshot, _project_scene_cloud=Mock(return_value=apple_scene),
         _exclude_observed_geometry=lambda scene, *_: scene,
         _preview_pickup_scene=None,
+        _project_owned_pickup_scene=Mock(return_value=apple_scene),
         confirm_pickup_source=lambda object_id, revision:
             registry.resolve(object_id).revision == revision,
     )
@@ -583,20 +640,27 @@ def test_preview_uses_the_same_capture_after_scanning_an_unrelated_label():
         owner, apple.object_id, apple.revision,
     )
 
-    owner._project_scene_cloud.assert_called_once_with(apple_snapshot)
+    if owned_mask:
+        owner._project_owned_pickup_scene.assert_called_once_with(apple_snapshot, mask)
+        owner._project_scene_cloud.assert_not_called()
+    else:
+        owner._project_scene_cloud.assert_called_once_with(apple_snapshot)
     assert observed is apple_cloud
     assert captured_scene.ts == apple_cloud.ts
     assert repeated_scene is captured_scene
 
     rescanned, = registry.replace_labels(
-        ["apple"], [("apple", (.03, 0, .03), 20., SimpleNamespace(pointcloud=apple_cloud))],
+        ["apple"], [("apple", (.03, 0, .03), 20., SimpleNamespace(pointcloud=apple_cloud, mask=mask))],
         scene_snapshot=latest_snapshot,
     )
     assert rescanned.object_id == apple.object_id
     with pytest.raises(ValueError, match="observation changed"):
         DenseObjectSceneRegistrationModule.get_pickup_snapshot(owner, apple.object_id, apple.revision)
     DenseObjectSceneRegistrationModule.get_pickup_snapshot(owner, rescanned.object_id, rescanned.revision)
-    owner._project_scene_cloud.assert_called_with(latest_snapshot)
+    if owned_mask:
+        owner._project_owned_pickup_scene.assert_called_with(latest_snapshot, mask)
+    else:
+        owner._project_scene_cloud.assert_called_with(latest_snapshot)
 
 
 @pytest.mark.parametrize("pixel_count", [9, 12])
@@ -636,3 +700,61 @@ def test_duplicate_matching_samples_cannot_outvote_missing_live_pixels():
         DenseObjectSceneRegistrationModule._verify_pickup_depth(
             recorded, (depth, transform, calibration)
         )
+
+
+@pytest.mark.parametrize(("world_x", "visible", "expected"), [
+    (0.50, True, None),
+    (0.44, False, "camera frame"),
+    (0.94, True, "workbench edge"),
+])
+def test_placement_envelope_covers_camera_and_bench(world_x, visible, expected):
+    camera = np.eye(4)
+    camera[0, 3] = 0.5 if visible else 0
+    camera[2, 3] = -1
+    module = SimpleNamespace(
+        config=SimpleNamespace(
+            bench_center_m=(0.5, 0, -.05), bench_size_m=(1, 1, .1),
+            bench_quaternion_xyzw=(0, 0, 0, 1), support_plane_z_m=0,
+        ),
+        _live_depth_snapshot=lambda _after_ts: (
+            None, SimpleNamespace(to_matrix=lambda: camera),
+            SimpleNamespace(width=100, height=100, K=[100, 0, 50, 0, 100, 50, 0, 0, 1]),
+        ),
+    )
+    pose = np.eye(4)
+    pose[:3, 3] = (world_x, 0, .04)
+    error = DenseObjectSceneRegistrationModule.placement_area_error(
+        module, rigid_matrix(pose), (.08, .08, .08), "apple", .025,
+    )
+    assert (error is None) if expected is None else expected in error
+
+
+@pytest.mark.parametrize(("centers", "capture_ts", "matches_instance", "verified"), [
+    ([(.01, -.01, .04)], 12.0, True, True),
+    ([(.01, -.01, .04)], 12.0, False, False),
+    ([(.01, -.01, .04)], 9.0, True, False),
+    ([(.04, -.03, .04)], 12.0, True, False),
+    ([(.01, -.01, .04), (-.01, -.01, .04)], 12.0, True, False),
+])
+def test_resting_verification_requires_a_unique_recent_target_observation(
+    centers, capture_ts, matches_instance, verified,
+):
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    target = np.eye(4)
+    target[2, 3] = .04
+    observed = module.registry.replace_labels(
+        None, [
+            ("object", center, capture_ts, SimpleNamespace(
+                size=SimpleNamespace(to_numpy=lambda: np.asarray([.06, .07, .08])),
+            ))
+            for center in centers
+        ],
+    )
+    module.scan_workbench = Mock(return_value=[
+        {"object_id": item.object_id, "revision": item.revision} for item in observed
+    ])
+
+    object_id = observed[0].object_id if matches_instance else "another-instance"
+    assert module.verify_resting_placement(
+        object_id, "object", rigid_matrix(target), (.06, .07, .08), 10.0,
+    ) is verified

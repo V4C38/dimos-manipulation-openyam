@@ -12,6 +12,7 @@ import time
 from typing import Any, Protocol
 from uuid import uuid4
 
+import numpy as np
 from pydantic import Field
 
 from dimos.agents.annotation import skill
@@ -20,8 +21,10 @@ from dimos.agents.skill_result import SkillResult
 from dimos.core.core import rpc
 from dimos.core.module import Module, ModuleConfig
 from dimos.core.stream import Out
+from dimos.msgs.geometry_msgs.Pose import Pose
 from dimos.protocol.rpc.rpc_utils import RemoteError
 from dimos.spec.utils import Spec
+from openyam_coordinator_agentic.grasp_quality import pose_matrix
 from openyam_coordinator_agentic.manipulation_intent import (
     AcceptedIntent,
     HeldObject,
@@ -34,6 +37,11 @@ from openyam_coordinator_agentic.manipulation_intent import (
     rigid_matrix,
 )
 from openyam_coordinator_agentic.outcomes import WorkflowOutcome
+from openyam_coordinator_agentic.placement_query import (
+    HorizontalDisplacement,
+    PlacementBounds,
+    PlacementRegion,
+)
 from openyam_coordinator_agentic.task_agent import TaskAgentReservationSpec
 
 logger = logging.getLogger(__name__)
@@ -58,6 +66,10 @@ class SpatialPresenterSpec(Spec, Protocol):
     def ar_spatial_actor_context(self, actor_session: str) -> dict[str, Any]: ...
 
 
+class PlacementObservationSpec(Spec, Protocol):
+    def get_objects(self) -> list[dict[str, Any]]: ...
+
+
 class TaskWorkflowSpec(Spec, Protocol):
     def run_accepted_intent(
         self, intent: AcceptedIntent, context: Any, held: HeldObject | None
@@ -65,6 +77,11 @@ class TaskWorkflowSpec(Spec, Protocol):
     def preview_staged_placement(
         self, object_id: str, observation_revision: int, group: str, source: Any,
         destination: Any, box_size: tuple[float, float, float], held: HeldObject | None = None,
+        label: str = "",
+    ) -> dict[str, Any]: ...
+    def preview_displacement(
+        self, object_id: str, observation_revision: int, group: str, source: Any,
+        displacement: HorizontalDisplacement, box_size: tuple[float, float, float],
         label: str = "",
     ) -> dict[str, Any]: ...
     def prepare_pickup_preview_geometry(self, object_id: str, observation_revision: int) -> None: ...
@@ -82,6 +99,7 @@ class ManipulationIntentModule(Module):
     _task_runtime: TaskRuntimeSpec
     _spatial_presenter: SpatialPresenterSpec
     _task_workflow: TaskWorkflowSpec
+    _placement_observations: PlacementObservationSpec
     _task_agent: TaskAgentReservationSpec
 
     def __init__(self, **kwargs: Any) -> None:
@@ -91,6 +109,8 @@ class ManipulationIntentModule(Module):
         self._gateways: dict[str, TaskManipulationGateway] = {}
         self._held: HeldObject | None = None
         self._held_revision = 0
+        self._held_created_at = 0.0
+        self._commanded_reset_cutoff = 0.0
         self._lock = threading.RLock()
         self._running: set[str] = set()
         self._resume_confirmed = False
@@ -187,8 +207,6 @@ class ManipulationIntentModule(Module):
     def ar_spatial_preview_placement(
         self, staged: dict[str, Any], admission: dict[str, Any],
     ) -> dict[str, Any]:
-        import numpy as np
-
         target = StagedTarget(**staged)
         transform = np.asarray(rigid_matrix(admission["native_from_shared"]))
         if not self.ar_spatial_quiescent():
@@ -245,7 +263,8 @@ class ManipulationIntentModule(Module):
         except Exception:
             logging.getLogger(__name__).exception("Task %s agent release failed", task_id)
         with self._lock:
-            if self._held is not None and self._held.state != "uncertain":
+            if (gateway.created_at > self._commanded_reset_cutoff
+                    and self._held is not None and self._held.state != "uncertain"):
                 self._held = replace(self._held, state="uncertain")
                 self._held_revision += 1
         self.ledger.finish(task_id, "cancelled", reason, uncertain=retirement_uncertain)
@@ -284,7 +303,8 @@ class ManipulationIntentModule(Module):
         intent = self.ledger.resolve(task_id)
         if held is not None and held.object_id != intent.object_id:
             raise ValueError("held object cannot substitute the accepted object")
-        if not self._gateways[task_id].current():
+        gateway = self._gateways[task_id]
+        if not gateway.current():
             # A delayed closure result after Stop is physical evidence, not a
             # new command. Keep uncertain context rather than losing the object.
             if held is not None:
@@ -292,7 +312,10 @@ class ManipulationIntentModule(Module):
             else:
                 return
         with self._lock:
+            if gateway.created_at <= self._commanded_reset_cutoff:
+                return
             self._held = held
+            self._held_created_at = gateway.created_at
             self._held_revision += 1
         self._emit_snapshot()
 
@@ -313,6 +336,20 @@ class ManipulationIntentModule(Module):
         """Retire the matching attachment after verified Reset preparation."""
         with self._lock:
             if self._held != held:
+                return
+            self._held = None
+            self._held_revision += 1
+            self._resume_confirmed = False
+        self._emit_snapshot()
+
+    @rpc
+    def ar_confirm_commanded_reset_open(self, cutoff: float) -> None:
+        """Retire attachment updates from tasks admitted before native opening."""
+        with self._lock:
+            if cutoff <= self._commanded_reset_cutoff:
+                return
+            self._commanded_reset_cutoff = cutoff
+            if self._held_created_at > cutoff:
                 return
             self._held = None
             self._held_revision += 1
@@ -536,6 +573,82 @@ class ManipulationIntentModule(Module):
         self._presentation.shutdown(wait=False, cancel_futures=True)
         super().stop()
 
+    @skill
+    def preview_object_displacement(
+        self, object_id: str, distance_m: float, bearing_deg: float | None = None,
+        range_m: tuple[float, float] | None = None, observation_revision: int | None = None,
+        placement_bounds: PlacementBounds | None = None,
+        localized_source_position: tuple[float, float, float] | None = None,
+        localized_source_orientation: tuple[float, float, float, float] | None = None,
+    ) -> SkillResult:
+        """Check a horizontal placement for a scanned object instance in workbench coordinates."""
+        def source_observation() -> dict[str, Any]:
+            sources = [
+                item for item in self._placement_observations.get_objects()
+                if item["object_id"] == object_id and item["state"] == "observed"
+            ]
+            if len(sources) != 1:
+                raise ValueError("Expected one current observation for the selected instance")
+            return sources[0]
+
+        try:
+            if not self.ar_spatial_quiescent():
+                raise ValueError("An object placement is already running")
+            with self._lock:
+                if self._held is not None:
+                    raise ValueError("An object is already held")
+            source = source_observation()
+            if observation_revision is not None and source["revision"] != observation_revision:
+                raise ValueError("Source observation changed before displacement preview")
+            if source["frame_id"] != "world":
+                raise ValueError("The object has no workbench pose")
+            size = tuple(source["size"])
+            source_pose = pose_matrix(Pose(source["position"], source["quaternion_xyzw"]))
+            region = None
+            if placement_bounds is not None:
+                if (observation_revision is None or localized_source_position is None
+                        or localized_source_orientation is None):
+                    raise ValueError("Placement bounds require a localized pose for the source revision")
+                localized_source = pose_matrix(Pose(
+                    localized_source_position, localized_source_orientation,
+                ))
+                region = PlacementRegion(
+                    rigid_matrix(localized_source @ np.linalg.inv(source_pose)), placement_bounds,
+                )
+            request = HorizontalDisplacement(distance_m, bearing_deg, range_m, region)
+            result = self._task_workflow.preview_displacement(
+                object_id, source["revision"], "manipulator",
+                rigid_matrix(source_pose), request, size, source["label"],
+            )
+            if source_observation()["revision"] != source["revision"]:
+                raise ValueError("Source observation changed during displacement preview")
+            if not self.ar_spatial_quiescent():
+                raise ValueError("An object placement started during displacement preview")
+        except (KeyError, LookupError, RemoteError, RuntimeError, TypeError, ValueError) as error:
+            return WorkflowOutcome.fail("PLACEMENT_PREVIEW_FAILED", str(error)).to_skill_result()
+
+        def destination(plan: dict[str, Any] | None) -> list[float] | None:
+            return [row[3] for row in plan["destination"][:3]] if plan else None
+
+        if result["status"] == "rejected":
+            outcome = WorkflowOutcome.fail("INFEASIBLE_PLACEMENT", result["reason"])
+            outcome.metadata["closest_feasible_m"] = destination(result["closest_feasible"])
+        else:
+            target = destination(result)
+            assert target is not None
+            # Express the displacement in the frozen source box's basis so a
+            # localized client can use its own published pose for that revision.
+            workbench_offset = target - source_pose[:3, 3]
+            local_offset = source_pose[:3, :3].T @ workbench_offset
+            outcome = WorkflowOutcome.ok(
+                "Checked placement is available for review", destination_m=target,
+                object_id=object_id, observation_revision=source["revision"],
+                object_offset_m=local_offset.tolist(), workbench_offset_m=workbench_offset.tolist(),
+                duration_s=result["duration"],
+                speed_scale=result.get("speed_scale"),
+            )
+        return outcome.to_skill_result()
+
     @skill(uses=[CAP_MOVEMENT])
     def execute_manipulation_task(self, task_id: str) -> SkillResult:
         """Execute one accepted AR task ID exactly once; never supply another target."""
@@ -564,8 +677,10 @@ class ManipulationIntentModule(Module):
             if held is not None and not gateway.current():
                 held = replace(held, state="uncertain")
             with self._lock:
-                self._held = held
-                self._held_revision += 1
+                if gateway.created_at > self._commanded_reset_cutoff:
+                    self._held = held
+                    self._held_created_at = gateway.created_at
+                    self._held_revision += 1
             logger.info(
                 "OpenYAM spatial task %s for %s %s with %s grasp attempts (%s): %s",
                 task_id, intent.object_id, "completed" if result.success else "failed",
@@ -576,11 +691,14 @@ class ManipulationIntentModule(Module):
                 "completed" if result.success else "failed",
                 result.message,
                 uncertain=bool(result.metadata.get("effect_uncertain")),
+                object_release_verified=result.metadata.get("object_release_verified"),
+                placement_verified=result.metadata.get("placement_verified"),
+                arm_recovery_verified=result.metadata.get("arm_recovery_verified"),
             )
             return result.to_skill_result()
         except Exception as exc:
             with self._lock:
-                if self._held is not None:
+                if gateway.created_at > self._commanded_reset_cutoff and self._held is not None:
                     self._held = replace(self._held, state="uncertain")
                     self._held_revision += 1
             self.ledger.finish(

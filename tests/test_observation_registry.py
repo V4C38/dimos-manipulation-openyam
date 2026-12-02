@@ -74,5 +74,77 @@ def test_catalog_limit_and_release_retirement_are_atomic():
     assert registry.snapshot() == ()
     observation = registry.replace_labels(["cup"], [detection("cup", 0)])[0]
     registry.set_state(observation.object_id, "uncertain")
-    registry.discard(observation.object_id)
+    registry.record_release(observation.object_id, (0.2, 0, .03), (.05, .06, .07), 2.0)
     assert registry.snapshot() == ()
+
+
+def test_release_recovers_instance_on_a_unique_fresh_compatible_detection():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    registry = ObservationRegistry()
+    data = SimpleNamespace(size=SimpleNamespace(to_numpy=lambda: np.array([.05, .06, .07])))
+    source = registry.replace_labels(None, [("cup", (0, 0, .03), 1.0, data)])[0]
+    registry.record_release(source.object_id, (.2, 0, .03), (.05, .06, .07), 2.0)
+    assert registry.snapshot() == ()
+
+    restored = registry.replace_labels(None, [("cup", (.21, 0, .03), 3.0, data)])[0]
+
+    assert restored.object_id == source.object_id
+    assert restored.revision == source.revision + 1
+    assert restored.center == (.21, 0, .03)
+
+
+def test_ambiguous_release_footprint_cannot_claim_either_observation():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    registry = ObservationRegistry()
+    data = SimpleNamespace(size=SimpleNamespace(to_numpy=lambda: np.array([.05, .06, .07])))
+    source = registry.replace_labels(None, [("cup", (0, 0, .03), 1.0, data)])[0]
+    registry.record_release(source.object_id, (.2, 0, .03), (.05, .06, .07), 2.0)
+
+    views = registry.replace_labels(None, [
+        ("cup", (.18, 0, .03), 3.0, data), ("cup", (.23, 0, .03), 3.0, data),
+    ])
+
+    assert all(view.object_id != source.object_id for view in views)
+
+
+def test_shared_detection_cannot_restore_either_plausible_release():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    registry = ObservationRegistry()
+    size = (.05, .06, .07)
+    data = SimpleNamespace(size=SimpleNamespace(to_numpy=lambda: np.array(size)))
+    first, second = registry.replace_labels(None, [
+        ("cup", (0, 0, .03), 1.0, data), ("cup", (.4, 0, .03), 1.0, data),
+    ])
+    registry.record_release(first.object_id, (.2, 0, .03), size, 2.0)
+    registry.record_release(second.object_id, (.24, 0, .03), size, 2.0)
+    # The first footprint matches both detections. The second matches only
+    # the detection that is shared with the first footprint.
+    views = registry.replace_labels(None, [
+        ("cup", (.17, 0, .03), 3.0, data), ("cup", (.23, 0, .03), 3.0, data),
+    ])
+    assert {view.object_id for view in views}.isdisjoint({first.object_id, second.object_id})
+
+
+def test_covered_empty_release_drops_identity_evidence():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    registry = ObservationRegistry()
+    data = SimpleNamespace(size=SimpleNamespace(to_numpy=lambda: np.array([.05, .06, .07])))
+    source = registry.replace_labels(None, [("cup", (0, 0, .03), 1.0, data)])[0]
+    registry.record_release(source.object_id, (.2, 0, .03), (.05, .06, .07), 2.0)
+    registry.forget_release(source.object_id)
+
+    observed = registry.replace_labels(None, [("cup", (.2, 0, .03), 3.0, data)])[0]
+
+    assert observed.object_id != source.object_id

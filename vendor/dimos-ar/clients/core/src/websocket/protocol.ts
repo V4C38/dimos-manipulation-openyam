@@ -238,6 +238,7 @@ export function decodeOutboundObject(data: Record<string, unknown>): Exclude<Out
     case "motion_preview": return decodeSpatial(data);
     case "manipulation_state":
       if (data.source_generation !== undefined) decodeSourceGeneration(data);
+      if (data.priority_reset !== undefined) requireBoolean(data, "priority_reset");
       if (data.rest_phase !== undefined && !MANIPULATION_REST_PHASES.has(data.rest_phase))
         throw new Error("Invalid manipulation rest phase");
       return decodeManipulation(data);

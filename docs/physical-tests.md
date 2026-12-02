@@ -11,6 +11,17 @@ localization, capture, and shutdown serve the whole batch.
 
 ## Physical run procedure
 
+**Every physical test run ends at the verified Reset position with the
+gripper open, whether it succeeds, fails, is cancelled, or is stopped.**
+Stop issuing placement commands and request WebXR Reset immediately when a
+run ends. Verify fresh settled Reset feedback before routine torque shutdown.
+If native protection or a real obstruction prevents movement, report the
+interruption immediately and keep recovery controls and CAN monitoring active.
+
+When the last client disconnects, the native controller confirms the stop
+and starts the 30-second automatic Reset timer, including after a manual move.
+An existing idle timer or a Reset already in progress stays active.
+
 Always manage the intent blueprint and the WebXR service through the browser
 launcher. Start the launcher using the repository setup, then use its controls
 for blueprint startup and shutdown. Run supporting calibration, observation,
@@ -31,7 +42,8 @@ See [arm safety](safety.md#supported-shutdown).
 
    ```bash
    "$CALIBRATION_PYTHON" docs/workspace/calibrate_workspace.py \
-     --config "$PROFILE" --direct-camera --image "$BATCH/preflight.jpg" --apply \
+     --config "$PROFILE" --direct-camera --image "$BATCH/preflight.jpg" \
+     --optical-pose "$BATCH/camera-pose.json" --apply \
      >"$BATCH/calibration.log" 2>&1
    ```
 
@@ -59,8 +71,8 @@ For each iteration:
    30 seconds. On expiry, the native arm runtime uses the checked Reset
    recovery. Without a Ready preset, verify the existing post-placement Reset.
    Use WebXR **Reset** for interruption recovery, cooldown when needed, and
-   final shutdown. The handler sets held objects down at the nearest reachable
-   collision-checked support, confirms release and opening, then returns to Reset.
+   final shutdown. A commanded Reset opens the gripper in place, verifies open
+   jaws, then requests the native collision-checked return.
 
 Retry a recoverable failed operation up to twice after its initial attempt,
 within the same iteration. A successful retry resumes at the next operation.
@@ -96,17 +108,16 @@ preserve the original placement target.
 Retry a detection miss at detection and a pregrasp IK or missing grasp pose
 failure at pregrasp. Refresh invalidated prerequisites and check the measured arm,
 object, and gripper state before retrying. If both retries fail, record one
-failed iteration, complete the supported set-down and gripper-opening sequence,
-use WebXR **Reset**, verify home from fresh feedback, and start the next iteration. Apply this sequence to
+failed iteration, use WebXR **Reset**, verify home with open jaws from fresh
+feedback, and start the next iteration. Apply this sequence to
 every failed step, including payload verification and failures without motion.
 Follow controller protection and emergency stops during the checked return.
 
 If a failure or interruption leaves the arm away from Reset, stop placements
-and begin the supported set-down, gripper-opening, and WebXR **Reset** sequence
-immediately. Prioritize recovery over logging and diagnosis. If the interruption disconnects the last client and triggers a
+and command WebXR **Reset** immediately. Prioritize recovery over logging and diagnosis. If the interruption disconnects the last client and triggers a
 controlled stop, reconnect to the same WebXR session. Use **Resume** when the controller
-allows it, then continue the supported release and **Reset** sequence. If
-supported release is blocked, report it and keep WebXR recovery available.
+allows it, then continue **Reset**. If native recovery is blocked, report the
+reason and keep WebXR recovery available.
 Follow [Arm safety](safety.md#supported-shutdown) for recovery and
 shutdown.
 
@@ -129,9 +140,18 @@ the bench uses an interface other than `can0`.
 
 The supervisor requires fresh Reset feedback with the gripper open before
 stopping the blueprint. If the batch did not produce that evidence, the
-supervisor can reconnect and request WebXR Reset, which runs the supported
-release sequence. A blocked supported release leaves the launcher and CAN
+supervisor can reconnect and request WebXR Reset. A blocked native recovery
+leaves the launcher and CAN
 observer available.
+
+If a stale controller prevents startup or owns the bench camera, verify the
+arm is supported at Reset and the gripper is clear. Use live feedback or
+inspect a fresh image when the stale controller cannot provide feedback.
+Terminate the identified stale controller and its orphaned workers, verify
+they released the camera and local service ports, then start a fresh session
+through the browser launcher. Keep CAN observation active during the restart.
+Treat a controller that still owns a suspended arm as a recovery incident
+and follow the arm safety procedure.
 
 Use the direct WebXR runner when you already have an active launcher-managed
 bench session and camera capture.
@@ -148,6 +168,7 @@ Prepare a local JSON configuration with the following fields.
 | `webxr_url` | HTTPS origin of the local WebXR installation |
 | `live_color_file`, `camera_pose_file` | Live camera JSON and calibrated pose JSON |
 | `group`, `home_joints` | Manipulator group and reset joint values by joint name in radians |
+| `batch` | Provide `object`, `count`, `distance_m`, and workspace `authorization`. Optional `bearing_deg` fixes the bearing from workbench +X toward +Y. Optional `range_m` sets the allowed minimum and maximum distances. Optional `speed_scale` checks the active placement speed. Use either `batch` or `attempts`. |
 | `attempts` | One entry per requested run with unique `id`, object-label regex `target`, and XYZ `shift_m` |
 | `attempts[].scan_label` | Optional literal detector label matching `target`, used for acquisition and resting verification |
 | `attempts[].initial_try` | Optional next try number when resuming an interrupted iteration after verifying it is safe to continue |
@@ -164,6 +185,15 @@ node tools/run-webxr-bench.mjs "$CONFIG"             # Advisory Preview only
 node tools/run-webxr-bench.mjs "$CONFIG" --execute   # Authorized physical batch
 ```
 
+With a `batch` displacement, the runner requests an advisory plan from the
+blueprint's loopback MCP service and stages the checked destination through
+WebXR. The result is tied to the observed object's revision. Omitting
+`range_m` requires the exact requested distance, and an alternative returned
+for review does not authorize Place. The launcher loads the speed from
+`arm_speed_scale` in the workspace profile selected by
+`OPENYAM_WORKSPACE_CONFIG`. For the 75% bench profile, use
+`"speed_scale": 0.75` to check the native speed before staging.
+
 The runner connects and localizes once. Each completed iteration records
 `cycle_s` from its first sensing step through resting verification and any
 retries or cooldown. Ready arrival, Reset settling and Execute-to-first-motion
@@ -173,8 +203,7 @@ stage events, process IDs, and the failed condition when dispatch is rejected.
 Run the client under a supervisor that will stay up for the full batch,
 including retries and cooldown. Avoid command timeouts that terminate the
 browser together with the runner. The interruption handler requests WebXR
-Reset, which handles supported set-down and gripper opening before returning
-home. The `--reset` mode connects to the launcher-managed session for the same
+Reset, which opens the gripper before returning home. The `--reset` mode connects to the launcher-managed session for the same
 recovery. Give it a new evidence output directory.
 Its atomic `summary.json` records task IDs, outcomes, home
 feedback, and interruptions. Report completed iterations in the run summary
