@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { gripperIsOpen, validateConfig } from "./run-webxr-bench.mjs";
+import { gripperIsOpen, stationaryRestEvidence, validateConfig } from "./run-webxr-bench.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const runnerTool = join(root, "tools/run-webxr-bench.mjs");
@@ -28,23 +28,37 @@ export function nativeSessionIdentity(path) {
   return typeof identity === "string" && identity ? identity : null;
 }
 
-export function resetProof(path, now = Date.now()) {
+export function resetProof(path, now = Date.now(), expectedOdom = nativeSessionIdentity(path)) {
+  if (!expectedOdom || nativeSessionIdentity(path) !== expectedOdom) return null;
   const entry = records(path).findLast(record =>
-    ["shutdown-ready", "recovery-reset", "routine-reset-blocked"].includes(record.type));
-  if (entry?.type === "routine-reset-blocked") return null;
+    ["shutdown-ready", "recovery-reset", "routine-reset-blocked", "interruption-reset-failed"].includes(record.type));
+  if (entry?.odom_reference_id !== expectedOdom) return null;
   const data = entry?.recovered;
   if (!Number.isFinite(data?.ts) || !Number.isFinite(data.feedback_age_s) ||
       data.feedback_age_s < 0 || data.feedback_age_s >= .3 ||
       !Number.isFinite(data.error_rad) || data.error_rad < 0 || data.error_rad >= .04 ||
-      !Number.isFinite(data.speed_rad_s) || data.speed_rad_s < 0 || data.speed_rad_s >= .04 ||
+      !Number.isFinite(data.speed_rad_s) || data.speed_rad_s < 0 ||
+      (data.speed_rad_s >= .04 && !stationaryRestEvidence(data.stationary_window,
+        data.joint_measured_at, data.joints, data.speed_rad_s)) ||
       !gripperIsOpen(data.jaws) ||
       data.stopped || data.operation ||
+      (data.reset_operation && data.reset_operation.stage !== "completed") ||
       !["idle", "completed"].includes(data.execution)) return null;
   const protection = data.protection;
   const thermallyDerated = protection?.state === "derated" && protection.reason === "Motor temperature";
   if (protection?.state !== "normal" && !thermallyDerated) return null;
-  const age = now - (data.ts - data.feedback_age_s) * 1000;
-  return age >= 0 && age <= resetProofMaxAgeMs ? data : null;
+  for (const sample of [data.joint_measured_at, data.gripper_measured_at]) {
+    const ageAtProof = data.ts - sample;
+    const ageNow = now - sample * 1000;
+    if (!Number.isFinite(sample) || ageAtProof < 0 || ageAtProof >= .3 ||
+        ageNow < 0 || ageNow > resetProofMaxAgeMs) return null;
+  }
+  return { ...data, odom_reference_id: expectedOdom };
+}
+
+export function launcherLossRecoveryTarget(webxrUrl, runnerLog) {
+  const expectedOdom = nativeSessionIdentity(runnerLog);
+  return webxrUrl && expectedOdom ? { webxrUrl, expectedOdom } : null;
 }
 
 export function canShutdownEvidence(path, notBefore = 0) {
@@ -114,16 +128,14 @@ async function runPhysicalBench(inputPath, launcherUrl) {
     fs.appendFileSync(eventLog, line);
     process.stdout.write(line);
   };
-  const canLog = join(directory, "can-stop.jsonl");
+  let canLog = join(directory, "can-stop.jsonl");
   const rgbdDir = join(directory, "rgbd");
   const runnerConfigPath = join(directory, "resolved-config.json");
   const runnerLog = join(directory, "runner.log");
   let observer, camera, runner, browser, page;
-  let ownedSession, batchStatus;
-  let startClickAt, startRequestedAt;
+  let ownedSession, ownedWebxrUrl, batchStatus;
+  let startClickAt, startRequestedAt, stopDispatchedAt;
   let startRejected = false;
-  let launcherInactive = false;
-  let stopStarted = false;
   let shutdown = false;
   let interrupted, failure;
   const eventsStop = new AbortController();
@@ -208,13 +220,14 @@ async function runPhysicalBench(inputPath, launcherUrl) {
     };
     await waitFor(() => records(canLog).some(row => row.event === "monitoring"),
       "passive CAN observer", 5000, checkCaptures);
-    browser = await chromium.launch();
+    browser = await chromium.launch({ handleSIGINT: false, handleSIGTERM: false });
     page = await browser.newPage();
     page.on("pageerror", error => report("launcher-browser-error", { reason: error.message }));
     page.on("request", request => {
       const url = new URL(request.url());
-      if (url.origin === launcher.origin && url.pathname === "/api/armodule/start" &&
-          request.method() === "POST") startRequestedAt = startClickAt;
+      if (url.origin !== launcher.origin || request.method() !== "POST") return;
+      if (url.pathname === "/api/armodule/start") startRequestedAt = startClickAt;
+      if (url.pathname === "/api/armodule/stop") stopDispatchedAt = Date.now() / 1000;
     });
     await page.goto(launcher.href, { waitUntil: "domcontentloaded" });
     await page.locator(`#blueprintSelect option[value=${launcherBlueprint}]`).waitFor({ state: "attached" });
@@ -240,7 +253,7 @@ async function runPhysicalBench(inputPath, launcherUrl) {
       return state.webxr_local_url ? state : null;
     }, "launcher-managed WebXR", 90_000, checkCaptures);
     writeJson(join(directory, "launcher-running.json"), webxr);
-    config.webxr_url = webxr.webxr_local_url;
+    ownedWebxrUrl = config.webxr_url = webxr.webxr_local_url;
     validateConfig(config, directory);
     writeJson(runnerConfigPath, config);
     await waitFor(() => {
@@ -251,21 +264,33 @@ async function runPhysicalBench(inputPath, launcherUrl) {
     checkCaptures();
     runner = startProcess(process.execPath, [runnerTool, runnerConfigPath, "--execute"], runnerLog);
     report("runner-started", { pid: runner.child.pid });
-    const exited = await Promise.race([
-      runner.done.then(result => ({ owner: "runner", result })),
-      observer.done.then(result => ({ owner: "can-observer", result })),
-      camera.done.then(result => ({ owner: "camera-recorder", result })),
-    ]);
-    if (exited.owner !== "runner") {
-      failure = Error(`${exited.owner} exited during the batch`);
-      report("evidence-recorder-exited", exited);
-      if (!runner.result) runner.child.kill("SIGTERM");
+    for (const [owner, recorder] of [["can-observer", observer], ["camera-recorder", camera]]) {
+      recorder.done.then(result => {
+        if (runner.result) return;
+        failure ??= Error(`${owner} exited during the batch`);
+        report("evidence-recorder-exited", { owner, result });
+      });
     }
     batchStatus = await runner.done;
     report("runner-exited", batchStatus);
   } catch (error) {
     failure = error;
     report("supervisor-failure", { reason: error.message });
+  }
+
+  if (observer?.result && startRequestedAt !== undefined) {
+    try {
+      canLog = join(directory, "can-stop-recovery.jsonl");
+      observer = startProcess(python, [
+        join(root, "tools/capture-openyam-can-stop.py"),
+        "--interface", canInterface, "--output", canLog,
+      ], join(directory, "can-observer-recovery.log"));
+      await waitFor(() => records(canLog).some(row => row.event === "monitoring"),
+        "restarted passive CAN observer", 5000);
+      report("can-observer-restarted", { pid: observer.child.pid });
+    } catch (error) {
+      report("can-observer-restart-failed", { reason: error.message });
+    }
   }
 
   const recover = async (webxrUrl, expectedOdom, name = "recovery") => {
@@ -278,7 +303,16 @@ async function runPhysicalBench(inputPath, launcherUrl) {
     const recovery = startProcess(process.execPath, [runnerTool, recoveryConfig, "--reset"], recoveryLog);
     report("webxr-recovery-started", { pid: recovery.child.pid, expected_odom_reference_id: expectedOdom });
     const result = await recovery.done;
-    return result.code === 0 ? resetProof(recoveryLog) : null;
+    return result.code === 0 ? resetProof(recoveryLog, Date.now(), expectedOdom) : null;
+  };
+  const verifyDisables = async () => {
+    const disable = await waitFor(() => {
+      const evidence = canShutdownEvidence(canLog, stopDispatchedAt);
+      return evidence.verified ? evidence : null;
+    }, "CAN motor-disable commands", 3000).catch(() => canShutdownEvidence(canLog, stopDispatchedAt));
+    report("motor-disable-observation", disable);
+    shutdown = disable.verified;
+    if (!shutdown) failure ||= Error("CAN motor-disable evidence is incomplete");
   };
   const attemptedStart = startRequestedAt !== undefined && !startRejected;
   try {
@@ -288,86 +322,89 @@ async function runPhysicalBench(inputPath, launcherUrl) {
         return current.phase !== "starting" ? current : null;
       }, "launcher startup to settle", 45_000);
       if (readyState(state) || state.phase === "error") {
-        launcherInactive = true;
+        // A launcher phase alone cannot show whether powered hardware stopped.
+        // Preserve the recorders after a dispatched startup until disable is verified.
         report("launcher-inactive", { phase: state.phase });
+        throw new LauncherStatusUnavailable("Launcher lost the runtime before supported shutdown");
       } else {
         if (!ownedSession && state.running_since_ms >= startRequestedAt &&
             state.blueprint === launcherBlueprint) ownedSession = state;
-        if (!owned(state)) throw Error("Launcher is not running this supervisor's blueprint");
-        let proof = resetProof(runnerLog);
+        if (!owned(state)) {
+          throw new LauncherStatusUnavailable("Launcher is not running this supervisor's blueprint");
+        }
+        const expectedOdom = nativeSessionIdentity(runnerLog);
+        let proof = resetProof(runnerLog, Date.now(), expectedOdom);
         if (!proof) {
           const webxr = await waitFor(async () => {
             const current = await status();
-            if (!owned(current)) throw Error("Launcher session changed during recovery");
+            if (!owned(current)) throw new LauncherStatusUnavailable("Launcher session changed during recovery");
             if (current.webxr_phase === "error") throw Error(current.webxr_error || "WebXR is unavailable");
             return current.webxr_local_url ? current : null;
           }, "launcher-managed WebXR recovery", 20_000);
-          proof = await recover(webxr.webxr_local_url, nativeSessionIdentity(runnerLog));
+          ownedWebxrUrl = webxr.webxr_local_url;
+          proof = await recover(ownedWebxrUrl, expectedOdom || undefined);
         }
         if (!proof) throw Error("Fresh WebXR Reset feedback with gripper open unavailable. Recovery controls remain open.");
         writeJson(join(directory, "shutdown-reset.json"), proof);
-        const stopRequested = Date.now() / 1000;
-        stopStarted = true;
         report("launcher-stop-requested", { reset_error_rad: proof.error_rad, jaws: proof.jaws });
         try {
           await clickLauncher("#stopBtn", "stop");
         } catch (error) {
           const current = await status();
           if (owned(current)) {
-            const expectedOdom = nativeSessionIdentity(runnerLog);
-            if (!expectedOdom || !current.webxr_local_url) throw error;
-            const retryProof = await recover(current.webxr_local_url, expectedOdom, "recovery-stop-retry");
+            if (!current.webxr_local_url) throw error;
+            const retryProof = await recover(
+              current.webxr_local_url, proof.odom_reference_id, "recovery-stop-retry",
+            );
             if (!retryProof || !owned(await status())) throw error;
             writeJson(join(directory, "shutdown-reset.json"), retryProof);
             report("launcher-stop-retried", { reason: error.message, reset_error_rad: retryProof.error_rad });
-            const response = await fetch(new URL("/api/armodule/stop", launcher), {
-              method: "POST", headers: { Origin: launcher.origin }, signal: AbortSignal.timeout(35_000),
-            });
-            if (!response.ok) throw Error(`Launcher Stop retry returned HTTP ${response.status}`);
+            await clickLauncher("#stopBtn", "stop");
           } else if (!readyState(current) && current.phase !== "stopping") {
             throw error;
           }
         }
         await waitFor(async () => readyState(await status()), "launcher shutdown", 35_000);
-        shutdown = true;
-        const disable = await waitFor(() => {
-          const evidence = canShutdownEvidence(canLog, stopRequested);
-          return evidence.verified ? evidence : null;
-        }, "CAN motor-disable commands", 3000).catch(() => canShutdownEvidence(canLog, stopRequested));
-        report("motor-disable-observation", disable);
-        if (!disable.verified) failure ||= Error("CAN motor-disable evidence is incomplete");
+        if (stopDispatchedAt !== undefined) await verifyDisables();
       }
     }
   } catch (error) {
     failure ||= error;
-    if (error instanceof LauncherStatusUnavailable && ownedSession && !stopStarted) {
-      const expectedOdom = nativeSessionIdentity(runnerLog);
-      const endpoint = config.webxr_url;
-      if (expectedOdom) {
-        try {
-          const proof = resetProof(runnerLog) ??
-            await recover(endpoint, expectedOdom, "recovery-launcher-unavailable");
-          if (proof) {
-            writeJson(join(directory, "shutdown-reset.json"), proof);
-            report("launcher-unavailable-reset-verified", { odom_reference_id: expectedOdom });
+    if (error instanceof LauncherStatusUnavailable) {
+      if (stopDispatchedAt !== undefined) {
+        await verifyDisables();
+      } else {
+        const target = launcherLossRecoveryTarget(ownedWebxrUrl, runnerLog);
+        if (!target) {
+          report("launcher-unavailable-reset-unverified", {
+            reason: "Launcher-issued endpoint and matching native runtime identity required",
+          });
+        } else {
+          try {
+            const proof = resetProof(runnerLog, Date.now(), target.expectedOdom) ??
+              await recover(target.webxrUrl, target.expectedOdom, "recovery-launcher-unavailable");
+            if (proof) {
+              writeJson(join(directory, "shutdown-reset.json"), proof);
+              report("launcher-unavailable-reset-verified", { odom_reference_id: target.expectedOdom });
+            } else {
+              report("launcher-unavailable-reset-failed", { reason: "Native Reset remains unverified" });
+            }
+          } catch (recoveryError) {
+            report("launcher-unavailable-reset-failed", { reason: recoveryError.message });
           }
-        } catch (recoveryError) {
-          report("launcher-unavailable-reset-failed", { reason: recoveryError.message });
         }
       }
     }
     report("safe-shutdown-incomplete", { reason: error.message });
   } finally {
-    if (shutdown || launcherInactive || !attemptedStart) {
+    if (shutdown || !attemptedStart) {
       for (const recorder of [observer, camera]) {
         if (recorder && !recorder.result) recorder.child.kill("SIGTERM");
       }
       await Promise.all([observer?.done, camera?.done]);
     } else {
-      // The CAN listener must remain available for eventual supported shutdown.
-      observer?.child.unref();
-      if (camera && !camera.result) camera.child.kill("SIGTERM");
-      await camera?.done;
+      // Detached evidence capture remains available for unresolved recovery.
+      for (const recorder of [observer, camera]) recorder?.child.unref();
     }
     eventsStop.abort();
     await eventCapture;

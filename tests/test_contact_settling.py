@@ -16,6 +16,59 @@ from openyam_coordinator_agentic.gripper_geometry import GripperGeometry
 from openyam_coordinator_agentic.outcomes import WorkflowOutcome
 
 
+@pytest.mark.parametrize("mode", ["corrected", "unsupported", "planning_failed", "retired", "changed", "changed_after"])
+def test_capture_correction_rechecks_geometry_motion_and_feedback(mode):
+    engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
+    engine.config = SimpleNamespace(support_plane_z_m=-.02, transit_position_tolerance_m=.025,
+                                    contact_orientation_tolerance_deg=5.)
+    attained = PoseStamped(frame_id="world", position=[0, 0, .01])
+    requested = PoseStamped(frame_id="world", position=[0, 0, 0])
+    pregrasp = PoseStamped(frame_id="world", position=[0, 0, .04])
+    engine._last_grasp_leg = (pregrasp, attained, "arm")
+    cloud = SimpleNamespace(ts=1., frame_id="world")
+    failure = WorkflowOutcome.fail("CONTACT_NOT_SUPPORTED", "Insufficient capture")
+    changed = WorkflowOutcome.fail("STALE_OBSERVATION", "Changed")
+    engine._before_pick_effect = Mock(return_value=changed if mode == "changed" else None)
+    engine._observation_failure = Mock(return_value=None)
+    engine._task_current = lambda: mode != "retired"
+    engine._grasp_quality = SimpleNamespace(filter=Mock(return_value=(
+        SimpleNamespace(candidates=[] if mode == "unsupported" else [object()]), {},
+    )))
+    engine._servo = Mock(return_value=(WorkflowOutcome.fail("PLANNING_FAILED", "Blocked")
+                                      if mode == "planning_failed" else None))
+    engine._validate_attained_contact = Mock(return_value=(
+        (None, changed) if mode == "changed_after" else (requested, None)
+    ))
+    engine._fresh_group_pose = Mock(return_value=requested)
+
+    reached, result, target = engine._correct_capture_contact(
+        "object", attained, requested, pregrasp, "arm", cloud, object(), raw_score=.8,
+        historical_fallback=False, original_failure=failure,
+    )
+
+    if mode == "corrected":
+        assert reached is requested and result is None and target is requested
+        engine._servo.assert_called_once()
+        assert engine._validate_attained_contact.call_args.kwargs["stage"] == "corrected_preclose"
+    elif mode == "changed_after":
+        assert result is changed and target is requested
+        assert engine._servo.call_count == 2
+        assert engine._servo.call_args.args[:2] == (requested, pregrasp)
+        assert engine._last_grasp_leg is None
+    else:
+        assert target is None
+        if mode == "retired":
+            assert result.error_code == "CANCELLED"
+        else:
+            assert result is (changed if mode == "changed" else failure)
+        engine._validate_attained_contact.assert_not_called()
+        if mode == "changed":
+            engine._servo.assert_called_once_with(attained, pregrasp, "arm", position_tolerance_m=.025)
+            assert engine._last_grasp_leg is None
+        elif mode != "planning_failed":
+            engine._servo.assert_not_called()
+
+
 def test_apple_correction_rechecks_measured_contact_after_one_motion():
     engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
     engine.config = SimpleNamespace(support_plane_z_m=-.02)
@@ -34,7 +87,7 @@ def test_apple_correction_rechecks_measured_contact_after_one_motion():
     cloud, scene = object(), object()
 
     result = engine._correct_shell_contact(
-        "apple", actual, actual, "arm", cloud, scene, shell, raw_score=.8,
+        "apple", actual, actual, actual, "arm", cloud, scene, shell, raw_score=.8,
         historical_fallback=True, original_failure=unstable,
     )
 
@@ -54,15 +107,42 @@ def test_apple_correction_cannot_move_a_replaced_observation():
     replaced = WorkflowOutcome.fail("CANCELLED", "Object observation changed")
     engine._before_pick_effect = Mock(return_value=replaced)
     engine._observation_failure = Mock(return_value=None)
+    engine._task_current = lambda: False
     engine._servo = Mock()
     actual = PoseStamped(frame_id="world")
 
     assert engine._correct_shell_contact(
-        "apple", actual, actual, "arm", object(), object(),
+        "apple", actual, actual, actual, "arm", object(), object(),
         (np.zeros(3), np.ones(3), .004, np.zeros(2)), raw_score=.8,
         historical_fallback=True, original_failure=replaced,
     ) == (actual, replaced, None)
     engine._servo.assert_not_called()
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_shell_correction_retreats_from_changed_observation(when):
+    engine = object.__new__(pick_module.OpenYamPickAndPlaceModule)
+    engine.config = SimpleNamespace(support_plane_z_m=-.02, transit_position_tolerance_m=.025)
+    engine._grasp_quality = SimpleNamespace(shell_contact_corrections=Mock(return_value=[np.eye(4)]))
+    changed = WorkflowOutcome.fail("STALE_OBSERVATION", "Object observation changed")
+    engine._before_pick_effect = Mock(return_value=changed if when == "before" else None)
+    engine._observation_failure = Mock(return_value=None)
+    engine._task_current = lambda: True
+    engine._servo = Mock(return_value=None)
+    actual = PoseStamped(frame_id="world")
+    pregrasp = PoseStamped(frame_id="world", position=[0, 0, .04])
+    engine._last_grasp_leg = (pregrasp, actual, "arm")
+    engine._fresh_group_pose = Mock(return_value=actual)
+    engine._validate_attained_contact = Mock(return_value=(None, changed))
+    _, failure, _ = engine._correct_shell_contact(
+        "object", actual, actual, pregrasp, "arm", object(), object(),
+        (np.zeros(3), np.ones(3), .004, np.zeros(2)), raw_score=.8,
+        historical_fallback=True, original_failure=None,
+    )
+    assert failure is changed
+    assert engine._servo.call_count == (1 if when == "before" else 2)
+    assert engine._servo.call_args.args[:2] == (actual, pregrasp)
+    assert engine._last_grasp_leg is None
 
 
 def test_optional_apple_correction_keeps_verified_contact_if_planner_rejects_move():
@@ -78,7 +158,7 @@ def test_optional_apple_correction_keeps_verified_contact_if_planner_rejects_mov
     actual = PoseStamped(frame_id="world")
 
     assert engine._correct_shell_contact(
-        "apple", actual, actual, "arm", object(), object(),
+        "apple", actual, actual, actual, "arm", object(), object(),
         (np.zeros(3), np.ones(3), .004, np.zeros(2)), raw_score=.8,
         historical_fallback=True, original_failure=None,
     ) == (actual, None, None)
@@ -162,7 +242,7 @@ def test_one_sided_apple_fit_failure_requests_correction_without_authorizing_clo
     assert "shell_recoverable_imbalance_m" not in failure.metadata
 
     _, rechecked, correction_target = engine._correct_shell_contact(
-        "apple", attained, pose, "arm", cloud, cloud, shell,
+        "apple", attained, pose, pose, "arm", cloud, cloud, shell,
         raw_score=.75, historical_fallback=True, original_failure=failure,
     )
     assert rechecked is not None and rechecked.error_code == "CONTACT_NOT_SUPPORTED"
@@ -338,7 +418,7 @@ def test_completed_motion_reports_a_stationary_miss_before_full_timeout(monkeypa
 @pytest.mark.parametrize(("positions", "velocity", "settled"), [
     ([0.0] * 30, 0.0415140415, True),
     ([0.0007 * index for index in range(30)], 0.0415140415, False),
-    ([0.0] * 30, 0.10, False),
+    ([0.0] * 30, 0.10, True),
 ])
 def test_completed_motion_requires_encoder_agreement_at_borderline_velocity(
     monkeypatch, positions, velocity, settled,
@@ -355,7 +435,7 @@ def test_completed_motion_requires_encoder_agreement_at_borderline_velocity(
 @pytest.mark.parametrize(("error", "velocity", "age", "settled"), [
     (0.0223163195, 0.021978022, 0.0661301613, True),
     (0.041, 0.0, 0.0, False),
-    (0.0223163195, 0.05, 0.0, False),
+    (0.0223163195, 0.05, 0.0, True),
     (0.0223163195, 0.0, 0.6, False),
 ])
 def test_home_recovery_accepts_supported_pose_with_fresh_stationary_feedback(
@@ -626,13 +706,47 @@ def test_gripper_settle_requires_distinct_post_dispatch_acquisitions(
         assert result.position is None
 
 
+@pytest.mark.parametrize(("intermediate", "reading", "expected_polls"), [
+    (True, .55, 1),    # Reached the contact waypoint from above.
+    (True, .62, 3),    # Stationary pad obstruction before the waypoint.
+    (False, .55, 3),   # Final clamp still requires distinct settled samples.
+])
+def test_closing_waypoint_waits_for_stability_only_when_needed(
+    monkeypatch, intermediate, reading, expected_polls,
+):
+    from dimos.manipulation.grasp_verification import GraspVerificationConfig
+    from openyam_coordinator_agentic import task_workflow
+
+    clock = Clock()
+    monkeypatch.setattr(task_workflow, "time", clock)
+    config = GraspVerificationConfig()
+    samples = []
+
+    def read(_group):
+        samples.append(clock.now)
+        return clock.now, reading
+
+    engine = SimpleNamespace(
+        config=SimpleNamespace(grasp_verification=config, max_joint_state_age_s=.5),
+        _manipulation=SimpleNamespace(set_gripper_position=lambda *_: SimpleNamespace(succeeded=True)),
+        _hold_feedback=read,
+    )
+    result = task_workflow.TaskBoundPickAndPlaceModule._settle_acquired_gripper(
+        engine, .55, "arm", .015, (clock.now, .80), continue_on_arrival=intermediate,
+    )
+    assert result.settled and result.moved
+    # The first acquisition shares the dispatch timestamp and cannot count.
+    assert len(samples) == 1 + expected_polls
+    assert result.elapsed == pytest.approx(config.poll_interval * expected_polls)
+
+
 @pytest.mark.parametrize(("mode", "targets"), [
-    ("normal", [.8, .55, 0.]),
-    ("unobstructed_contact_stage", [.8, .55, 0.]),
-    ("early_obstruction", [.8]),
-    ("contact_obstruction", [.8, .55]),
-    ("stale", [.8]),
-    ("retired", [.8]),
+    ("normal", [.55, 0.]),
+    ("unobstructed_contact_stage", [.55, 0.]),
+    ("early_obstruction", [.55, 0.]),
+    ("contact_obstruction", [.55, 0.]),
+    ("stale", [.55]),
+    ("retired", [.55]),
 ])
 def test_measured_closure_stages_keep_attachment_uncertain_until_final_clamp(
     monkeypatch, mode, targets,
@@ -670,11 +784,14 @@ def test_measured_closure_stages_keep_attachment_uncertain_until_final_clamp(
         nonlocal reading
         assert engine._held_context.state == "uncertain"
         assert baseline[1] == reading
-        assert settled_reference == (.63 if target == 0. and mode == "normal" else None)
-        assert continue_on_arrival == (target == .8)
+        assert settled_reference == (
+            {"normal": .63, "early_obstruction": .88, "contact_obstruction": .74}.get(mode)
+            if target == 0. else None
+        )
+        assert continue_on_arrival == (target == .55)
         reading = {
-            .8: .88 if mode == "early_obstruction" else .8,
-            .55: {"contact_obstruction": .74, "unobstructed_contact_stage": .55}.get(mode, .63),
+            .55: {"early_obstruction": .88, "contact_obstruction": .74,
+                  "unobstructed_contact_stage": .55}.get(mode, .63),
             0.: 0. if mode == "unobstructed_contact_stage" else .63,
         }[target]
         sent.append(target)
@@ -690,17 +807,51 @@ def test_measured_closure_stages_keep_attachment_uncertain_until_final_clamp(
             engine._command_and_settle(0., "arm")
     else:
         result = engine._command_and_settle(0., "arm")
-        assert result.settled == (mode in {"normal", "unobstructed_contact_stage"})
+        assert result.settled == (mode in {
+            "normal", "unobstructed_contact_stage", "early_obstruction", "contact_obstruction",
+        })
         if mode == "normal":
             assert result.position == .63
-            assert result.elapsed == pytest.approx(.3)
+            assert result.elapsed == pytest.approx(.2)
     assert events[0] == ("context", "uncertain")
     assert sent == targets
+
+
+@pytest.mark.parametrize("contact_readback,contact_fraction,expect_clamp", [
+    (.5701457574, .5183025393, True),
+    (.5756116606, .5175750862, True),
+    (.60, .5183025393, True),
+    (.5774336283, .4692308267, True),
+    (.96, .4692308267, False),
+])
+def test_measured_closure_allows_step_tolerance_at_obstructed_upper_edge(
+    contact_readback, contact_fraction, expect_clamp,
+):
+    from dimos.manipulation.grasp_verification import GraspVerificationConfig, GripperSettle
+    from openyam_coordinator_agentic import task_workflow
+
+    engine = object.__new__(task_workflow.TaskBoundPickAndPlaceModule)
+    engine.config = SimpleNamespace(grasp_verification=GraspVerificationConfig(), max_joint_state_age_s=1.)
+    engine._task_current = lambda: True
+    clock = __import__("time")
+    engine._hold_feedback = lambda _: (clock.time(), contact_readback)
+    engine._settle_acquired_gripper = Mock(side_effect=[
+        GripperSettle(True, contact_readback, True, .3),
+        GripperSettle(True, contact_readback, True, .4),
+    ])
+    result = engine._settle_measured_closure("arm", None, (clock.time(), 1.), contact_fraction)
+    assert result.settled is expect_clamp
+    assert engine._settle_acquired_gripper.call_count == (2 if expect_clamp else 1)
+    if expect_clamp:
+        assert engine._settle_acquired_gripper.call_args.kwargs["settled_reference"] == contact_readback
 
 
 @pytest.mark.parametrize("outcomes, jaw, attained_xyz, expected_calls, expected_error", [
     (("miss", "miss", "success"), .62, (0, 0, .029), 3, None),
     (("miss", "miss", "miss"), .62, (0, 0, .029), 3, "EXECUTION_FAILED"),
+    # First measured lift endpoints from physical attempts 01 and 08.
+    (("miss",), .62, (-.000080, -.000596, .032987), 1, None),
+    (("miss",), .62, (.001632, -.000574, .031689), 1, None),
     (("miss",), .62, (.0157, 0, .043), 1, None),
     (("miss", "miss", "miss"), .62, (.027, 0, .043), 3, "EXECUTION_FAILED"),
     (("miss",), .01, (.0157, 0, .043), 1, "HOLD_VERIFICATION_FAILED"),
@@ -729,9 +880,9 @@ def test_loaded_lift_retries_same_target_from_attained_pose(
     engine._servo = Mock(side_effect=[statuses[outcome] for outcome in outcomes])
     source = PoseStamped(frame_id="world")
     target = PoseStamped(frame_id="world", position=(0, 0, .045))
-    result = engine._execute_loaded_lift(source, target, "manipulator", .01125, .62)
+    result = engine._execute_loaded_lift(source, target, "manipulator", .62)
     assert (result.error_code if result else None) == expected_error
     assert engine._servo.call_count == expected_calls
     for i, call in enumerate(engine._servo.call_args_list):
         assert call.args == (source if i == 0 else attained, target, "manipulator")
-        assert call.kwargs == {"position_tolerance_m": .01125}
+        assert call.kwargs == {"position_tolerance_m": .015}

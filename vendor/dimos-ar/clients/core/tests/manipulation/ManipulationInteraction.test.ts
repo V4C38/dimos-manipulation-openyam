@@ -305,47 +305,20 @@ it.each(["held", "uncertain"])("sends Reset when payload state is %s", (state) =
   f.spatial.heldObject = { state };
   expect(f.interaction.snapshot()).toMatchObject({ canReset: true, canManipulate: false });
   f.view.manipulation.stopped = true;
-  expect(f.interaction.snapshot().canReset).toBe(false);
+  expect(f.interaction.snapshot().canReset).toBe(true);
   f.view.manipulation.stopped = false;
   f.interaction.resetJoints(); f.advance(0);
   expect(f.sent.at(-1)).toMatchObject({ action: "reset_joints", group_id: "arm" });
 });
 
-it("queues Reset only after a resumable stop and waits for confirmed Resume", () => {
+it("sends Reset immediately while stopped", () => {
   const f = fixture();
-  f.view.capabilities.estop = { available: true };
-  f.view.state = { safety: { stopped: true, can_resume: false, stop_id: "recoverable-stop" } };
+  f.view.state = { safety: { stopped: true, can_resume: false, stop_id: "stop" } };
   f.view.manipulation.stopped = true;
   f.advance(0);
-  expect(f.interaction.snapshot().canReset).toBe(false);
-  f.interaction.resetJoints();
-  expect(f.sent).toHaveLength(0);
-  f.view.state.safety.can_resume = true;
   expect(f.interaction.snapshot().canReset).toBe(true);
   f.interaction.resetJoints();
-  f.interaction.resetJoints();
-  expect(f.sent).toEqual([{ type: "resume_operation_request" }]);
-  f.view.state.safety = { stopped: false, can_resume: false };
-  f.advance(0);
-  expect(f.sent).toHaveLength(1);
-  f.view.manipulation.stopped = false;
-  f.advance(0);
   expect(f.sent.at(-1)).toMatchObject({ action: "reset_joints", group_id: "arm" });
-});
-
-it("a different stop invalidates an automatic Reset queued behind Resume", () => {
-  const f = fixture();
-  f.view.capabilities.estop = { available: true };
-  f.view.state = { safety: { stopped: true, can_resume: true, stop_id: "initial" } };
-  f.view.manipulation.stopped = true;
-  f.advance(0);
-  f.interaction.resetJoints();
-  f.view.state.safety = { stopped: true, can_resume: false, stop_id: "replacement" };
-  f.advance(0);
-  f.view.state.safety = { stopped: false, can_resume: false };
-  f.view.manipulation.stopped = false;
-  f.advance(0);
-  expect(f.sent).toEqual([{ type: "resume_operation_request" }]);
 });
 
 it("plans on releasing a selected target without executing hardware", () => {

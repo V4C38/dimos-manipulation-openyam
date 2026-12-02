@@ -18,6 +18,7 @@ from pydantic import Field
 from dimos.agents.annotation import skill
 from dimos.agents.capabilities import CAP_MOVEMENT
 from dimos.agents.skill_result import SkillResult
+from dimos.ar.manipulation.task import TaskContext, TaskTermination
 from dimos.core.core import rpc
 from dimos.core.module import Module, ModuleConfig
 from dimos.core.stream import Out
@@ -50,7 +51,7 @@ logger = logging.getLogger(__name__)
 class TaskRuntimeSpec(Spec, Protocol):
     def ar_task_reserve(self, context: Any) -> None: ...
     def ar_task_heartbeat(self, context: Any) -> bool: ...
-    def ar_task_retire(self, context: Any) -> None: ...
+    def ar_task_retire(self, context: Any, termination: TaskTermination | None = None) -> None: ...
     def ar_task_command(self, context: Any, action: str, body: dict[str, Any]) -> Any: ...
     def ar_task_read(self, context: Any, action: str, body: dict[str, Any]) -> Any: ...
     def ar_reconcile_empty_payload(
@@ -110,7 +111,7 @@ class ManipulationIntentModule(Module):
         self._held: HeldObject | None = None
         self._held_revision = 0
         self._held_created_at = 0.0
-        self._commanded_reset_cutoff = 0.0
+        self._reset_open_cutoff = 0.0
         self._lock = threading.RLock()
         self._running: set[str] = set()
         self._resume_confirmed = False
@@ -119,8 +120,16 @@ class ManipulationIntentModule(Module):
         self._reconcile_lock = threading.Lock()
 
     def _reserve(self, intent: AcceptedIntent, *, manual: bool = False) -> None:
-        from dimos.ar.manipulation.task import TaskContext
-
+        terminal_uncertain = {
+            progress.task_id for progress in self.ledger.snapshot()
+            if progress.outcome is not None and progress.uncertain
+        }
+        with self._lock:
+            superseded = [self._gateways[task_id] for task_id in terminal_uncertain
+                          if task_id in self._gateways]
+        for gateway in superseded:
+            if gateway.current():
+                self._retire_spatial_gateway(gateway, "Replaced by newer request")
         with self._lock:
             if self._held is not None and (
                 self._held.object_id != intent.object_id or self._held.state == "lifting"
@@ -234,7 +243,10 @@ class ManipulationIntentModule(Module):
         self._task_workflow.prepare_pickup_preview_geometry(object_id, observation_revision)
 
     @rpc
-    def ar_spatial_stop(self, reason: str, actor_session: str | None = None) -> None:
+    def ar_spatial_stop(
+        self, reason: str, actor_session: str | None = None,
+        termination: TaskTermination | None = None,
+    ) -> None:
         pending = {p.task_id for p in self.ledger.snapshot() if p.outcome is None}
         with self._lock:
             gateways = tuple(
@@ -247,14 +259,17 @@ class ManipulationIntentModule(Module):
                 self._resume_confirmed = False
                 self._resume_generation += 1
         for gateway in gateways:
-            self._retire_spatial_gateway(gateway, reason)
+            self._retire_spatial_gateway(gateway, reason, termination)
         self._emit_snapshot()
 
-    def _retire_spatial_gateway(self, gateway: TaskManipulationGateway, reason: str) -> None:
+    def _retire_spatial_gateway(
+        self, gateway: TaskManipulationGateway, reason: str,
+        termination: TaskTermination | None = None,
+    ) -> None:
         task_id = gateway.context.task_id
         retirement_uncertain = False
         try:
-            gateway.retire()
+            gateway.retire(termination)
         except Exception:
             retirement_uncertain = True
             logging.getLogger(__name__).exception("Task %s retirement was not confirmed", task_id)
@@ -263,7 +278,8 @@ class ManipulationIntentModule(Module):
         except Exception:
             logging.getLogger(__name__).exception("Task %s agent release failed", task_id)
         with self._lock:
-            if (gateway.created_at > self._commanded_reset_cutoff
+            if (gateway.created_at > self._reset_open_cutoff
+                    and gateway.created_at >= self._held_created_at
                     and self._held is not None and self._held.state != "uncertain"):
                 self._held = replace(self._held, state="uncertain")
                 self._held_revision += 1
@@ -312,7 +328,10 @@ class ManipulationIntentModule(Module):
             else:
                 return
         with self._lock:
-            if gateway.created_at <= self._commanded_reset_cutoff:
+            if (
+                gateway.created_at <= self._reset_open_cutoff
+                or gateway.created_at < self._held_created_at
+            ):
                 return
             self._held = held
             self._held_created_at = gateway.created_at
@@ -332,23 +351,12 @@ class ManipulationIntentModule(Module):
         return held, source
 
     @rpc
-    def ar_record_reset_release(self, held: HeldObject) -> None:
-        """Retire the matching attachment after verified Reset preparation."""
-        with self._lock:
-            if self._held != held:
-                return
-            self._held = None
-            self._held_revision += 1
-            self._resume_confirmed = False
-        self._emit_snapshot()
-
-    @rpc
-    def ar_confirm_commanded_reset_open(self, cutoff: float) -> None:
+    def ar_confirm_reset_open(self, cutoff: float) -> None:
         """Retire attachment updates from tasks admitted before native opening."""
         with self._lock:
-            if cutoff <= self._commanded_reset_cutoff:
+            if cutoff <= self._reset_open_cutoff:
                 return
-            self._commanded_reset_cutoff = cutoff
+            self._reset_open_cutoff = cutoff
             if self._held_created_at > cutoff:
                 return
             self._held = None
@@ -664,6 +672,7 @@ class ManipulationIntentModule(Module):
             self._running.add(task_id)
             held = self._held
         workflow_started = False
+        termination = None
         try:
             if not gateway.current():
                 result = WorkflowOutcome.fail("TASK_RETIRED", "Task lease expired")
@@ -674,10 +683,18 @@ class ManipulationIntentModule(Module):
             self._emit_snapshot()
             workflow_started = True
             result, held = self._task_workflow.run_accepted_intent(intent, gateway.context, held)
+            if not result.success:
+                termination = (
+                    TaskTermination.INTERRUPTED if result.error_code == "CANCELLED"
+                    else TaskTermination.FAILED
+                )
             if held is not None and not gateway.current():
                 held = replace(held, state="uncertain")
             with self._lock:
-                if gateway.created_at > self._commanded_reset_cutoff:
+                if (
+                    gateway.created_at > self._reset_open_cutoff
+                    and gateway.created_at >= self._held_created_at
+                ):
                     self._held = held
                     self._held_created_at = gateway.created_at
                     self._held_revision += 1
@@ -694,11 +711,18 @@ class ManipulationIntentModule(Module):
                 object_release_verified=result.metadata.get("object_release_verified"),
                 placement_verified=result.metadata.get("placement_verified"),
                 arm_recovery_verified=result.metadata.get("arm_recovery_verified"),
+                resting_observation=result.metadata.get("resting_observation"),
             )
             return result.to_skill_result()
         except Exception as exc:
+            if workflow_started:
+                termination = TaskTermination.FAILED
             with self._lock:
-                if gateway.created_at > self._commanded_reset_cutoff and self._held is not None:
+                if (
+                    gateway.created_at > self._reset_open_cutoff
+                    and gateway.created_at >= self._held_created_at
+                    and self._held is not None
+                ):
                     self._held = replace(self._held, state="uncertain")
                     self._held_revision += 1
             self.ledger.finish(
@@ -708,7 +732,7 @@ class ManipulationIntentModule(Module):
         finally:
             try:
                 try:
-                    gateway.retire()
+                    gateway.retire(termination)
                 finally:
                     if not manual:
                         self._task_agent.ar_agent_release_task(task_id)

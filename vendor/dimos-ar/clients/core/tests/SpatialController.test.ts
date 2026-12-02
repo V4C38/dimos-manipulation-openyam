@@ -122,6 +122,13 @@ describe("spatial protocol and presentation", () => {
       arrived_operation_id: null})).toMatchObject({arrived_operation_id: null});
   });
 
+  it("validates the identity of a verified resting observation", () => {
+    const task = {type: "spatial_task", task_id: "task", phase: "terminal",
+      resting_observation: {object_id: "box", observation_revision: 7}};
+    expect(decodeSpatial(task)).toMatchObject({resting_observation: task.resting_observation});
+    expect(() => decodeSpatial({...task, resting_observation: {object_id: "box", observation_revision: -1}})).toThrow();
+  });
+
 });
 
 function stagedBox(acknowledge = true, grab = true) {

@@ -1612,6 +1612,11 @@ Environment-depth data remains host-local.
 
 `manipulation_request` adds `reset_joints` and `prepare_shutdown`, both using the
 existing `request_id`, `group_id`, and optional `speed_scale` in (0, 1].
+The OpenYAM intent runtime advertises `supported_reset_shutdown: true`.
+Its `prepare_shutdown` verifies that the arm is settled at its supported Reset
+position, with fresh open-jaw feedback and a clear payload state. It quiesces
+at that position. Use WebXR Reset for recovery motion.
+
 Reset defaults to 0.5; shutdown parking defaults to 0.2. They plan a collision-checked joint-zero arm move, preserving the gripper,
 including any attached payload in collision planning. A held or uncertain payload does not block Reset.
 Both operations reply only after fresh joint feedback confirms zero within the configured joint tolerance (0.02 radians by default, 0.05 for OpenYAM) for
@@ -1748,6 +1753,10 @@ successful arrival, never after an aborted move. These use the existing wire fie
 
 ### Arm observation continuity and operation phases
 
+The optional `gripper_measured_at` is the jaw feedback acquisition time in Unix
+seconds, or null when the controller cannot confirm fresh acquisition.
+It is independent of the joint observation's `measured_at`.
+
 Optional observation fields `joint_velocities` (finite joint-name/value map in rad/s
 or m/s) and `gripper_target` (accepted normalized command, or null) accompany raw
 joint feedback. `gripper` remains measured opening: an object can prevent full
@@ -1802,6 +1811,9 @@ Completed operation IDs identify outcomes and do not reserve editing authority.
 
 Explicit Cancel/Stop can be admitted without acquiring an editing lease when no
 editor owns the robot. Native operation ownership and epoch fences still apply.
+Confirmed ordinary Stop cancels the active operation without latching E-stop;
+new commands may be admitted after cancellation and worker retirement. A
+pre-existing emergency stop or motor-protection stop remains authoritative.
 Confirmed cancellation clears that group's shared draft, without clearing a
 successor's target. A locally discarded draft cannot be restored by repeated
 snapshots of its old revision. Suspending an observer only retires local state;
@@ -1969,7 +1981,10 @@ retention. Retransmission resolves to the same task, never another pick.
 `spatial_task` publishes task identity, progress revision, phase, outcome,
 reason, and whether motion or holding remains uncertain. Terminal placement
 receipts may carry separate booleans for `object_release_verified`,
-`placement_verified`, and `arm_recovery_verified`. The revisioned
+`placement_verified`, and `arm_recovery_verified`. For a verified resting
+placement, `resting_observation` identifies the exact
+post-release scene observation by `object_id` and `observation_revision`.
+Consumers may measure that revision after its scene payload arrives. The revisioned
 `spatial_held_object` message carries a nullable attachment outside the
 detection catalog, including object and group IDs, label, observation and
 attachment revisions, box size, and row-major homogeneous `tcp_from_object`.

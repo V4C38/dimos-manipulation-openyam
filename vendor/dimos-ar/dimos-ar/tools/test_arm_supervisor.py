@@ -88,3 +88,45 @@ async def test_shutdown_request_and_estop_skip(monkeypatch, stopped):
     assert actions == ([] if stopped else ["prepare_shutdown"])
     if not stopped:
         assert sent[-1]["epoch"] == "robot"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("openyam, result, confirmed", [
+    (False, "completed", False),
+    (True, "rejected", False),
+    (True, "completed", True),
+])
+async def test_supported_shutdown_requires_the_matching_runtime_and_native_proof(
+    monkeypatch, openyam, result, confirmed,
+):
+    sent = []
+
+    class Socket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def send(self, data):
+            sent.append(json.loads(data))
+
+        def __aiter__(self):
+            async def frames():
+                for message in (
+                    {"type": "hello", "protocol_version": 2, "bulk_url": "/bulk",
+                     "bulk_token": "token", "client_id": "client"},
+                    {"type": "interaction_state", "epoch": "robot", "mode": "manual"},
+                    {"type": "manipulation_state", "available": True, "priority_reset": True,
+                     "supported_reset_shutdown": openyam,
+                     "groups": [{"id": "arm"}]},
+                    {"request_id": "shutdown-zero", "status": result, "quiescent": True},
+                ):
+                    yield json.dumps(message)
+
+            return frames()
+
+    monkeypatch.setattr(supervisor, "connect", lambda *args, **kwargs: Socket())
+    assert await supervisor.prepare_shutdown(supported_reset_only=True) is confirmed
+    actions = [m["action"] for m in sent if m.get("action")]
+    assert actions == (["prepare_shutdown"] if openyam else [])

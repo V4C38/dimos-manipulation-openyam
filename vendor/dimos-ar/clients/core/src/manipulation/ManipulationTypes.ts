@@ -56,6 +56,7 @@ export interface ManipulationObservation {
   measured_at: number | null;
   pose: ManipulationPose | null;
   gripper: number | null;
+  gripper_measured_at?: number | null;
   gripper_target?: number | null;
   joint_velocities?: Record<string, number>;
 }
@@ -72,6 +73,7 @@ export interface ManipulationResetOperation {
 
 export interface ManipulationState {
   readonly priority_reset?: boolean;
+  readonly supported_reset_shutdown?: boolean;
   readonly reset_operation?: ManipulationResetOperation;
   source_generation?: number;
   evaluation?: ManipulationEvaluation | null;

@@ -78,7 +78,10 @@ Retry a recoverable failed operation up to twice after its initial attempt,
 within the same iteration. A successful retry resumes at the next operation.
 If the gripper reports fully closed during pickup and reopens successfully,
 make a checked upward move of up to 8 cm, capped by the configured lift
-distance, to clear the camera view. Capture a fresh
+distance, then a checked horizontal move of up to 8 cm away from the
+camera-to-object sightline, without moving toward the camera. If the longer
+path cannot be planned, try 5 cm; if neither plan moves, scan from the
+attained pose. Capture a fresh
 synchronized RGB-D pair, run object detection again, and plan a new grasp
 while keeping the original placement destination. If the jaws close fully
 after the lift, reuse the attained clearance or lift only enough to reach it,
@@ -87,7 +90,7 @@ Reacquire a unique fresh detection of the requested object anywhere in the
 camera view, including well away from the old grasp. The next grasp and
 transport use normal workspace and collision checks from the new source.
 If the retry cannot plan a pregrasp from the attained clearance and has
-made no approach motion, it tries one checked retraction toward the base
+made no approach motion, it tries one checked sightline-clearing move
 of up to 5 cm at that height. It rescans from the new pose before planning
 the remaining grasp attempt.
 The pickup workflow allows an initial grasp and two grasp retries per Place
@@ -111,12 +114,19 @@ object, and gripper state before retrying. If both retries fail, record one
 failed iteration, use WebXR **Reset**, verify home with open jaws from fresh
 feedback, and start the next iteration. Apply this sequence to
 every failed step, including payload verification and failures without motion.
+A matched task with an uncertain effect, or a sent Place whose terminal receipt
+times out, ends that slot. Record the uncertainty, command Reset even if the
+arm appears parked, and verify fresh open-jaw Reset feedback before starting
+the next slot with a fresh observation. Keep unresolved recovery, a changed
+control connection, contradictory task identity, and operator interruption
+visible as batch interruptions.
 Follow controller protection and emergency stops during the checked return.
 
 If a failure or interruption leaves the arm away from Reset, stop placements
 and command WebXR **Reset** immediately. Prioritize recovery over logging and diagnosis. If the interruption disconnects the last client and triggers a
-controlled stop, reconnect to the same WebXR session. Use **Resume** when the controller
-allows it, then continue **Reset**. If native recovery is blocked, report the
+controlled stop, reconnect to the same WebXR session. If protection has latched
+a stop, use **Resume** when the controller allows it, then continue **Reset**.
+An ordinary confirmed Stop does not require Resume. If native recovery is blocked, report the
 reason and keep WebXR recovery available.
 Follow [Arm safety](safety.md#supported-shutdown) for recovery and
 shutdown.
@@ -138,18 +148,25 @@ The default launcher is `http://127.0.0.1:8790/`. Pass a different local
 launcher URL as the second argument. Set `OPENYAM_BENCH_CAN_INTERFACE` if
 the bench uses an interface other than `can0`.
 
-The supervisor requires fresh Reset feedback with the gripper open before
-stopping the blueprint. If the batch did not produce that evidence, the
-supervisor can reconnect and request WebXR Reset. A blocked native recovery
-leaves the launcher and CAN
-observer available.
+The supervisor requires fresh joint and open-gripper feedback from the same
+native runtime before stopping the blueprint. The launcher confirms supported
+Reset again through the native controller and quiesces in place. If the
+launcher is lost, the supervisor can request WebXR Reset at the last
+launcher-issued endpoint after confirming the original runtime identity.
+Keep the recovery service and passive recordings available until recovery
+and motor-disable evidence are verified.
 
 If a stale controller prevents startup or owns the bench camera, verify the
 arm is supported at Reset and the gripper is clear. Use live feedback or
 inspect a fresh image when the stale controller cannot provide feedback.
-Terminate the identified stale controller and its orphaned workers, verify
-they released the camera and local service ports, then start a fresh session
-through the browser launcher. Keep CAN observation active during the restart.
+Once supported Reset and open jaws are verified, terminate the identified
+old controller and restart through the launcher as part of the requested run.
+The owner's standing restart instruction covers this handoff. A non-resumable fault can leave its
+last joint reading frozen away from Reset. Use the operator’s confirmation
+and fresh bench evidence for this handoff. Do not wait for the failed
+controller to publish a new joint reading. Stop its orphaned workers, verify
+they released the camera and local service ports before starting the fresh
+session. Keep CAN observation active during the restart.
 Treat a controller that still owns a suspended arm as a recovery incident
 and follow the arm safety procedure.
 

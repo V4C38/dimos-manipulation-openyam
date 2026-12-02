@@ -18,6 +18,7 @@ import pinocchio as pin
 from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 
+from dimos.ar.manipulation.payload import retreat_contact_scene, split_finger_sweeps
 from dimos.ar.manipulation.planner_worker import PlanningWorker
 from dimos.manipulation.planning.spec.models import Obstacle
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
@@ -238,7 +239,11 @@ def pickup_timings(
 ) -> dict[tuple[float, float], float]:
     timings = {}
     for xy, goal in grid.items():
-        durations = [pickup_duration(worker, start, goal, scene) for _ in range(REPEATS)]
+        try:
+            durations = [pickup_duration(worker, start, goal, scene) for _ in range(REPEATS)]
+        except ValueError as error:
+            print(f"Grid target {xy} unavailable: {error}", flush=True)
+            continue
         values = [value for value in durations if value is not None]
         if len(values) == REPEATS:
             timings[xy] = float(np.median(values))
@@ -248,6 +253,61 @@ def pickup_timings(
 def timing_summary(values: list[float]) -> dict[str, float]:
     median, p90 = np.quantile(values, [0.5, 0.9])
     return {"median_s": float(median), "p90_s": float(p90)}
+
+
+def rank_recorded_pairs(
+    worker: PlanningWorker, config: Any, placements: list[Placement], obstacles: list[Obstacle],
+    home: JointState, candidates: list[tuple[float, list[float], dict[str, float]]],
+    report: dict[str, Any], output: Path,
+) -> None:
+    """Compare complete return-and-next-pickup routes for consecutive recordings."""
+    by_id = {int(item.attempt): item for item in placements}
+    pairs = [(item, by_id[int(item.attempt) + 1]) for item in placements
+             if int(item.attempt) + 1 in by_id]
+    if not pairs:
+        raise ValueError("Need at least one pair of consecutive successful recorded attempts")
+    model, fingers = split_finger_sweeps(config.model)
+    if model is not config.model or not fingers:
+        raise ValueError("Recorded pickup replay requires native finger contact geometry")
+    scenes = []
+    for previous, following in pairs:
+        released = pickle.dumps(([*obstacles, previous.placed], None), protocol=5)
+        object_id = following.placed.name.removeprefix("placed:")
+        source = released_box(object_id, following.placed.dimensions, "world", following.source)
+        source.name = f"observed:{object_id}"
+        full = pickle.dumps(([*obstacles, source], None), protocol=5)
+        pickup = retreat_contact_scene(full, source.name, fingers, expected=source)
+        goal = matrix_pose(following.pregrasp, "world"), matrix_pose(following.grasp, "world")
+        scenes.append((previous, following, released, pickup, goal))
+
+    def evaluate(joints: JointState) -> list[dict[str, Any]]:
+        results = []
+        for previous, following, released, pickup, goal in scenes:
+            returned = duration(worker, previous.retreat, "plan_to_joints", joints, released)
+            picked = pickup_duration(worker, joints, goal, pickup) if returned is not None else None
+            to_reset = duration(worker, joints, "plan_to_joints", home, released) if picked is not None else None
+            results.append({"from": previous.attempt, "to": following.attempt,
+                            "return_s": returned, "pickup_s": picked, "ready_to_reset_s": to_reset,
+                            "combined_s": None if returned is None or picked is None else returned + picked})
+        return results
+
+    report["evaluation"] = "consecutive recorded return plus next pickup; trajectory durations only"
+    report["limitations"] = ["Released proxy is reconstructed axis aligned from logged bounds and center",
+                             "No runtime latency, settling, sensing, physical validation or thermal measurement",
+                             "Ready must not be activated from this offline ranking alone"]
+    report["reset_pairs"] = evaluate(home)
+    report["candidates"] = []
+    for number, (load, components, joints) in enumerate(candidates, 1):
+        routes = evaluate(joint_state(joints))
+        valid = all(row["combined_s"] is not None and row["ready_to_reset_s"] is not None for row in routes)
+        score = float(np.mean([row["combined_s"] for row in routes])) if valid else None
+        report["candidates"].append({"joints": joints, "shoulder_elbow_nm": components,
+                                     "max_predicted_joint_load_nm": load, "pairs": routes,
+                                     "mean_combined_s": score, "valid": valid})
+        print(f"candidate {number}/{len(candidates)} valid={valid} mean_s={score}", flush=True)
+        output.write_text(json.dumps(report, indent=2) + "\n")
+    eligible = [row for row in report["candidates"] if row["valid"]]
+    report["candidate"] = min(eligible, key=lambda row: row["mean_combined_s"]) if eligible else None
 
 
 def replay_placements(
@@ -345,6 +405,14 @@ def main() -> None:
         "--observed-sources", action="store_true",
         help="Install the recorded selected object as a native collision proxy before each pickup",
     )
+    parser.add_argument(
+        "--recorded-pairs", action="store_true",
+        help="Rank every camera-clear sample by checked return plus next recorded pickup",
+    )
+    parser.add_argument(
+        "--grid-check", action="store_true",
+        help="Compare candidate pickup reachability across the synthetic workspace grid",
+    )
     args = parser.parse_args()
     if args.replay_count < 0:
         parser.error("--replay-count must be nonnegative")
@@ -440,6 +508,35 @@ def main() -> None:
     reset = joint_state(home)
     worker = PlanningWorker(config, advisory=True)
     try:
+        if args.recorded_pairs:
+            rank_recorded_pairs(worker, config, placements, obstacles, reset, candidates, report, args.output)
+            if report["candidate"] is None:
+                raise ValueError("No camera-clear candidate has all checked recorded routes")
+            if any(row["combined_s"] is None for row in report["reset_pairs"]):
+                raise ValueError("At least one recorded Reset baseline route failed")
+            if args.grid_check:
+                # Grid poses are synthetic translations and do not represent
+                # freshly observed object geometry or a physical bench test.
+                baseline = pickup_timings(worker, reset, grid, scene)
+                supported = {xy: grid[xy] for xy in baseline}
+                sample = pickup_timings(worker, joint_state(report["candidate"]["joints"]), supported, scene)
+                report["grid_check"] = {
+                    "total": len(grid), "reset_supported": len(baseline), "ready_supported": len(sample),
+                    "ready_misses": [xy for xy in baseline if xy not in sample],
+                    "reset_timing": timing_summary(list(baseline.values())) if baseline else None,
+                    "ready_timing": timing_summary(list(sample.values())) if sample else None,
+                    "limitation": "Synthetic translated grasps and configured static obstacles only",
+                }
+            if args.replay_count:
+                report["placement_replay"] = replay_placements(
+                    worker, config, placements, obstacles, reset, report["candidate"]["joints"],
+                    args.replay_count, observed_sources=args.observed_sources,
+                )
+            if args.grid_check and (not baseline or len(sample) != len(baseline)):
+                raise ValueError("Ready did not reach every Reset-supported synthetic target")
+            if any(not entry["passed"] for entry in report.get("placement_replay", ())):
+                raise ValueError("At least one recorded placement replay failed")
+            return
         # Keep the same Reset-reachable grid for every candidate. A miss from
         # Ready rejects the candidate instead of removing that target.
         baseline = pickup_timings(worker, reset, grid, scene)

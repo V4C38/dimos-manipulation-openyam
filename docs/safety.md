@@ -17,9 +17,13 @@ return. It may drop the held object. Keep the area beneath the gripper clear.
 Workbench coverage and set-down planning do not gate commanded Reset.
 Emergency stops, motor protection, and native motion checks remain authoritative.
 
-Automatic return after the 30-second Ready or verified-pickup hold uses a
-checked set-down before opening. If automatic recovery cannot find support,
-keep the recovery controls available and report the failure.
+Automatic return uses a checked set-down before opening. The controller starts
+recovery after a failed or interrupted task that moved the arm and left it away
+from supported Reset. Ready and verified-pickup holds use the 30-second timer.
+The last-client disconnect also starts that timer after native stop confirmation,
+including after manual motion. If automatic recovery cannot find support,
+keep the recovery controls available and report the failure. WebXR Reset
+supersedes automatic recovery.
 Reset stays powered after automatic return.
 Manual motion accepted before expiry clears the idle deadline. Stop and
 controller protection take precedence over a pending return.
@@ -30,16 +34,18 @@ attained state needs inspection. Emergency stops and controller protection
 take effect immediately. WebXR Reset remains available with a held or uncertain
 payload and plans against the current collision scene.
 
-If a runner disconnect triggers a controlled stop, reconnect and use
-**Resume** when the controller allows it, then continue the pending
-**Reset**. If recovery
+An ordinary confirmed **Stop** cancels the current operation without latching
+an emergency stop. A new command can be issued once cancellation completes;
+an interrupted spatial task or Reset starts the 30-second idle Reset timer.
+If a disconnect or protection has latched a stop, reconnect and use **Resume**
+when the controller allows it, then continue the pending **Reset**. If recovery
 is blocked, stop dispatching placements and report the fault immediately.
 Keep recovery controls available. Off-reset torque shutdown is reserved for
 an emergency.
 
 If the native return route fails and the controller reports normal protection,
-an operator can use **Stop**, wait for native stop confirmation, then use
-**Resume** to make a checked manual retreat before commanding **Reset** again.
+an operator can use **Stop**, wait for native stop confirmation, then make a
+checked manual retreat before commanding **Reset** again.
 
 Recovery is remote. No on-site operator is available. Prioritize WebXR
 recovery over diagnosis and bookkeeping while the arm is under load. If

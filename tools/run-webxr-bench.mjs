@@ -167,7 +167,49 @@ export function validatePlacement(policy, source, destination) {
   )) throw Error("Destination left the checked placement area");
 }
 
-function settledSample(state, group, names, now, allowThermalDerate) {
+export function recordRestSample(history, state, group) {
+  const obs = state?.observations?.[group];
+  if (!obs || !Number.isFinite(obs.measured_at) || !finiteNumbers(obs.joints) ||
+      !finiteNumbers(obs.joint_velocities) || state.operation || state.stopped || state.following ||
+      state.following_tail || state.rest_phase === "returning" ||
+      !["idle", "completed"].includes(state.execution) ||
+      (state.reset_operation && state.reset_operation.stage !== "completed")) {
+    history.length = 0;
+    return;
+  }
+  const last = history.at(-1);
+  if (last && last.ts === obs.measured_at) return;
+  if (last && (obs.measured_at < last.ts || obs.measured_at - last.ts > .1)) history.length = 0;
+  history.push({ ts: obs.measured_at, joints: obs.joints, velocities: obs.joint_velocities });
+  while (history.length > 2 && obs.measured_at - history[1].ts >= .2) history.shift();
+}
+
+export function stationaryRestEvidence(history, measuredAt, joints, speed, notBefore = -Infinity) {
+  if (!Array.isArray(history) || history.length < 3 || !finiteNumbers(joints) ||
+      history.at(-1)?.ts !== measuredAt || !(history[0]?.ts >= notBefore) ||
+      !(measuredAt - history[0].ts >= .2)) return false;
+  const names = Object.keys(joints);
+  let previous;
+  for (const sample of history) {
+    if (!Number.isFinite(sample?.ts) || (previous !== undefined &&
+        (sample.ts <= previous || sample.ts - previous > .1)) ||
+        !finiteNumbers(sample.joints) || !finiteNumbers(sample.velocities) ||
+        [sample.joints, sample.velocities].some(values =>
+          Object.keys(values).length !== names.length ||
+          names.some(name => !Object.hasOwn(values, name)))) return false;
+    previous = sample.ts;
+  }
+  const end = history.at(-1);
+  if (Math.max(...names.map(name => Math.abs(end.velocities[name]))) !== speed) return false;
+  return names.every(name => {
+    const positions = history.map(sample => sample.joints[name]);
+    const rates = history.map(sample => sample.velocities[name]);
+    return end.joints[name] === joints[name] && Math.max(...positions) - Math.min(...positions) <= .004 &&
+      Math.min(...rates) < .04 && Math.max(...rates) > -.04;
+  });
+}
+
+function settledSample(state, group, names, now, allowThermalDerate, history, notBefore) {
   const observed = state?.observations?.[group];
   if (!observed || !Number.isFinite(observed.measured_at) ||
       !finiteNumbers(observed.joints) || !finiteNumbers(observed.joint_velocities) ||
@@ -181,35 +223,48 @@ function settledSample(state, group, names, now, allowThermalDerate) {
   const protection = state.protection;
   const thermallyDerated = allowThermalDerate && protection?.state === "derated" &&
     protection.reason === "Motor temperature";
-  if (age < 0 || age >= .3 || speed >= .04 ||
+  if (age < 0 || age >= .3 ||
+      (speed >= .04 && !stationaryRestEvidence(history, observed.measured_at,
+        observed.joints, speed, notBefore)) ||
       !["idle", "completed"].includes(state.execution) || state.operation ||
       (state.reset_operation && state.reset_operation.stage !== "completed") ||
       state.rest_phase === "returning" || state.following || state.following_tail ||
       state.stopped || (protection?.state !== "normal" && !thermallyDerated)) return null;
   return {
     ts: now, speed_rad_s: speed, feedback_age_s: age, jaws,
+    ...(speed >= .04 && { stationary_window: history.slice() }),
     execution: state.execution, operation: state.operation, protection: state.protection,
     stopped: state.stopped, joints: observed.joints,
   };
 }
 
-export function verifiedHome(state, group, joints, now, allowThermalDerate = false) {
+export function verifiedHome(state, group, joints, now, allowThermalDerate = false, history, notBefore) {
   const names = Object.keys(joints);
-  const pose = settledSample(state, group, names, now, allowThermalDerate);
+  const pose = settledSample(state, group, names, now, allowThermalDerate, history, notBefore);
   if (!pose) return null;
-  const error_rad = Math.max(...names.map(name => Math.abs(pose.joints[name] - joints[name])));
-  return error_rad < .04 ? { ...pose, error_rad } : null;
+  const error = positions => Math.max(...names.map(name => Math.abs(positions[name] - joints[name])));
+  const error_rad = error(pose.joints);
+  return error_rad < .04 && !pose.stationary_window?.some(sample => error(sample.joints) >= .04)
+    ? { ...pose, error_rad } : null;
 }
 
 export const gripperIsOpen = jaws => Number.isFinite(jaws) && jaws >= .95 && jaws <= 1;
 
-export function verifiedReady(state, group, joints, now) {
+export function verifiedReady(state, group, joints, now, history) {
   if (state?.rest_phase !== "ready") return null;
-  const pose = settledSample(state, group, Object.keys(joints), now, false);
-  return pose && gripperIsOpen(pose.jaws) ? pose : null;
+  const pose = settledSample(state, group, Object.keys(joints), now, false, history);
+  return pose && gripperIsOpen(pose.jaws) && freshJawTime(state, group, now) !== null ? pose : null;
 }
 
-export function resetAdmissionAction(state) {
+function freshJawTime(state, group, now, feedbackNotBefore = -Infinity) {
+  const measured_at = state.observations?.[group]?.gripper_measured_at;
+  return Number.isFinite(measured_at) && measured_at >= feedbackNotBefore &&
+    now - measured_at >= 0 && now - measured_at < .3
+    ? measured_at : null;
+}
+
+export function resetAdmissionAction(state, priority = false) {
+  if (priority && state.canReset) return "reset";
   if (state.stopped && state.canResume) return "resume";
   return state.canReset ? "reset" : null;
 }
@@ -220,18 +275,21 @@ export function nonresumableProtectionReason(state) {
   return protection.reason || `Controller protection ${protection.state}`;
 }
 
-export function verifiedPickupStart(state, group, joints, now) {
-  const ready = verifiedReady(state, group, joints, now);
+export function verifiedPickupStart(state, group, joints, now, history) {
+  const ready = verifiedReady(state, group, joints, now, history);
   if (ready) return { ...ready, position: "ready" };
-  const reset = verifiedRoutineHome(state, group, joints, now);
+  const reset = verifiedRoutineHome(state, group, joints, now, false, -Infinity, history);
   return reset && { ...reset, position: "reset" };
 }
 
 export function verifiedRoutineHome(state, group, joints, now, allowThermalDerate = false,
-  feedbackNotBefore = -Infinity) {
-  const pose = verifiedHome(state, group, joints, now, allowThermalDerate);
-  return pose && gripperIsOpen(pose.jaws) &&
-    state.observations[group].measured_at >= feedbackNotBefore ? pose : null;
+  feedbackNotBefore = -Infinity, history) {
+  const pose = verifiedHome(state, group, joints, now, allowThermalDerate, history, feedbackNotBefore);
+  if (!pose || !gripperIsOpen(pose.jaws)) return null;
+  const joint_measured_at = state.observations[group].measured_at;
+  const gripper_measured_at = freshJawTime(state, group, now, feedbackNotBefore);
+  if (joint_measured_at < feedbackNotBefore || gripper_measured_at === null) return null;
+  return { ...pose, joint_measured_at, gripper_measured_at, reset_operation: state.reset_operation };
 }
 
 export function motorCooldown(state, group, now, cooling = false) {
@@ -285,7 +343,7 @@ export class PoweredHoldMonitor {
 
 export class ResetReceipt {
   observe(direction, record, now) {
-    if (this.result) return;
+    if (this.result && this.result.status !== "blocked") return;
     if (direction === "framereceived" && record.type === "manipulation_state") {
       const operation = record.reset_operation;
       if (this.operationId && operation?.id === this.operationId)
@@ -309,6 +367,7 @@ export class ResetReceipt {
   }
 
   observeOperation(operation, now) {
+    if (this.result?.status === "blocked") this.result = undefined;
     if (operation.stage === "completed" || operation.stage === "blocked") {
       this.result = {
         status: operation.stage, message: operation.reason, reset_operation: operation,
@@ -430,8 +489,37 @@ export class ExecutionTrace {
     active.reason = this.result.reason;
     active.uncertain = this.result.uncertain ?? false;
     Object.assign(active, controllerVerification(this.result));
+    if (this.result.resting_observation != null)
+      active.resting_observation = this.result.resting_observation;
     return true;
   }
+}
+
+export async function awaitPhysicalSlot(trace, wait, signal) {
+  const active = trace.active;
+  const description = "physical placement task";
+  let task;
+  try {
+    task = await wait(() => trace.result, description, 220_000);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error.message !== `Timed out: ${description}` || !active.request_id) throw error;
+    // The effect may still be running. A commanded Reset must retire its
+    // native ownership before this batch can advance to an independent slot.
+    active.outcome = "interrupted";
+    active.reason = error.message;
+    active.uncertain = true;
+    return { outcome: active.outcome, reason: active.reason };
+  }
+  if (active.uncertain &&
+      (task.outcome === "cancelled" || !active.task_id || task.task_id !== active.task_id))
+    throw Error(task.reason || "Place task was cancelled or its identity changed");
+  if (active.uncertain && active.outcome === "completed") {
+    active.controller_outcome = active.outcome;
+    active.outcome = "interrupted";
+    active.reason ||= "Place motion outcome uncertain";
+  }
+  return task;
 }
 
 export const MAX_STEP_TRIES = 3;
@@ -551,6 +639,18 @@ export function placementVerification(destination, resting, source) {
     vertical_error_m: verticalError,
     observation_revision: resting.observation_revision,
   };
+}
+
+export function matchedVerifiedRestingObservation(task, objects, source, pattern, now) {
+  const identity = task?.resting_observation;
+  if (task?.placement_verified !== true || !identity ||
+      identity.object_id !== source.object_id ||
+      !Number.isInteger(identity.observation_revision) ||
+      identity.observation_revision <= source.observation_revision) return null;
+  const matches = objects.filter(box => box.object_id === identity.object_id &&
+    box.observation_revision === identity.observation_revision);
+  if (matches.length !== 1 || !vector(matches[0].position)) return null;
+  return reusableRestingObservation(matches[0], objects, pattern, now);
 }
 
 export function reusableRestingObservation(resting, objects, pattern, now) {
@@ -696,6 +796,7 @@ async function run(config, execute, resetOnly) {
   let ending = false;
   const holdMonitor = execute ? new PoweredHoldMonitor(config.group, config.home_joints) : null;
   let lastArmState;
+  const restSamples = [];
   let observedRestPhase;
   let returningAt;
   let latestReady;
@@ -752,6 +853,7 @@ async function run(config, execute, resetOnly) {
               const now = Date.now() / 1000;
               if (direction === "framereceived" && record.type === "manipulation_state") {
                 lastArmState = record;
+                recordRestSample(restSamples, record, config.group);
                 reset?.observe(direction, record, now);
                 holdMonitor?.observe(record, now, report);
                 if (execute && observedRestPhase !== record.rest_phase) {
@@ -760,7 +862,7 @@ async function run(config, execute, resetOnly) {
                   const resetAfter = observedRestPhase === "resting" && returningAt !== undefined
                     ? now - returningAt : undefined;
                   if (observedRestPhase !== "returning") returningAt = undefined;
-                  const ready = verifiedReady(record, config.group, config.home_joints, now);
+                  const ready = verifiedReady(record, config.group, config.home_joints, now, restSamples);
                   if (ready) latestReady = ready;
                   report({ type: "rest-phase", rest_phase: observedRestPhase ?? null,
                     measured_at: record.observations?.[config.group]?.measured_at,
@@ -879,29 +981,32 @@ async function run(config, execute, resetOnly) {
       report({ type: "localized", origin, execute });
     }
     const readArm = () => get(c => c.session.view().manipulation);
-    const home = async (allowThermalDerate = false, feedbackNotBefore) => (execute
-      ? verifiedRoutineHome : verifiedHome)(
-      await readArm(),
-      config.group, config.home_joints, Date.now() / 1000, allowThermalDerate, feedbackNotBefore,
-    );
+    const home = async (allowThermalDerate = false, feedbackNotBefore) => {
+      const state = lastArmState ?? await readArm();
+      const now = Date.now() / 1000;
+      return execute
+        ? verifiedRoutineHome(state, config.group, config.home_joints, now,
+            allowThermalDerate, feedbackNotBefore, restSamples)
+        : verifiedHome(state, config.group, config.home_joints, now, allowThermalDerate, restSamples);
+    };
     const pickupStart = async () => {
-      const state = await readArm();
+      const state = lastArmState ?? await readArm();
       const blocker = nonresumableProtectionReason(state);
       if (execute && blocker) throw Error(blocker);
-      return verifiedPickupStart(state, config.group, config.home_joints, Date.now() / 1000);
+      return verifiedPickupStart(state, config.group, config.home_joints, Date.now() / 1000, restSamples);
     };
     const waitForAutomaticReturn = () => wait(async () => (await readArm())?.rest_phase !== "returning",
       "backend supported return to settle", 90_000);
-    const ensureHome = async () => {
+    const ensureHome = async (commandReset = false) => {
       const state = execute ? await readArm() : null;
       if (state?.rest_phase === "returning" && !state.priority_reset) await waitForAutomaticReturn();
       const verified = await home(true);
-      if (verified || !execute) return verified;
+      if (!execute || (verified && !commandReset)) return verified;
       reset = new ResetReceipt();
       try {
         const action = await wait(async () => {
           const state = await get(c => c.manipulation.interaction.snapshot());
-          const next = resetAdmissionAction(state);
+          const next = resetAdmissionAction(state, (await readArm())?.priority_reset);
           if (next) return next;
           const reason = nonresumableProtectionReason(await readArm());
           if (reason) {
@@ -924,7 +1029,21 @@ async function run(config, execute, resetOnly) {
         });
         await wait(() => reset.requestId, "WebXR to send Reset", 3000);
         report({ type: "webxr-reset-requested", request_id: reset.requestId });
-        const result = await wait(() => reset.result, "WebXR Reset reply", 90_000);
+        let resumed = false;
+        const result = await wait(async () => {
+          if (reset.operationId && !resumed && reset.result?.status !== "completed") {
+            const interaction = await get(c => c.manipulation.interaction.snapshot());
+            if (interaction.stopped && interaction.canResume) {
+              resumed = true;
+              reset.result = undefined;
+              await get(c => c.manipulation.action("resume"));
+              return null;
+            }
+          }
+          if (resumed && reset.result?.status === "blocked" &&
+              await get(c => c.manipulation.interaction.snapshot().stopped)) return null;
+          return reset.result;
+        }, "WebXR Reset reply", 90_000);
         if (result.status !== "completed") {
           if (result.code === "busy" && (await readArm())?.rest_phase === "returning") {
             await waitForAutomaticReturn();
@@ -956,6 +1075,16 @@ async function run(config, execute, resetOnly) {
         reset = undefined;
       }
     };
+    const readyOrReset = async description => {
+      try {
+        return await wait(pickupStart, description, 1000);
+      } catch (error) {
+        stop.signal.throwIfAborted();
+        if (error.message !== `Timed out: ${description}`) throw error;
+        const recovered = await ensureHome(true);
+        return { ...recovered, position: "reset" };
+      }
+    };
     if (execute) interruptReset = async () => {
       let recovered = await home(true);
       if (!recovered) {
@@ -966,12 +1095,12 @@ async function run(config, execute, resetOnly) {
         fs.writeFileSync(join(prefix, "home-after.json"), JSON.stringify(recovered) + "\n");
         active.home_verified = true;
       }
-      report({ type: "shutdown-ready", recovered });
+      report({ type: "shutdown-ready", odom_reference_id: odomReference, recovered });
     };
     if (execute) {
       const recovered = await ensureHome();
       if (resetOnly) {
-        report({ type: "recovery-reset", recovered });
+        report({ type: "recovery-reset", odom_reference_id: odomReference, recovered });
         return true;
       }
     }
@@ -1096,7 +1225,7 @@ async function run(config, execute, resetOnly) {
         fs.mkdirSync(prefix, { recursive: true });
         active = undefined;
         const before = execute
-          ? await wait(pickupStart, "Ready or Reset before attempt", 90_000)
+          ? await readyOrReset("Ready or Reset before attempt")
           : await wait(home, "Reset before preview", 5000);
         active = { evidence_id: evidenceId, try_number: tryNumber, outcome: "started",
           home_verified: false, ready_verified: false, arm_moved: false };
@@ -1189,7 +1318,7 @@ async function run(config, execute, resetOnly) {
             }
             if (controlCount !== 1) throw Error("Bench client connection changed");
             await coolAtReset();
-            const dispatchStart = await wait(pickupStart, "Ready or Reset before physical Execute", 90_000);
+            const dispatchStart = await readyOrReset("Ready or Reset before physical Execute");
             active.execute_start_position = dispatchStart.position;
             execution = new ExecutionTrace(active, {
               object_id: observed.object_id, observation_revision: observed.observation_revision,
@@ -1227,15 +1356,14 @@ async function run(config, execute, resetOnly) {
               report({ type: "dispatch-rejected", reason: blocker });
               throw new BenchPreflightMiss(blocker);
             }
-            const task = await wait(() => execution.result, "physical placement task", 220_000);
+            const task = await awaitPhysicalSlot(execution, wait, stop.signal);
             execution = undefined;
             report({
               type: "attempt_result", request_id: active.request_id, task_id: active.task_id,
-              outcome: task.outcome, reason: task.reason, uncertain: active.uncertain, arm_moved: active.arm_moved,
+              outcome: active.outcome, reason: active.reason, uncertain: active.uncertain, arm_moved: active.arm_moved,
               controller_verification: controllerVerification(task),
             });
             checkpoint();
-            if (active.uncertain) throw Error(task.reason || "Place motion outcome uncertain");
           } else {
             active.outcome = "previewed";
           }
@@ -1251,7 +1379,8 @@ async function run(config, execute, resetOnly) {
         }
 
         const recordHome = async () => {
-          const after = execute ? await ensureHome() : await wait(home, "verified Reset after preview", 5000);
+          const after = execute ? await ensureHome(active.uncertain === true)
+            : await wait(home, "verified Reset after preview", 5000);
           fs.writeFileSync(join(prefix, "home-after.json"), JSON.stringify(after) + "\n");
           active.home_verified = true;
           checkpoint();
@@ -1259,7 +1388,7 @@ async function run(config, execute, resetOnly) {
           if (execute) snapshotColor("after-reset");
         };
         if (execute && active.outcome === "completed") {
-          const after = await wait(pickupStart, "settled Ready or Reset after placement", 90_000);
+          const after = await readyOrReset("settled Ready or Reset after placement");
           if (after.position === "ready") {
             const arrival = latestReady?.ts >= active.execute_sent_at ? latestReady : after;
             active.ready_verified = true;
@@ -1276,7 +1405,21 @@ async function run(config, execute, resetOnly) {
         }
         if (active.outcome === "completed") {
           try {
-            const resting = await detect(attempt, { timeout: 8_000, step: "resting-detection" });
+            let resting;
+            if (active.placement_verified && active.resting_observation) {
+              try {
+                resting = await wait(async () => matchedVerifiedRestingObservation(
+                  active, await get(c => c.session.spatial.objects), active,
+                  attempt.target, Date.now() / 1000,
+                ), "verified resting observation", 500);
+                report({ type: "backend-resting-observation-reused",
+                  revision: resting.observation_revision });
+              } catch (error) {
+                stop.signal.throwIfAborted();
+                if (error.message !== "Timed out: verified resting observation") throw error;
+              }
+            }
+            resting ??= await detect(attempt, { timeout: 8_000, step: "resting-detection" });
             active.placement = placementVerification(lockedPlacement.target.position, resting, active);
             if (active.placement.object_id) lastResting = resting;
           } catch (error) {
@@ -1312,7 +1455,7 @@ async function run(config, execute, resetOnly) {
       await ensureHome();
       const recovered = await wait(() => home(true), "fresh Reset feedback with gripper open at batch end", 3000);
       fs.writeFileSync(join(config.output, "final-reset.json"), JSON.stringify(recovered) + "\n");
-      report({ type: "shutdown-ready", recovered });
+      report({ type: "shutdown-ready", odom_reference_id: odomReference, recovered });
     }
   } catch (error) {
     batchError = error.message;

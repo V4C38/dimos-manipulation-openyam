@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 import inspect
+import logging
 import pickle
 import threading
 import time
@@ -32,6 +33,26 @@ from dimos.manipulation.planning.spec.models import Obstacle
 from dimos.manipulation.visualization.operator import TargetEvaluationResult
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.sensor_msgs.JointState import JointState
+
+logger = logging.getLogger(__name__)
+
+
+def _scene_difference(before: bytes, after: bytes) -> dict[str, Any]:
+    """Describe why checked evidence cannot be reused without changing its checks."""
+    try:
+        old_obstacles, old_payload = pickle.loads(before)
+        new_obstacles, new_payload = pickle.loads(after)
+        old = {item.name: pickle.dumps(item, protocol=5) for item in old_obstacles}
+        new = {item.name: pickle.dumps(item, protocol=5) for item in new_obstacles}
+        return {
+            "added": sorted(new.keys() - old.keys()),
+            "removed": sorted(old.keys() - new.keys()),
+            "changed": sorted(name for name in old.keys() & new.keys() if old[name] != new[name]),
+            "payload_changed": pickle.dumps(old_payload, protocol=5) != pickle.dumps(new_payload, protocol=5),
+        }
+    except Exception:  # noqa: BLE001 - diagnostics must never alter planning
+        # Diagnostics must not change planning or recovery behavior.
+        return {"unavailable": True}
 
 if TYPE_CHECKING:
     from dimos.ar.manipulation.module import ARManipulationModuleConfig
@@ -359,20 +380,9 @@ class DimOSManipulationAdapter:
                     raise ExecutionNotStartedError(
                         "retired", "Planning scene changed; request a new checked plan"
                     )
-                if self._fresh_start() != adopted[1]:
-                    self.clear_planned_path()
-                    raise ExecutionNotStartedError(
-                        "pregrasp_start_changed", "Arm moved since pregrasp was checked"
-                    )
                 if not blocking:
                     return cast("ExecutionResult", self.module.execute(blocking=False, plan_id=plan_id))
         return cast("ExecutionResult", self.module.execute(blocking=blocking, plan_id=plan_id))
-
-    def _fresh_start(self) -> dict[str, float] | None:
-        feedback = self.feedback
-        if feedback is None or not -0.1 <= time.time() - feedback.ts <= self.config.feedback_max_age_s:
-            return None
-        return dict(zip(feedback.name, feedback.position, strict=True))
 
     def replace_payload(self, payload: Any) -> None:
         with self.module._command_lock:
@@ -437,19 +447,18 @@ class DimOSManipulationAdapter:
             checked = checked_transit() if checked_transit is not None else None
             if checked is not None:
                 result, sample, checked_scene = checked
+                if checked_scene != planning_scene:
+                    logger.info(
+                        "Checked trajectory scene changed before adoption: action=%s details=%s",
+                        action, _scene_difference(checked_scene, planning_scene),
+                    )
                 with self.module._command_lock, self._feedback_lock:
                     start = dict(zip(sample.name, sample.position, strict=True))
                     trajectory = result.plan.trajectory if result.plan is not None else None
                     if (
-                        checked_scene == planning_scene and start == self._fresh_start()
+                        checked_scene == planning_scene
                         and result.succeeded and result.plan is not None and trajectory is not None
                         and trajectory.points
-                        and all(
-                            start.get(name) == position
-                            for name, position in zip(
-                                trajectory.joint_names, trajectory.points[0].positions, strict=True,
-                            )
-                        )
                     ):
                         self._store_plan(epoch, generation, scene, result)
                         self._adopted_start = result.plan.plan_id, start

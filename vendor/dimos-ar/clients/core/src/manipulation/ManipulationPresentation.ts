@@ -91,7 +91,6 @@ export interface ManipulationFacts {
   stopped: boolean;
   stopConfirmed: boolean;
   resumeRequestAvailable?: boolean;
-  resetAfterResumeAvailable?: boolean;
   pendingControl: boolean;
   following: boolean;
   followingSettled?: boolean;
@@ -118,10 +117,7 @@ export function deriveManipulationSnapshot(
     !facts.pendingControl;
   const canManipulate = canControl && !facts.payloadHeld;
   const idle = !facts.planning && !facts.dragging;
-  const canReset = facts.priorityResetAvailable || (canControl && idle) || (
-    facts.stopped && facts.fresh && !facts.readOnly && !facts.pendingControl &&
-    facts.resetAfterResumeAvailable === true
-  );
+  const canReset = facts.priorityResetAvailable === true;
   const ready = idle && canManipulate;
   const hasDraft = facts.targetOffset || facts.gripperDraft;
   let activity = "Idle";

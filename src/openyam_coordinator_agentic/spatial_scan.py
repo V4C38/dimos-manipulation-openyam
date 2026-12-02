@@ -44,6 +44,7 @@ class SpatialScanModule(Module):
 
     @rpc
     def ar_publish_observed_scene(self) -> None:
+        self._released_scene.ar_reconcile_released_scene()
         objects, points, revision, cleared = self._observed_scene.get_versioned_spatial_scene()
         self._scene_presenter.ar_publish_spatial_scene(objects, points, revision, cleared)
 
@@ -57,7 +58,6 @@ class SpatialScanModule(Module):
             objects = self._observed_scene.scan_workbench(issued_at)
         else:
             objects = self._observed_scene.scan_workbench(issued_at, label)
-        self._released_scene.ar_reconcile_released_scene()
         self.ar_publish_observed_scene()
         camera_view = self._observed_scene.get_workbench_camera_view()
         if camera_view is not None:

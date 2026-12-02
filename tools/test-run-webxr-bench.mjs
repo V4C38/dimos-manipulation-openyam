@@ -3,8 +3,9 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   ExecutionTrace, PoweredHoldMonitor, ResetReceipt, ScanReceipt, canCorrectRestingPlacement, motorCooldown, placementVerification, poll,
-  BenchPreflightMiss, requiresAdvisoryPreview, retryMeasuredPlacement, retryPreflight,
+  awaitPhysicalSlot, BenchPreflightMiss, requiresAdvisoryPreview, retryMeasuredPlacement, retryPreflight,
   placementForObservation, planDisplacementForObservation, reusableRestingObservation, selectFreshScanTarget,
+  matchedVerifiedRestingObservation,
   selectPlacement, validateConfig, verifyStagedDestination,
   nonresumableProtectionReason, resetAdmissionAction, verifiedPhysicalAttempt, verifiedHome, verifiedPickupStart, verifiedRoutineHome,
 } from "./run-webxr-bench.mjs";
@@ -77,6 +78,22 @@ test("the next step reuses only a fresh, unique resting observation still in the
   assert.equal(reusableRestingObservation(resting, [resting], "^orange$", 100.8), null);
   assert.equal(reusableRestingObservation(resting, [{ ...resting, observation_revision: 4 }], "^apple$", 100.8), null);
   assert.equal(reusableRestingObservation(resting, [resting, { ...resting, object_id: "two" }], "^apple$", 100.8), null);
+});
+
+test("placement scoring reuses only the exact backend-verified resting revision", () => {
+  const source = { object_id: "one", observation_revision: 3 };
+  const resting = { object_id: "one", observation_revision: 5, label: "box", state: "observed",
+    timestamp: 100, position: [.015, .020, .03] };
+  const task = { placement_verified: true,
+    resting_observation: { object_id: "one", observation_revision: 5 } };
+  const match = matchedVerifiedRestingObservation(task, [resting], source, "^box$", 100.8);
+  assert.equal(match, resting);
+  assert.equal(placementVerification([0, 0, .05], match, source).verified, true);
+  assert.equal(placementVerification([-.02, 0, .05], match, source).verified, false);
+  assert.equal(matchedVerifiedRestingObservation(task, [{ ...resting, observation_revision: 4 }], source, "^box$", 100.8), null);
+  assert.equal(matchedVerifiedRestingObservation(task, [resting], source, "^box$", 102), null);
+  assert.equal(matchedVerifiedRestingObservation({ ...task, placement_verified: false }, [resting], source, "^box$", 100.8), null);
+  assert.equal(matchedVerifiedRestingObservation(task, [resting, { ...resting, object_id: "two" }], source, "^box$", 100.8), null);
 });
 
 test("a completed scan retries a missing target only after its full fresh scene arrives", () => {
@@ -230,6 +247,36 @@ test("a contradictory receipt stops the batch with uncertain effect", () => {
   assert.equal(attempt.uncertain, true);
 });
 
+test("matched uncertain terminal ends only its slot and does not qualify as a placement", async () => {
+  for (const outcome of ["failed", "completed"]) {
+    const active = { request_id: "execute", task_id: "slot", outcome, uncertain: true };
+    const task = { outcome, task_id: "slot", uncertain: true };
+    assert.equal(await awaitPhysicalSlot({ active, result: task }, read => read(),
+      new AbortController().signal), task);
+    assert.equal(active.outcome, outcome === "completed" ? "interrupted" : "failed");
+    assert(active.uncertain);
+    assert(!verifiedPhysicalAttempt(active));
+    assert(!retryMeasuredPlacement(active, 1, {}));
+  }
+});
+
+test("receipt timeout records a sent slot as uncertain while external interruptions stop the batch", async () => {
+  const wait = (_read, description) => { throw Error(`Timed out: ${description}`); };
+  const signal = new AbortController().signal;
+  const active = { request_id: "execute", outcome: "dispatched" };
+  const task = await awaitPhysicalSlot({ active }, wait, signal);
+  assert.equal(task.outcome, "interrupted");
+  assert(active.uncertain);
+  await assert.rejects(awaitPhysicalSlot({ active: {} }, wait, signal), /Timed out/);
+  await assert.rejects(awaitPhysicalSlot({ active }, wait, AbortSignal.abort(Error("user stopped"))),
+    /user stopped/);
+  for (const result of [{ outcome: "failed", task_id: "different" },
+    { outcome: "cancelled", task_id: "slot" }]) {
+    await assert.rejects(awaitPhysicalSlot({ active: { task_id: "slot", uncertain: true }, result },
+      read => read(), signal), /cancelled or its identity changed/);
+  }
+});
+
 test("verified task motion ignores reset, planning, and stale samples", () => {
   const active = { task_id: "pickup", arm_moved: false, execute_sent_at: 10 };
   const trace = new ExecutionTrace(active, {}, {
@@ -254,7 +301,10 @@ test("verified task motion ignores reset, planning, and stale samples", () => {
 });
 
 test("the batch can start pickup at verified Ready or Reset", () => {
-  const observed = { measured_at: 10, joints: { elbow: .2 }, joint_velocities: { elbow: 0 }, gripper: 1 };
+  const observed = {
+    measured_at: 10, gripper_measured_at: 10, joints: { elbow: .2 },
+    joint_velocities: { elbow: 0 }, gripper: 1,
+  };
   const state = {
     stopped: false, execution: "idle", protection: { state: "normal" },
     rest_phase: "ready", observations: { arm: observed },
@@ -371,6 +421,7 @@ test("bench cooldown uses fresh hottest motor feedback and resumes at 55 degrees
 test("priority Reset admission can record a blocker when Resume is unavailable", () => {
   assert.equal(resetAdmissionAction({ stopped: true, canReset: true, canResume: false }), "reset");
   assert.equal(resetAdmissionAction({ stopped: true, canReset: true, canResume: true }), "resume");
+  assert.equal(resetAdmissionAction({ stopped: true, canReset: true, canResume: true }, true), "reset");
   assert.equal(resetAdmissionAction({ stopped: true, canReset: false, canResume: false }), null);
   assert.equal(resetAdmissionAction({ stopped: false, canReset: true, canResume: false }), "reset");
 });
@@ -407,7 +458,8 @@ test("routine Reset requires a fresh open jaw observation alongside home joints"
   const state = {
     stopped: false, execution: "idle", protection: { state: "normal" },
     observations: { arm: {
-      measured_at: 10, joints, joint_velocities: joints, gripper: 0.6243331164606377,
+      measured_at: 10, gripper_measured_at: 10, joints, joint_velocities: joints,
+      gripper: 0.6243331164606377,
     } },
   };
   assert(verifiedHome(state, "arm", joints, 10.1));
@@ -417,6 +469,11 @@ test("routine Reset requires a fresh open jaw observation alongside home joints"
   assert.equal(verifiedRoutineHome(state, "arm", joints, 10.1), null);
   observation.gripper = 1;
   assert.equal(verifiedRoutineHome(state, "arm", joints, 10.1, false, 10.05), null);
+  observation.gripper_measured_at = undefined;
+  assert.equal(verifiedRoutineHome(state, "arm", joints, 10.1, false, 10), null);
+  observation.gripper_measured_at = 9.5;
+  assert.equal(verifiedRoutineHome(state, "arm", joints, 10.1, false, 10), null);
+  observation.gripper_measured_at = 10;
   assert(verifiedRoutineHome(state, "arm", joints, 10.1, false, 10));
 });
 
@@ -543,4 +600,8 @@ test("Reset matches the native operation and retains the reason when recovery re
   assert.equal(receipt.result.status, "blocked");
   assert.equal(receipt.result.message, operation.reason);
   assert.equal(receipt.result.reset_operation.id, "reset-op");
+  receipt.observe("framereceived", { ...state, reset_operation: { ...operation, stage: "return" } }, 14);
+  assert.equal(receipt.result, undefined);
+  receipt.observe("framereceived", { ...state, reset_operation: { ...operation, stage: "completed" } }, 15);
+  assert.equal(receipt.result.status, "completed");
 });

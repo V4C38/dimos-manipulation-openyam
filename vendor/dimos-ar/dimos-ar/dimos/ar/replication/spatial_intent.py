@@ -13,6 +13,7 @@ from uuid import uuid4
 import numpy as np
 
 from dimos.ar.async_execution import BoundedWorker
+from dimos.ar.manipulation.task import TaskTermination
 from dimos.ar.numeric import finite_number
 from dimos.ar.replication.interaction import SharedTarget
 from dimos.ar.replication.spatial_objects import (
@@ -54,7 +55,10 @@ class ARSpatialIntentSpec(Spec, Protocol):  # type: ignore[misc]
         self, staged: dict[str, Any], admission: dict[str, Any],
     ) -> dict[str, Any]: ...
     def ar_spatial_prepare_pickup_preview(self, object_id: str, observation_revision: int) -> None: ...
-    def ar_spatial_stop(self, reason: str, actor_session: str | None = None) -> None: ...
+    def ar_spatial_stop(
+        self, reason: str, actor_session: str | None = None,
+        termination: TaskTermination | None = None,
+    ) -> None: ...
     def ar_spatial_quiescent(self) -> bool: ...
     def ar_spatial_resolve_stopped_motion(self) -> None: ...
     def ar_spatial_reconcile_reset_scan(
@@ -527,9 +531,9 @@ class SpatialIntentBridge:
                         state.set_agent_busy(True)
                         try:
                             result = intent_service.ar_spatial_admit(*build_admission(None))
-                        except (RemoteError, RuntimeError, ValueError, OSError):
+                        except (RemoteError, RuntimeError, ValueError, OSError) as exc:
                             state.set_agent_busy(False)
-                            return
+                            result = {"status": "rejected", "reason": str(exc)}
                         if result.get("status") != "accepted":
                             state.set_agent_busy(False)
                         elif isinstance(task_id := result.get("task_id"), str):
@@ -575,8 +579,6 @@ class SpatialIntentBridge:
                     "preview": "Preparing or playing motion preview",
                     "executing": "Arm is executing object task",
                 }.get(task.get("phase"), "Object task in progress")
-            if task.get("uncertain"):
-                return "Previous object task outcome is uncertain"
         if not controller.arm_quiescent:
             return "Waiting for arm to settle"
         if getattr(controller, "mode_task", None) is not None:
@@ -625,15 +627,11 @@ class SpatialIntentBridge:
 
     def _spatial_replacement_ready(self, client_id: str, advisory: bool) -> bool:
         controller = self._interaction_controller
-        manipulation = getattr(self, "_manipulation_service", None)
         return (
             not self._has_spatial_task(client_id)
             and not controller.state.agent_busy
             and controller.arm_quiescent
-            and (advisory or (
-                not self._safety.stopped
-                and (manipulation is None or manipulation.has_fresh_safety_observation)
-            ))
+            and (advisory or not self._safety.stopped)
         )
 
     async def _run_spatial_replacement(self, client_id: str) -> None:
@@ -642,20 +640,11 @@ class SpatialIntentBridge:
             return
         try:
             await asyncio.to_thread(intent.ar_spatial_stop, "Replaced by newer request", client_id)
-            manipulation = getattr(self, "_manipulation_service", None)
-            if manipulation is not None:
-                manipulation.require_fresh_safety_observation()
-            deadline = time.monotonic() + 25
             while (request := self._spatial_replacements.get(client_id)) is not None:
                 reason = None
                 advisory = request.action in ("preview", "preview_pickup")
                 if not self.ar_spatial_actor_context(client_id)["active_localized_xr"]:
                     reason = "Headset tracking unavailable"
-                elif time.monotonic() >= deadline:
-                    reason = (
-                        "Arm stopped. Press Resume." if self._safety.stopped
-                        else "Previous task still stopping"
-                    )
                 elif self._spatial_replacement_ready(client_id, advisory):
                     quiescent = await asyncio.to_thread(intent.ar_spatial_quiescent)
                     if self._spatial_replacements.get(client_id) is not request:
@@ -955,10 +944,7 @@ class SpatialIntentBridge:
         controller = self._interaction_controller
         agent = getattr(self, "_agent_service", None)
         with self._spatial_scene_lock:
-            task_busy = any(
-                progress.get("outcome") is None or bool(progress.get("uncertain"))
-                for progress in self._spatial_tasks.values()
-            )
+            task_busy = any(progress.get("outcome") is None for progress in self._spatial_tasks.values())
         controller.state.set_agent_busy(
             getattr(controller, "mode_task", None) is not None
             or (agent is not None and not agent.idle)
@@ -983,7 +969,8 @@ class SpatialIntentBridge:
             self._schedule_spatial({"type": "spatial_task", **task}, client_id)
 
     def _retire_spatial_task(
-        self, reason: str, actor_session: str | None = None, *, defer_rpc: bool = False
+        self, reason: str, actor_session: str | None = None, *, defer_rpc: bool = False,
+        termination: TaskTermination | None = None,
     ) -> None:
         self._invalidate_placement_preparation(actor_session)
         for client_id in tuple(self._spatial_replacements):
@@ -994,10 +981,15 @@ class SpatialIntentBridge:
                 self._cancel_advisory_preview(client_id)
         if self._spatial_intent is not None:
             stop = self._spatial_intent.ar_spatial_stop
+            service = getattr(self, "_manipulation_service", None)
+            recover = (
+                termination is not None and service is not None and service.priority_reset is True
+            )
+            args = (reason, actor_session, termination) if recover else (reason, actor_session)
             if defer_rpc:
-                self._loop.run_in_executor(None, stop, reason, actor_session)
+                self._loop.run_in_executor(None, stop, *args)
             else:
-                stop(reason, actor_session)
+                stop(*args)
         previews = getattr(self, "_spatial_previews", {})
         if actor_session is None:
             previews.clear()

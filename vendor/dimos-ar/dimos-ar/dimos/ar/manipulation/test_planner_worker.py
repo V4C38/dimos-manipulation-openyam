@@ -241,9 +241,26 @@ def test_changed_scene_retires_a_plan_before_execution():
     module.clear_planned_path.assert_called_once()
 
 
+def test_checked_scene_diagnostics_identify_reappearing_source():
+    import pickle
+    from types import SimpleNamespace
+
+    from dimos.ar.manipulation.adapter import _scene_difference
+
+    released = SimpleNamespace(name="placed:object", position=1)
+    stale_source = SimpleNamespace(name="observed:object", position=0)
+    before = pickle.dumps(([released], None), protocol=5)
+    after = pickle.dumps(([released, stale_source], None), protocol=5)
+    assert _scene_difference(before, after) == {
+        "added": ["observed:object"], "removed": [], "changed": [], "payload_changed": False,
+    }
+    assert _scene_difference(b"invalid", after) == {"unavailable": True}
+
+
 @pytest.mark.parametrize("changed", [None, "start", "scene", "retired"])
 @pytest.mark.parametrize("scoped", [False, True])
-def test_prechecked_transit_can_only_adopt_matching_current_native_plan(changed, scoped, monkeypatch):
+def test_prechecked_transit_can_only_adopt_matching_current_native_plan(changed, scoped, monkeypatch, caplog):
+    import logging
     import time
     from types import SimpleNamespace
 
@@ -259,6 +276,7 @@ def test_prechecked_transit_can_only_adopt_matching_current_native_plan(changed,
         clear_planned_path=Mock(), execute=Mock(),
     )
     adapter = DimOSManipulationAdapter(module)
+    caplog.set_level(logging.INFO, logger="dimos.ar.manipulation.adapter")
     adapter.scene_snapshot = Mock(return_value=b"scene")
     options = {}
     checked_scene = b"scene"
@@ -296,18 +314,18 @@ def test_prechecked_transit_can_only_adopt_matching_current_native_plan(changed,
         worker.call.assert_not_called()
         return
     plan = adapter._plan("plan_absolute_cartesian", {}, checked_transit=checked, **options)
-    if changed:
+    if changed == "scene":
         assert plan.plan.plan_id == "fallback"
         worker.call.assert_called_once()
+        assert "Checked trajectory scene changed before adoption" in caplog.text
         return
     assert plan.plan.plan_id == "checked"
     assert adapter._plan_scene == b"scene"
     worker.call.assert_not_called()
     module._finish.assert_called_once_with(1, message="", plan=plan.plan)
     adapter.feedback = JointState(name=["joint"], position=[0.01], ts=time.time())
-    with pytest.raises(ManipulationError, match="Arm moved since pregrasp"):
-        adapter.execute(blocking=False, plan_id="checked")
-    module.execute.assert_not_called()
+    adapter.execute(blocking=False, plan_id="checked")
+    module.execute.assert_called_once_with(blocking=False, plan_id="checked")
 
 
 def test_payload_change_retires_inflight_plan_without_replacing_workers():

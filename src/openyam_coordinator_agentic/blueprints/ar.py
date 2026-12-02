@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import math
 import os
@@ -24,7 +24,11 @@ from dimos.ar.manipulation.adapter import DimOSManipulationAdapter
 from dimos.ar.manipulation.model import describe_model
 from dimos.ar.manipulation.model_config import make_ar_openyam_model
 from dimos.ar.manipulation.module import ARManipulationModule, ARManipulationModuleConfig
-from dimos.ar.manipulation.payload import extend_released_retreat, retreat_contact_scene, split_finger_sweeps
+from dimos.ar.manipulation.payload import (
+    extend_released_retreat,
+    retreat_contact_scene,
+    split_finger_sweeps,
+)
 from dimos.ar.manipulation.planner_worker import PlanningWorkerSpec
 from dimos.ar.manipulation.protocol import ManipulationError
 from dimos.ar.manipulation.runtime import RELEASE_START_TOLERANCE_RAD, ReleasedContact
@@ -32,7 +36,6 @@ from dimos.ar.manipulation.task import TaskContext
 from dimos.ar.manipulation.task_coordinator import FencedExecutionPort, TaskOpenYamCoordinator
 from dimos.core.coordination.blueprints import Blueprint, autoconnect
 from dimos.core.core import rpc
-from dimos.core.stream import In
 from dimos.manipulation.manipulation_spec import PlanResult
 from dimos.manipulation.planning.groups.models import PlanningGroup
 from dimos.manipulation.planning.spec.models import Obstacle
@@ -43,7 +46,10 @@ from dimos.protocol.rpc.rpc_utils import RemoteError
 from dimos.robot.manipulators.openyam.joints import OPENYAM_GRIPPER_JOINT
 from dimos.spec.utils import Spec
 from openyam_coordinator_agentic.blueprints.bench import bench_ar
-from openyam_coordinator_agentic.blueprints.grasp import make_openyam_grasp_graspgenx
+from openyam_coordinator_agentic.blueprints.grasp import (
+    make_openyam_grasp_graspgenx,
+    scaled_approach_config,
+)
 from openyam_coordinator_agentic.config import (
     ArmJoints,
     OpenYamWorkspaceConfig,
@@ -55,7 +61,9 @@ from openyam_coordinator_agentic.intent_module import ManipulationIntentModule
 from openyam_coordinator_agentic.manipulation_intent import HeldObject, Matrix, rigid_matrix
 from openyam_coordinator_agentic.outcomes import WorkflowOutcome
 from openyam_coordinator_agentic.placement_preview import (
+    PickupPreviewCache,
     PlacementPath,
+    PreviewCandidatesExhausted,
     plan_release_exit,
     preview_placement_path,
     released_box,
@@ -78,6 +86,7 @@ logger = logging.getLogger(__name__)
 
 _JAW_HISTORY_LIMIT = 1024
 _RESET_RELEASE_TIMEOUT_S = 30.0
+_RESET_HEARTBEAT_INTERVAL_S = 5.0
 
 
 @dataclass(frozen=True)
@@ -104,19 +113,12 @@ class ResetWorkflowSpec(Spec, Protocol):
 
 
 class ResetAttachmentSpec(Spec, Protocol):
-    def ar_spatial_quiescent(self) -> bool: ...
     def ar_reset_held_object(self) -> tuple[HeldObject | None, Matrix | None]: ...
-    def ar_record_reset_release(self, held: HeldObject) -> None: ...
-    def ar_confirm_commanded_reset_open(self, cutoff: float) -> None: ...
+    def ar_confirm_reset_open(self, cutoff: float) -> None: ...
 
 
 class ReleasedFootprintEvidenceSpec(Spec, Protocol):
     def recovery_scene_evidence(self) -> tuple[int, ...]: ...
-
-    def source_support_clear(
-        self, source: Any, size: tuple[float, float, float], lateral_margin_m: float,
-        *, full_coverage_after: float | None = None,
-    ) -> bool: ...
 
     def record_released_object(
         self, object_id: str, center: tuple[float, float, float],
@@ -127,6 +129,11 @@ class ReleasedFootprintEvidenceSpec(Spec, Protocol):
         self, proxies: list[tuple[str, Matrix, tuple[float, float, float], float]],
     ) -> list[ReleasedFootprintEvidence]: ...
 
+    def released_footprint_evidence_current(
+        self, evidence: list[ReleasedFootprintEvidence],
+    ) -> bool: ...
+
+    def confirm_reconciled_footprints(self, evidence: list[ReleasedFootprintEvidence]) -> None: ...
 
 class ARCheckedManipulationConfig(ARManipulationModuleConfig, WorkspaceManipulationConfig):
     gripper_feedback_travel: tuple[float, float]
@@ -158,22 +165,54 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
     _reset_workflow: ResetWorkflowSpec
     _reset_attachment: ResetAttachmentSpec
     _released_footprint_evidence: ReleasedFootprintEvidenceSpec
-    gripper_feedback_joint_state: In[JointState]
-
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         # Native lifecycle and all RPCs use the same scene adapter.
         self._adapter = OpenYamSceneAdapter(self)
         self._runtime.adapter = self._adapter
         self._pickup_contact: tuple[TaskContext, Obstacle] | None = None
+        self._pickup_scene_revisions: dict[str, int] = {}
         self._jaw_feedback_lock = threading.Lock()
-        self._reset_release_speed: tuple[TaskContext, float] | None = None
+        self._arm_feedback_lock = threading.Lock()
+        self._arm_feedback_at = float("-inf")
+        self._reset_release_speeds: dict[tuple[str, int, str, str, str], float] = {}
         self._checked_rest: CheckedRest | None = None
         self._checked_withdrawal: CheckedWithdrawal | None = None
         self._jaw_feedback: deque[tuple[float, float | None]] = deque(maxlen=_JAW_HISTORY_LIMIT)
+        self._pickup_preview_caches: OrderedDict[str, PickupPreviewCache] = OrderedDict()
+        self._pickup_preview_cache_lock = threading.Lock()
+        self._released_scene_lock = threading.Lock()
+        self._released_scene_wake = threading.Event()
+        self._released_scene_stop = threading.Event()
 
     idle_return_group = "manipulator"
     priority_reset = True
+
+    @rpc
+    def start(self) -> None:
+        super().start()
+        self.register_disposable(Disposable(self._stop_released_scene_worker))
+        threading.Thread(
+            target=self._reconcile_scene_when_quiescent, name="openyam-scene-reconcile", daemon=True,
+        ).start()
+
+    def _stop_released_scene_worker(self) -> None:
+        self._released_scene_stop.set()
+        self._released_scene_wake.set()
+
+    def _reconcile_scene_when_quiescent(self) -> None:
+        while not self._released_scene_stop.is_set():
+            self._released_scene_wake.wait()
+            self._released_scene_wake.clear()
+            while not self._released_scene_stop.is_set():
+                try:
+                    with self._released_scene_lock:
+                        if self._reconcile_released_scene():
+                            break
+                except (LookupError, RemoteError, RuntimeError, ValueError, OSError):
+                    logger.warning("Released footprint reconciliation failed", exc_info=True)
+                    break
+                self._released_scene_stop.wait(.1)
 
     def _group_joint_presets(self, group: PlanningGroup) -> dict[str, JointState]:
         presets = super()._group_joint_presets(group)
@@ -185,12 +224,35 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
             )
         return presets
 
-    @rpc
-    def start(self) -> None:
-        super().start()
-        self.register_disposable(Disposable(
-            self.gripper_feedback_joint_state.subscribe(self._record_jaw_acquisition)
-        ))
+    def _on_joint_state(self, sample: JointState) -> None:
+        # This port is connected directly to the hardware publisher. Model
+        # history, plan starts and arrival checks must share that acquisition.
+        self._record_jaw_acquisition(sample)
+        if not -0.1 <= time.time() - sample.ts <= self.config.feedback_max_age_s:
+            return
+        aliases = self.config.joint_state_aliases
+        indices = {aliases.get(name, name): i for i, name in enumerate(sample.name)}
+        names = self.config.model.joint_names
+        if (
+            len(indices) != len(sample.name)
+            or len(sample.position) != len(sample.name)
+            or len(sample.velocity) != len(sample.name)
+            or not all(name in indices for name in names)
+        ):
+            return
+        order = [indices[name] for name in names]
+        position = [sample.position[i] for i in order]
+        velocity = [sample.velocity[i] for i in order]
+        if not all(math.isfinite(value) for value in (*position, *velocity)):
+            return
+        with self._arm_feedback_lock:
+            if sample.ts <= self._arm_feedback_at:
+                return
+            self._arm_feedback_at = sample.ts
+            super()._on_joint_state(JointState(
+                ts=sample.ts, frame_id=sample.frame_id, name=list(names),
+                position=position, velocity=velocity,
+            ))
 
     def _record_jaw_acquisition(self, sample: JointState) -> None:
         # The connection publishes before the control coordinator merges and
@@ -240,35 +302,40 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
     @rpc
     def ar_reconcile_released_scene(self) -> None:
         """Replace release proxies only after the bench scan covers the same footprint."""
+        with self._released_scene_lock:
+            if not self._reconcile_released_scene():
+                self._released_scene_wake.set()
+
+    def _reconcile_released_scene(self) -> bool:
         snapshot = {
             obstacle.name: obstacle for obstacle in self._world_monitor.world.get_obstacles()
             if obstacle.name.startswith(("placed:", "observed:")) and len(obstacle.dimensions) == 3
         }
         if not snapshot:
-            return
-        confirmed = {
-            proof.name: proof.observed
-            for proof in self._released_footprint_evidence.corroborate_released_footprints([
-                (name, rigid_matrix(pose_matrix(obstacle.pose)),
-                 (obstacle.dimensions[0], obstacle.dimensions[1], obstacle.dimensions[2]),
-                 obstacle.pose.ts)
-                for name, obstacle in snapshot.items()
-            ])
-        }
-        if not confirmed:
-            return
+            return True
+        if not self._released_scene_idle():
+            return False
+        evidence = self._released_footprint_evidence
+        proofs = evidence.corroborate_released_footprints([
+            (name, rigid_matrix(pose_matrix(obstacle.pose)),
+             (obstacle.dimensions[0], obstacle.dimensions[1], obstacle.dimensions[2]),
+             obstacle.pose.ts)
+            for name, obstacle in snapshot.items()
+        ])
+        if not proofs:
+            return True
+        if not evidence.released_footprint_evidence_current(proofs):
+            return False
+        confirmed = {item.name: item for item in proofs}
         occurrences = Counter(
-            item.object_id for item in confirmed.values() if item is not None
+            item.observed.object_id for item in proofs if item.observed is not None
         )
+        applied = []
         runtime = self._runtime
         with runtime.lock, self._adapter.scene_update_lock:
-            if (
-                runtime.tasks.current is not None or runtime.operation.id is not None
-                or runtime.planning.locked() or runtime.session.token is not None
-                or runtime.following_tail is not None or runtime._pending_native is not None
-                or runtime._return_thread is not None or runtime._retreat_contact is not None
-            ):
-                return
+            if not self._released_scene_idle():
+                return False
+            revisions = self.__dict__.setdefault("_pickup_scene_revisions", {})
             current = self._world_monitor.world.get_obstacles()
             names = {item.name for item in current}
             for obstacle in current:
@@ -277,11 +344,15 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
                     obstacle.name in confirmed and prior is not None
                     and obstacle.pose.ts == prior.pose.ts and obstacle == prior
                 ):
-                    observed = confirmed[obstacle.name]
+                    proof = confirmed[obstacle.name]
+                    observed = proof.observed
                     if observed is None:
                         if self._world_monitor.remove_obstacle(obstacle.name):
                             names.discard(obstacle.name)
+                            applied.append(proof)
                     elif occurrences[observed.object_id] == 1:
+                        if observed.revision < revisions.get(observed.object_id, 0):
+                            continue
                         replacement = released_box(
                             observed.object_id, observed.size, obstacle.pose.frame_id,
                             np.asarray(observed.pose),
@@ -289,16 +360,30 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
                         replacement.name = f"observed:{observed.object_id}"
                         replacement.pose.ts = observed.timestamp
                         if replacement.name == obstacle.name:
-                            self._world_monitor.update_obstacle(replacement)
+                            if self._world_monitor.update_obstacle(replacement):
+                                revisions[observed.object_id] = observed.revision
                         elif replacement.name not in names and self._world_monitor.add_obstacle(replacement):
                             names.add(replacement.name)
                             if self._world_monitor.remove_obstacle(obstacle.name):
                                 names.discard(obstacle.name)
+                                revisions[observed.object_id] = observed.revision
+                                applied.append(proof)
                             elif self._world_monitor.remove_obstacle(replacement.name):
                                 names.discard(replacement.name)
+        if applied:
+            evidence.confirm_reconciled_footprints(applied)
+        return True
 
-    def reset_recovery_ready(self) -> bool:
-        return self._reset_attachment.ar_spatial_quiescent()
+    def _released_scene_idle(self) -> bool:
+        runtime = self._runtime
+        with runtime.lock:
+            return (
+                runtime.tasks.current is None and runtime.operation.id is None
+                and not runtime.planning.locked() and runtime.session.token is None
+                and runtime.following_tail is None and runtime._pending_native is None
+                and runtime._return_thread is None and runtime._retreat_contact is None
+                and runtime.adapter.payload is None
+            )
 
     def reset_recovery_evidence(self) -> tuple[int, ...]:
         return self._released_footprint_evidence.recovery_scene_evidence()
@@ -318,42 +403,68 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
         model, fingers = split_finger_sweeps(self.config.model)
         if model is not self.config.model or not fingers:
             return
-        original = self._adapter.scene_snapshot()
-        joints = runtime.fresh(context.group_id).joints
-        start = dict(zip(joints.name, joints.position, strict=True))
         worker = self._adapter._get_worker(advisory=False)
-        if worker.call("check_configuration", joints, scene=original):
-            self._pickup_contact = None
-            return
-        try:
-            scoped = retreat_contact_scene(original, geometry.name, fingers, expected=geometry)
-        except ValueError:
-            return
-        if not worker.call("check_configuration", joints, scene=scoped):
-            return
-        with runtime.lock:
+        # If feedback or the scene changed while collision checking, check the
+        # attained state again instead of silently abandoning contact recovery.
+        for _ in range(3):
             context = runtime.task_read(context, "task_context", {})
-            latest = runtime.fresh(context.group_id).joints
-            measured = dict(zip(latest.name, latest.position, strict=True))
-            stable = measured.keys() == start.keys() and all(
-                abs(measured[name] - angle) <= .005 for name, angle in start.items()
-            )
-            if (runtime._retreat_contact is None and original == self._adapter.scene_snapshot()
-                    and stable and self._pickup_contact is pickup):
-                runtime._retreat_contact = ReleasedContact(context, geometry, fingers)
+            original = self._adapter.scene_snapshot()
+            joints = runtime.fresh(context.group_id).joints
+            start = dict(zip(joints.name, joints.position, strict=True))
+            clear = worker.call("check_configuration", joints, scene=original)
+            scoped_clear = False
+            if not clear:
+                try:
+                    scoped = retreat_contact_scene(original, geometry.name, fingers, expected=geometry)
+                except ValueError:
+                    return
+                scoped_clear = worker.call("check_configuration", joints, scene=scoped)
+            with runtime.lock:
+                context = runtime.task_read(context, "task_context", {})
+                latest = runtime.fresh(context.group_id).joints
+                measured = dict(zip(latest.name, latest.position, strict=True))
+                stable = measured.keys() == start.keys() and all(
+                    math.isfinite(measured[name] - angle)
+                    and abs(measured[name] - angle) <= RELEASE_START_TOLERANCE_RAD
+                    for name, angle in start.items()
+                )
+                if runtime._retreat_contact is not None or self._pickup_contact is not pickup:
+                    return
+                if original != self._adapter.scene_snapshot() or not stable:
+                    continue
+                if not clear:
+                    if not scoped_clear:
+                        return
+                    runtime._retreat_contact = ReleasedContact(context, geometry, fingers)
                 self._pickup_contact = None
+                return
 
     def _withdraw_commanded_reset_contact(self, context: TaskContext, obstacle: str) -> None:
         gateway = WorkflowGateway(self, context, None)
         if gateway.read("full_scene_clear_at_feedback"):
             return
-        samples = self.measured_group_samples(context.group_id, time.time() - self._runtime.config.feedback_max_age_s)
-        reached = samples[-1][1] if samples else None
-        if reached is None or reached.frame_id != "world":
-            raise ManipulationError("stale_feedback", "Fresh TCP pose unavailable for withdrawal")
-        offset = Vector3(0, 0, self.config.reset_withdrawal_m)
         blocker = "No checked separation from the released object"
-        for shift in (reached.orientation.rotate_vector(offset), offset):
+        # Straight withdrawal can fail near a singularity. Check diagonal
+        # alternatives against a fresh pose and scene, including the return.
+        for direction in ("tool", "up", (1, 1), (-1, 1), (1, -1), (-1, -1)):
+            if not gateway.current():
+                raise ManipulationError("retired", "Reset recovery was preempted")
+            context = gateway.context
+            if gateway.read("full_scene_clear_at_feedback"):
+                return
+            samples = self.measured_group_samples(
+                context.group_id, time.time() - self._runtime.config.feedback_max_age_s,
+            )
+            reached = samples[-1][1] if samples else None
+            if reached is None or reached.frame_id != "world":
+                raise ManipulationError("stale_feedback", "Fresh TCP pose unavailable for withdrawal")
+            distance = self.config.reset_withdrawal_m
+            if direction == "tool":
+                shift = reached.orientation.rotate_vector(Vector3(0, 0, distance))
+            elif direction == "up":
+                shift = Vector3(0, 0, distance)
+            else:
+                shift = Vector3(direction[0] * distance * 1.5, direction[1] * distance * 1.5, 0)
             candidate = PoseStamped(
                 frame_id=reached.frame_id, position=reached.position + shift, orientation=reached.orientation,
             )
@@ -368,10 +479,17 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
                     context.group_id, retreat_obstacle=obstacle, retreat_extension=extension,
                 )
                 if not result.success:
+                    # Planning failure means execute() was never called. Only
+                    # the first leg can be retried: after an extension failure,
+                    # the prior leg has already moved the arm.
+                    if not extension and result.error_code == "PLANNING_FAILED":
+                        blocker = result.message
+                        break
                     raise ManipulationError("release_exit_blocked", result.message)
                 if gateway.read("full_scene_clear_at_feedback"):
                     return
-            raise ManipulationError("release_exit_blocked", "Withdrawal is not clear in the full scene")
+            else:
+                raise ManipulationError("release_exit_blocked", "Withdrawal is not clear in the full scene")
         raise ManipulationError("release_exit_blocked", blocker)
 
     def prepare_commanded_zero(
@@ -385,13 +503,23 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
             time.monotonic() + _RESET_RELEASE_TIMEOUT_S,
         )
         runtime.reserve_task(context)
-        self._reset_release_speed = (context, speed_scale)
+        heartbeat_stop = threading.Event()
+
+        def renew_reset() -> None:
+            while not heartbeat_stop.wait(_RESET_HEARTBEAT_INTERVAL_S):
+                renewed = replace(context, deadline=time.monotonic() + _RESET_RELEASE_TIMEOUT_S)
+                if not runtime.heartbeat_task(renewed):
+                    return
+
+        heartbeat = threading.Thread(target=renew_reset, name="openyam-reset-heartbeat", daemon=True)
+        heartbeat.start()
+        self._reset_release_speeds[context.identity] = speed_scale
         try:
             cutoff = time.monotonic()
-            dispatched_at = time.time()
             opened = runtime.task_command(context, "set_gripper_position", {"value": 1.0})
             if opened.get("status") != "completed":
                 raise ManipulationError("gripper_open_failed", opened.get("message", "Gripper open was rejected"))
+            dispatched_at = opened["dispatched_at"]
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
                 context = runtime.task_read(context, "task_context", {})
@@ -401,28 +529,30 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
                 time.sleep(0.025)
             else:
                 raise ManipulationError("gripper_open_failed", "Fresh open-jaw feedback unavailable")
-            self._publish_commanded_reset_open(cutoff)
+            self._publish_reset_open(cutoff)
             pending = runtime.task_command(context, "confirm_pending_release", {})
             if pending.get("status") != "completed" and self._adapter.payload is not None:
                 cleared = runtime.task_command(context, "set_payload", {"payload": None})
                 if cleared.get("status") != "completed":
                     raise ManipulationError("payload_clear_failed", "Native payload clearance unconfirmed")
             self._recover_open_pickup_contact(context)
+            context = runtime.task_read(context, "task_context", {})
             obstacle = runtime.task_read(context, "released_contact", {})
             if obstacle is not None:
                 self._withdraw_commanded_reset_contact(context, obstacle)
         finally:
-            self._reset_release_speed = None
+            heartbeat_stop.set()
+            self._reset_release_speeds.pop(context.identity, None)
             runtime.retire_task(context)
         result = reset()
         if result.get("status") == "completed":
             self.require_reset_release(group)
         return result
 
-    def _publish_commanded_reset_open(self, cutoff: float) -> None:
+    def _publish_reset_open(self, cutoff: float) -> None:
         def publish() -> None:
             try:
-                self._reset_attachment.ar_confirm_commanded_reset_open(cutoff)
+                self._reset_attachment.ar_confirm_reset_open(cutoff)
             except (LookupError, RemoteError, RuntimeError, ValueError, OSError):
                 logger.warning("Could not reconcile the application attachment after Reset opening", exc_info=True)
 
@@ -435,36 +565,40 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
         """Perform the OpenYAM release under the same ownership fence as tasks."""
         self._runtime.require_owner(client_id, group)
         bench = next(item for item in self.config.obstacles if item.name == "bench")
-        if not self.reset_recovery_ready():
-            raise ManipulationError("reset_workflow_retiring", "Placement is still retiring")
         context = TaskContext(
             uuid4().hex, 0, client_id, group, control_epoch or "routine-reset",
             time.monotonic() + _RESET_RELEASE_TIMEOUT_S,
         )
         self._runtime.reserve_task(context)
-        self._reset_release_speed = (context, speed_scale)
+        self._reset_release_speeds[context.identity] = speed_scale
         try:
+            cutoff = time.monotonic()
             held, source = self._reset_attachment.ar_reset_held_object()
             payload = self._adapter.payload
             geometry = held
-            if payload is not None and (
-                held is None or (held.object_id, held.attachment_revision) != (
-                    payload.object_id, payload.revision,
-                )
-            ):
+            if payload is not None:
                 transform = np.eye(4)
                 transform[:3, :3] = Rotation.from_euler("xyz", payload.rpy).as_matrix()
                 transform[:3, 3] = payload.xyz
-                geometry = HeldObject(
-                    payload.object_id, 0, rigid_matrix(transform), payload.size, payload.revision,
-                    state="uncertain",
-                )
-                source = None
+                native_transform = rigid_matrix(transform)
+                if held is not None and (held.object_id, held.attachment_revision) == (
+                    payload.object_id, payload.revision,
+                ):
+                    # In-hand refinement can update the native geometry under the same revision.
+                    geometry = replace(held, tcp_from_object=native_transform, box_size=payload.size)
+                else:
+                    geometry = HeldObject(
+                        payload.object_id, 0, native_transform, payload.size, payload.revision,
+                        state="uncertain",
+                    )
+                    source = None
             if geometry is None:
                 self._recover_open_pickup_contact(context)
             outcome, released_name = self._reset_workflow.prepare_supported_reset(
                 context, geometry, bench, source,
             )
+            if outcome.success or outcome.metadata.get("released_at_support") is True:
+                self._publish_reset_open(cutoff)
             if geometry is not None and outcome.metadata.get("object_release_verified") is True:
                 released = next((
                     item for item in self._world_monitor.world.get_obstacles()
@@ -478,12 +612,10 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
                         )
                     except (LookupError, RemoteError, RuntimeError, ValueError, OSError):
                         logger.warning("Could not register the supported set-down observation", exc_info=True)
-            if held is not None and (outcome.success or outcome.metadata.get("released_at_support")):
-                self._reset_attachment.ar_record_reset_release(held)
             if not outcome.success:
                 raise ManipulationError("supported_release_blocked", outcome.message)
         finally:
-            self._reset_release_speed = None
+            self._reset_release_speeds.pop(context.identity, None)
             self._runtime.retire_task(context)
         result = reset()
         if result.get("status") == "completed" and not result.get("quiescent"):
@@ -505,7 +637,7 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
         release_pose: PoseStamped, *, home_only: bool = False, prepare: bool = False,
     ) -> PoseStamped:
         runtime = self._runtime
-        runtime.task_read(context, "task_context", {})
+        context = runtime.task_read(context, "task_context", {})
         feedback = runtime.fresh(context.group_id).joints
         start = dict(zip(feedback.name, feedback.position, strict=True))
         scene = self._adapter.scene_snapshot()
@@ -525,11 +657,9 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
             checked = plan, start, planning_scene
 
         rest = runtime.zero.target(context.group_id) if home_only else self._placement_rest(context.group_id)
-        recovery = self._reset_release_speed if home_only else None
-        speed_scale = (
-            recovery[1] if recovery is not None and recovery[0].identity == context.identity
-            else getattr(runtime.config, "default_speed_scale", 1.0)
-        )
+        speed_scale = getattr(runtime.config, "default_speed_scale", 1.0)
+        if home_only:
+            speed_scale = self._reset_release_speeds.get(context.identity, speed_scale)
         checked_rest: tuple[PlanResult, JointState, bytes] | None = None
 
         def retain_return(plan: PlanResult, start: JointState, planning_scene: bytes) -> None:
@@ -555,7 +685,9 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
                 raise ValueError("Arm moved during release verification")
             if prepare:
                 result = runtime.task_command(
-                    context, "prepare_payload_release", {"obstacle": obstacle, "release_start": start},
+                    context, "prepare_payload_release", {
+                        "obstacle": obstacle, "release_start": start,
+                    },
                 )
                 if result.get("status") != "completed":
                     raise ValueError("Native release intent was not recorded")
@@ -567,7 +699,7 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
             )
         return goal
 
-    def _retire_observed_source(self, context: TaskContext, after: float) -> None:
+    def _retire_observed_source(self, context: TaskContext) -> None:
         pickup = self._pickup_contact
         payload = self._adapter.payload
         if pickup is None or pickup[0].identity != context.identity or payload is None:
@@ -575,14 +707,12 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
         obstacle = pickup[1]
         if obstacle.name != f"observed:{payload.object_id}":
             return
-        x, y, z = obstacle.dimensions
-        if not self._released_footprint_evidence.source_support_clear(
-            rigid_matrix(pose_matrix(obstacle.pose)), (x, y, z), 0.0,
-            full_coverage_after=max(after, obstacle.pose.ts),
-        ):
-            return
+        # This command is issued only after the workflow verifies the lift.
+        # The selected object is now represented by the native payload; its
+        # old source proxy must not reappear after release. A newer observation
+        # or any other obstacle is left untouched below.
         runtime = self._runtime
-        with runtime.lock, self._adapter.scene_update_lock:
+        with runtime.lock, runtime.tasks.lock, self._adapter.scene_update_lock:
             runtime.task_read(context, "task_context", {})
             if self._adapter.payload is not payload:
                 return
@@ -594,7 +724,7 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
     @rpc
     def ar_task_command(self, context: TaskContext, action: str, body: dict[str, Any]) -> Any:
         if action == "retire_observed_source":
-            self._retire_observed_source(context, body["after_ts"])
+            self._retire_observed_source(context)
             return {"status": "completed"}
         if action in {"plan_grasp_transit", "plan_absolute_cartesian"}:
             pickup = self._pickup_contact
@@ -634,11 +764,24 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
     @rpc
     def ar_preview_placement(
         self, group: str, paths: list[PlacementPath], *, fast_pregrasp: bool = False,
+        pickup_cache_id: str | None = None,
     ) -> dict[str, Any]:
+        pickup_cache = None
+        if pickup_cache_id is not None:
+            with self._pickup_preview_cache_lock:
+                pickup_cache = self._pickup_preview_caches.setdefault(pickup_cache_id, OrderedDict())
+                self._pickup_preview_caches.move_to_end(pickup_cache_id)
+                if len(self._pickup_preview_caches) > 8:
+                    self._pickup_preview_caches.popitem(last=False)
         return preview_placement_path(
-            self._adapter, group, paths, fast_pregrasp=fast_pregrasp,
+            self._adapter, group, paths, fast_pregrasp=fast_pregrasp, pickup_cache=pickup_cache,
             rest=self._placement_rest(group) if any(path.place is not None for path in paths) else None,
         )
+
+    @rpc
+    def ar_clear_pickup_preview_cache(self, pickup_cache_id: str) -> None:
+        with self._pickup_preview_cache_lock:
+            self._pickup_preview_caches.pop(pickup_cache_id, None)
 
     @rpc
     def ar_check_pick_from_contact(self, group: str, path: PlacementPath) -> None:
@@ -655,15 +798,51 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
             raise ValueError("Pickup transit requires an unladen grasp candidate")
 
         source = pose_matrix(path.grasp) @ path.tcp_from_object
-        observed = next((
-            item for item in self._world_monitor.world.get_obstacles()
-            if item.name == f"observed:{path.object_id}"
-        ), None)
-        if observed is not None and np.linalg.norm(
-            source[:3, 3] - np.asarray(observed.pose.position.to_list())
-        ) > .035:
-            raise ValueError("Selected pickup geometry changed")
-        self._pickup_contact = None
+        # The task's frozen observation owns the pickup pose. A source proxy
+        # from a previous pickup may still be in the world after the object
+        # moved; update it before the native planner snapshots the scene.
+        observed = released_box(path.object_id, path.box_size, path.grasp.frame_id, source)
+        observed.name = f"observed:{path.object_id}"
+        runtime = self._runtime
+        # Fence only the synchronous scene mutation; native planning may wait
+        # and must never hold the task fence against Reset or newer commands.
+        with runtime.lock, runtime.tasks.lock, self._adapter.scene_update_lock:
+            runtime.task_read(context, "task_context", {})
+            revisions = self.__dict__.setdefault("_pickup_scene_revisions", {})
+            revision = path.observation_revision
+            if revision is not None and revision < revisions.get(path.object_id, 0):
+                raise PreviewCandidatesExhausted("Pickup observation was superseded; reacquire", 0)
+            current = self._world_monitor.world.get_obstacles()
+            previous = next((item for item in current if item.name == observed.name), None)
+            released_name = f"placed:{path.object_id}"
+            names = {item.name for item in current}
+            changed = False
+            try:
+                if previous is not None:
+                    if not self._world_monitor.update_obstacle(observed):
+                        raise RuntimeError("Could not update pickup collision geometry")
+                elif not self._world_monitor.add_obstacle(observed):
+                    raise RuntimeError("Could not add pickup collision geometry")
+                changed = True
+                # The release proxy and observation share object identity.
+                if released_name in names and not self._world_monitor.remove_obstacle(released_name):
+                    raise RuntimeError("Could not replace released collision geometry")
+            except Exception:
+                if changed:
+                    try:
+                        restored = (self._world_monitor.update_obstacle(previous) if previous is not None
+                                    else self._world_monitor.remove_obstacle(observed.name))
+                    except Exception:
+                        restored = False
+                    if not restored:
+                        # Do not let reset associate a prior contact permit
+                        # with geometry that no longer matches the world.
+                        self._pickup_contact = None
+                        logger.exception("Could not restore pickup geometry after scene update failure")
+                raise
+            self._pickup_contact = None
+            if revision is not None:
+                revisions[path.object_id] = revision
 
         offered_pickup_id = None
         offered_joined = False
@@ -693,8 +872,17 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
             {"pregrasp": wire(path.pregrasp), "grasp": wire(path.grasp)},
             checked_transit=checked_transit, pickup_geometry=observed,
         ))
-        if observed is not None:
-            self._pickup_contact = context, observed
+        # Planning can finish after a task has been superseded. Do not let
+        # its return overwrite the new owner's recovery contact.
+        with runtime.lock, runtime.tasks.lock, self._adapter.scene_update_lock:
+            try:
+                runtime.task_read(context, "task_context", {})
+            except (ManipulationError, ValueError):
+                pass
+            else:
+                if any(item == observed and item.pose.ts == observed.pose.ts
+                       for item in self._world_monitor.world.get_obstacles()):
+                    self._pickup_contact = context, observed
         reused = offered_pickup_id is not None and result.get("plan_id") == offered_pickup_id
         result["_pickup_path_reused"] = reused
         result["_pickup_contact_joined"] = reused and offered_joined
@@ -702,7 +890,7 @@ class ARCheckedManipulationModule(ARManipulationModule, WorkspaceManipulationMod
 
 
 def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
-    worker_configuration: dict[str, Any] = config.approach_planning.model_dump()
+    worker_configuration = scaled_approach_config(config)
     worker = PlanningWorkerSpec(
         module_class="openyam_coordinator_agentic.checked_motion:CheckedPlanningModule",
         configuration=worker_configuration,
@@ -730,7 +918,7 @@ def make_openyam_ar_grasp_agent(config: OpenYamWorkspaceConfig) -> Blueprint:
             "ready_joints": config.ready_joints,
             "reset_withdrawal_m": config.grasp_execution.pregrasp_offset,
         },
-    ).remappings([(ARCheckedManipulationModule, "gripper_feedback_joint_state", "joint_state")])
+    ).remappings([(ARCheckedManipulationModule, "coordinator_joint_state", "joint_state")])
     return autoconnect(
         stack,
         ManipulationIntentModule.blueprint(),

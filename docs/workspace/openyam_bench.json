@@ -89,6 +89,14 @@
     0.0,
     0.0
   ],
+  "ready_joints": [
+    -1.0,
+    0.33951057770656906,
+    0.7579408244449529,
+    -0.4551670862897688,
+    0.0,
+    0.0
+  ],
   "calibration_tag_center_from_arm_axis_m": [
     0.0,
     -0.06,
@@ -399,8 +407,8 @@
   "approach_planning": {
     "endpoint_position_tolerance_m": 0.003,
     "endpoint_orientation_tolerance_deg": 2.0,
-    "approach_speed_m_s": 0.06,
-    "approach_acceleration_m_s2": 0.15,
+    "approach_speed_m_s": 0.08,
+    "approach_acceleration_m_s2": 0.26666666666666666,
     "approach_blend_deviation_rad": 0.005,
     "max_approach_duration_s": 8.0,
     "ik_position_tolerance_m": 0.002,

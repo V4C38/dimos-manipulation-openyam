@@ -160,6 +160,7 @@ export function decodeManipulation(
         if (observation.gripper_target != null) { finite(observation.gripper_target); if (Number(observation.gripper_target)<0 || Number(observation.gripper_target)>1) throw new Error("Invalid gripper target"); }
         if (observation.joint_velocities != null) for (const value of Object.values(object(observation.joint_velocities))) finite(value);
         if (observation.measured_at != null) finite(observation.measured_at);
+        if (observation.gripper_measured_at != null) finite(observation.gripper_measured_at);
         if (observation.pose != null) pose(observation.pose);
         if (observation.gripper != null) finite(observation.gripper);
       }

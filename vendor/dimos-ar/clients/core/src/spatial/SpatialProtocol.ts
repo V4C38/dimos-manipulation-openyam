@@ -40,6 +40,7 @@ export interface SpatialTask {
   object_release_verified?: boolean | null;
   placement_verified?: boolean | null;
   arm_recovery_verified?: boolean | null;
+  resting_observation?: { object_id: string; observation_revision: number } | null;
 }
 export interface SpatialHeldObject {
   object_id: string; observation_revision: number; attachment_revision: number;
@@ -147,6 +148,10 @@ export function decodeSpatial(r: Record<string, unknown>): SpatialOutbound {
     if (r.arrived_operation_id != null) str(r.arrived_operation_id);
     for (const key of ["object_release_verified", "placement_verified", "arm_recovery_verified"]) {
       if (r[key] != null && typeof r[key] !== "boolean") throw new Error("Invalid task verification");
+    }
+    if (r.resting_observation != null) {
+      const observation = obj(r.resting_observation);
+      str(observation.object_id); rev(observation.observation_revision);
     }
     if (r.uncertain !== undefined && typeof r.uncertain !== "boolean") throw new Error("Invalid task uncertainty");
   }

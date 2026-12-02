@@ -12,9 +12,27 @@ from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
 from openyam_coordinator_agentic.dense_scene_registration import (
     DenseObjectSceneRegistrationModule,
     SnapshotImageDetections3DPC,
+    _record_pickup_scene_evidence,
     _record_scan_evidence,
     _remove_detached_depth_fragments,
 )
+
+
+def test_pickup_scene_evidence_records_exact_clouds_and_mask(tmp_path):
+    cloud = PointCloud2.from_numpy(np.array([[.1, .2, .3]]), "world", 1.05)
+    scene = PointCloud2.from_numpy(np.array([[.4, .5, .6]]), "world", 1.05)
+    depth = SimpleNamespace(data=np.ones((2, 3), dtype=np.uint16), ts=1.05)
+    transform = SimpleNamespace(to_matrix=lambda: np.eye(4))
+    info = SimpleNamespace(K=np.eye(3).ravel())
+    mask = np.array([[True, False, False], [False, False, False]])
+    _record_pickup_scene_evidence(tmp_path, "object", 4, (depth, transform, info), cloud, scene, mask)
+    with np.load(next(tmp_path.glob("pickup-*.npz")), allow_pickle=False) as saved:
+        np.testing.assert_array_equal(saved["points"], cloud.points_f32())
+        np.testing.assert_array_equal(saved["scene"], scene.points_f32())
+        np.testing.assert_array_equal(saved["mask"], mask)
+        assert saved["object_id"] == "object"
+        assert saved["observation_revision"] == 4
+        assert saved["timestamp"] == depth.ts
 
 
 def test_workbench_frame_getter_uses_the_latest_fresh_color_frame(monkeypatch):
@@ -370,22 +388,6 @@ def test_live_apple_match_uses_unique_projected_depth_pixels():
     assert match([apple, SimpleNamespace(name="apple", mask=mask.copy())], cloud, snapshot, "apple") is None
 
 
-@pytest.mark.parametrize("surface,expected", [(1000, True), (1040, False), (0, False)])
-def test_source_setdown_requires_visible_clear_support(monkeypatch, surface, expected):
-    from openyam_coordinator_agentic.dense_scene_registration import (
-        DenseObjectSceneRegistrationModule,
-    )
-
-    _, (depth, transform, info), _ = _live_identity_fixture()
-    depth.data.fill(surface)
-    owner = DenseObjectSceneRegistrationModule(support_plane_z_m=1.0)
-    monkeypatch.setattr(owner, "_live_depth_snapshot", lambda: (depth, transform, info))
-    source = np.eye(4)
-    source[:3, 3] = [.004, .004, 1.002]
-
-    assert owner.source_support_clear(source, (.006, .006, .004), .001) is expected
-
-
 def test_measured_apple_edge_claims_one_pixel_and_preserves_competing_depth(monkeypatch):
     from openyam_coordinator_agentic import dense_scene_registration as scene
 
@@ -442,8 +444,7 @@ def test_live_apple_annotation_reuses_shared_lift_and_rejects_drift():
     assert refresh(owner, cloud, snapshot, "apple") is None
     apple.mask[1, 2] = True
     lift.reset_mock()
-    with pytest.raises(ValueError, match="clipped by the RGB-D frame"):
-        refresh(owner, cloud, snapshot, "apple")
+    assert refresh(owner, cloud, snapshot, "apple") is None
     lift.assert_not_called()
 
 
@@ -498,6 +499,11 @@ def test_live_pickup_annotates_only_after_existing_depth_and_preserves_registry(
     )
 
     cloud, snapshot, mask = _live_identity_fixture()
+    monkeypatch.setenv("OPENYAM_SCAN_EVIDENCE_DIR", "/evidence")
+    record = Mock(side_effect=OSError("storage unavailable"))
+    monkeypatch.setattr(
+        "openyam_coordinator_agentic.dense_scene_registration._record_pickup_scene_evidence", record,
+    )
     observation = SimpleNamespace(
         object_id="recorded-apple", revision=7, state="observed", label="apple",
         geometry=SimpleNamespace(pointcloud=cloud),
@@ -524,6 +530,7 @@ def test_live_pickup_annotates_only_after_existing_depth_and_preserves_registry(
     )
     pickup = Registration.get_live_pickup_snapshot
     assert pickup(owner, "recorded-apple", 7) == (refreshed, "fresh scene")
+    assert record.call_args.args[-1] is mask
     assert order == ["verify", "annotate"]
     owner._project_owned_pickup_scene.assert_called_once_with(snapshot, mask)
     assert (observation.object_id, observation.revision, observation.geometry.pointcloud) == (
@@ -533,6 +540,7 @@ def test_live_pickup_annotates_only_after_existing_depth_and_preserves_registry(
     owner._refresh_live_object.side_effect = None
     owner._refresh_live_object.return_value = None
     assert pickup(owner, "recorded-apple", 7) == (cloud, "original scene")
+    assert record.call_args.args[-1] is None
     owner._exclude_observed_geometry.assert_called_once_with(projected, cloud, observation)
 
     owner._refresh_live_object.reset_mock()

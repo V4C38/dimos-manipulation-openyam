@@ -35,6 +35,8 @@ from openyam_coordinator_agentic.task_workflow import TaskBoundPickAndPlaceModul
 def test_shorter_sweep_reuses_only_exact_approach_samples(monkeypatch, collision_at, short_result):
     geometry = object.__new__(GripperGeometry)
     geometry.parts = []
+    geometry._insertion_parts = []
+    geometry._insertion_contact_parts = []
     monkeypatch.setattr(geometry, "support_clearance", lambda *args, **kwargs: 1.0)
     checked = []
 
@@ -61,6 +63,37 @@ def test_shorter_sweep_reuses_only_exact_approach_samples(monkeypatch, collision
     assert checked == []
     sweep(.041)
     assert checked
+
+
+def test_open_insertion_checks_verified_aperture_and_closing_contact():
+    from dimos.manipulation.grasp_verification import GraspVerificationConfig
+
+    model = Path(__file__).parents[1] / "docs/workspace/yam_collision.urdf"
+    geometry = GripperGeometry(model, GraspVerificationConfig(open_tolerance=.15))
+    unverified = GripperGeometry(model, GraspVerificationConfig(enabled=False))
+
+    def obstruction(jaws, local_point):
+        target = np.eye(4)
+        target[:3, 3] = [.1, -.3, .08]
+        points = np.array([local_point]) + target[:3, 3]
+        return jaws.obstruction(
+            target, points, cKDTree(points), np.empty((0, 3)), support_z=-.02,
+            clearance=.003, approach_distance=.025,
+        )
+
+    # The central space below the physical fingertips is crossed only by
+    # the artificial distal padding during closure, after insertion ends.
+    assert obstruction(geometry, [0, 0, -.035]) is None
+    assert obstruction(unverified, [0, 0, -.035]) == "scene_insertion_collision"
+    preview = geometry.with_unverified_opening()
+    assert obstruction(preview, [0, 0, -.035]) == "scene_insertion_collision"
+    assert obstruction(geometry, [0, 0, -.035]) is None
+
+    # The physical closing stroke, the distal padding of each open finger,
+    # and the full permitted 15% aperture shortfall still block real geometry.
+    for point in ([0, 0, -.020], [0, -.048, -.043], [0, .048, -.043],
+                  [0, -.035, -.043], [0, .035, -.043]):
+        assert obstruction(geometry, point) == "scene_insertion_collision"
 
 
 def test_contact_opening_fraction_uses_projected_grasp_width():
@@ -155,6 +188,12 @@ def test_round_shell_seed_keeps_measured_clearance_checks(monkeypatch):
     assert not blocked.candidates
     assert collision_checks and all(distance == 0.041 for distance in collision_checks)
     assert report["rejected"]["scene_insertion_collision"] == len(collision_checks)
+
+
+def test_round_shell_rejects_straight_wall_with_apparent_round_residual():
+    angle, height = np.meshgrid(np.linspace(-np.pi / 6, np.pi / 6, 36), np.linspace(.005, .06, 20))
+    points = np.column_stack((.04 * np.cos(angle).ravel(), .04 * np.sin(angle).ravel(), height.ravel()))
+    assert fit_round_shell(PointCloud2.from_numpy(points, "world", 1), 0) is None
 
 
 def test_recorded_pickup_geometry_replays_the_same_after_relabeling():

@@ -1,6 +1,8 @@
 """Identity is stable while geometry is replaced, never accumulated."""
 
+import threading
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -9,6 +11,83 @@ from openyam_coordinator_agentic.observation_registry import ObservationRegistry
 
 def detection(label, x, geometry=None):
     return (label, (x, 0.0, 0.1), 100.0, geometry)
+
+
+@pytest.mark.parametrize("case", ["newer", "held", "other"])
+def test_pickup_retry_reacquires_newer_same_object_observation(case):
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        DenseObjectSceneRegistrationModule,
+    )
+
+    previous = SimpleNamespace(object_id="other" if case == "other" else "object", revision=4,
+                               state="held" if case == "held" else "observed", label="cup")
+    refreshed = SimpleNamespace(revision=5, center=(.1, 0, .1),
+                                geometry=SimpleNamespace(size=SimpleNamespace(to_list=lambda: [.04, .05, .06])))
+    registry = SimpleNamespace(revision=7, resolve=Mock(return_value=previous),
+                               refresh_pickup=Mock(return_value=refreshed))
+    transform = MagicMock()
+    depth = SimpleNamespace(ts=123.)
+    owner = SimpleNamespace(
+        _scene_commit_lock=threading.RLock(), _scan_lock=threading.RLock(), registry=registry,
+        _wait_for_pickup_frames=Mock(return_value=(SimpleNamespace(ts=123.), depth,
+                                                   SimpleNamespace(frame_id="camera"))),
+        tfbuffer=SimpleNamespace(get=Mock(return_value=transform)),
+        config=SimpleNamespace(target_frame="world"), _detect_pickup_retry=Mock(return_value=[]),
+        _lift_scan_candidates=Mock(return_value=[]),
+    )
+    result = DenseObjectSceneRegistrationModule.redetect_pickup_source(owner, "object", 3, None, 0.)
+    if case != "newer":
+        assert result is None
+        registry.refresh_pickup.assert_not_called()
+        return
+    assert result == {"revision": 5, "center": (.1, 0, .1), "size": [.04, .05, .06]}
+    assert registry.refresh_pickup.call_args.args[:2] == (previous, 7)
+
+
+def test_observed_collision_bounds_include_separated_low_protrusion():
+    import numpy as np
+
+    from openyam_coordinator_agentic.dense_scene_registration import _observed_bounds
+
+    rng = np.random.default_rng(42)
+    surface = rng.uniform([.008, -.36, .005], [.078, -.29, .045], size=(1000, 3))
+    protrusion = rng.uniform([.08, -.36, -.016], [.13, -.29, -.009], size=(100, 3))
+    points = np.vstack([surface, protrusion])
+    lower, upper = _observed_bounds(points)
+    np.testing.assert_array_equal(lower, points.min(axis=0))
+    np.testing.assert_array_equal(upper, points.max(axis=0))
+
+
+def test_bounds_sensitivity_is_diagnostic_and_preserves_full_geometry():
+    import numpy as np
+
+    from openyam_coordinator_agentic.dense_scene_registration import (
+        _bounds_center_sensitivity,
+        _observed_bounds,
+    )
+
+    rng = np.random.default_rng(42)
+    core = rng.uniform([0., 0., 0.], [.04, .04, .04], size=(1000, 3))
+    points = np.vstack([core, [[.2, .02, .01]]])
+    before = points.copy()
+    assert _bounds_center_sensitivity(points) > .05
+    lower, upper = _observed_bounds(points)
+    np.testing.assert_array_equal(points, before)
+    assert lower[0] == points[:, 0].min()
+    assert upper[0] == .2
+
+
+def test_observed_bounds_preserve_thin_and_continuous_geometry():
+    import numpy as np
+
+    from openyam_coordinator_agentic.dense_scene_registration import _observed_bounds
+
+    rng = np.random.default_rng(7)
+    for z_range in [(-.019, -.015), (-.018, .04)]:
+        points = rng.uniform([-.05, -.34, z_range[0]], [.05, -.25, z_range[1]], size=(1000, 3))
+        lower, upper = _observed_bounds(points)
+        np.testing.assert_array_equal(lower, points.min(axis=0))
+        np.testing.assert_array_equal(upper, points.max(axis=0))
 
 
 def test_label_replacement_and_latest_geometry():
@@ -96,6 +175,19 @@ def test_release_recovers_instance_on_a_unique_fresh_compatible_detection():
     assert restored.center == (.21, 0, .03)
 
 
+def test_unique_release_association_accepts_changed_label_and_measured_size():
+    import numpy as np
+
+    registry = ObservationRegistry()
+    initial = SimpleNamespace(size=SimpleNamespace(to_numpy=lambda: np.array([.073, .075, .045])))
+    source = registry.replace_labels(None, [("object", (0, 0, .03), 1., initial)])[0]
+    registry.record_release(source.object_id, (.0407, -.326, .0268), (.073, .075, .045), 2.)
+    enlarged = SimpleNamespace(size=SimpleNamespace(to_numpy=lambda: np.array([.121, .077, .062])))
+    restored = registry.replace_labels(None, [("other-label", (.0664, -.3257, .0138), 3., enlarged)])[0]
+    assert restored.object_id == source.object_id
+    assert restored.revision == source.revision + 1
+
+
 def test_ambiguous_release_footprint_cannot_claim_either_observation():
     from types import SimpleNamespace
 
@@ -143,7 +235,7 @@ def test_covered_empty_release_drops_identity_evidence():
     data = SimpleNamespace(size=SimpleNamespace(to_numpy=lambda: np.array([.05, .06, .07])))
     source = registry.replace_labels(None, [("cup", (0, 0, .03), 1.0, data)])[0]
     registry.record_release(source.object_id, (.2, 0, .03), (.05, .06, .07), 2.0)
-    registry.forget_release(source.object_id)
+    registry.forget_release(source.object_id, before_ts=float("inf"))
 
     observed = registry.replace_labels(None, [("cup", (.2, 0, .03), 3.0, data)])[0]
 

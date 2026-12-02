@@ -77,10 +77,12 @@ def test_release_proxy_requires_new_covered_camera_evidence(
             scene.ObservedFootprint(
                 observation.object_id, observation.revision, rigid_matrix(pose),
                 (.04, .05, .06), observation.timestamp,
-            ),
+            ), 10.0, module.registry.revision,
         )]
     else:
-        assert confirmed == [scene.ReleasedFootprintEvidence("placed:apple", None)]
+        assert confirmed == [scene.ReleasedFootprintEvidence(
+            "placed:apple", None, 10.0, module.registry.revision,
+        )]
 
 
 def test_partial_empty_coverage_keeps_release_proxy():
@@ -97,6 +99,32 @@ def test_partial_empty_coverage_keeps_release_proxy():
     ])
 
     assert result == []
+
+
+def test_covered_release_proof_does_not_consume_registry_without_native_commit():
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    instance, = module.registry.replace_labels(
+        None, [("cup", (0., 0., .03), 8., SimpleNamespace())],
+    )
+    module.registry.record_release(instance.object_id, (0., 0., .03), (.06, .06, .06), 9.)
+    module._latest_scene_snapshot = (SimpleNamespace(ts=10.), None, None)
+    module._support_patch_residuals = Mock(return_value=np.zeros(49))
+    pose = np.eye(4)
+    pose[2, 3] = .03
+
+    proxies = [
+        (f"placed:{instance.object_id}", rigid_matrix(pose), (.06, .06, .06), 9.),
+    ]
+    evidence = module.corroborate_released_footprints(proxies)
+
+    assert module.released_footprint_evidence_current(evidence)
+    assert instance.object_id in module.registry._released
+    module.registry.clear_observed()
+    assert not module.released_footprint_evidence_current(evidence)
+    assert instance.object_id in module.registry._released
+    confirmed = module.corroborate_released_footprints(proxies)
+    module.confirm_reconciled_footprints(confirmed)
+    assert instance.object_id not in module.registry._released
 
 
 def test_catalog_change_during_footprint_check_retires_camera_evidence():
@@ -158,15 +186,47 @@ def test_pickup_retry_restores_prompted_confidence_on_failure(monkeypatch):
     assert prompted.conf == .6
 
 
+@pytest.mark.parametrize("label", ["cup", "banana", "box"])
+def test_focused_detection_retries_an_empty_result_at_lower_confidence(label):
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    detector = Mock(conf=.6)
+    frame = object()
+    seen = []
+    found = [SimpleNamespace(name=label, confidence=.32)]
+
+    def infer(image):
+        assert image is frame
+        seen.append(detector.conf)
+        return [] if detector.conf > .25 else found
+
+    detector.predict_image.side_effect = infer
+    assert module._detect_focused_label(detector, frame, label) is found
+    assert seen == [.45, .25]
+    assert detector.conf == .6
+    detector.set_prompts.assert_called_once_with(text=[label])
+
+
+def test_focused_detection_does_not_repeat_an_already_low_threshold():
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    detector = Mock(conf=.2)
+    detector.predict_image.return_value = []
+    assert module._detect_focused_label(detector, object(), "cup") == []
+    detector.predict_image.assert_called_once()
+    assert detector.conf == .2
+
+
 @pytest.mark.parametrize("confidence,valid_shell,expected", [
-    (.47, False, False), (.47, True, True), (.55, False, True),
+    (.47, False, True), (.47, True, True), (.55, False, True),
 ])
 @pytest.mark.parametrize("label", ["apple", "round rigid object", "block"])
-def test_weak_redetection_requires_a_depth_shell(monkeypatch, confidence, valid_shell, expected, label):
+def test_weak_redetection_accepts_objects_without_a_round_shell(monkeypatch, confidence, valid_shell, expected, label):
     class Detections:
         def __init__(self, image, detections):
             self.image = image
             self.detections = detections
+
+        def __len__(self):
+            return len(self.detections)
 
         def __iter__(self):
             return iter(self.detections)
@@ -184,6 +244,9 @@ def test_weak_redetection_requires_a_depth_shell(monkeypatch, confidence, valid_
     color = SimpleNamespace(ts=time.time(), to_opencv=lambda: np.zeros((10, 10, 3), dtype=np.uint8))
     depth = SimpleNamespace(data=np.ones((10, 10)))
     raw = Detection(np.ones((10, 10)), name=label)
+    neighbor_mask = np.zeros((10, 10))
+    neighbor_mask[5, 5] = 1
+    neighbor = Detection(neighbor_mask, name="neighbor", bbox=(4, 4, 6, 6))
     points = np.column_stack((np.linspace(.20, .25, 30), np.zeros(30), np.full(30, .04)))
     cloud = PointCloud2.from_numpy(points, "world", timestamp=color.ts)
     lifted = SimpleNamespace(
@@ -198,11 +261,16 @@ def test_weak_redetection_requires_a_depth_shell(monkeypatch, confidence, valid_
     monkeypatch.delenv("OPENYAM_SCAN_EVIDENCE_DIR", raising=False)
 
     candidates = module._lift_scan_candidates(
-        Detections(color, [raw]), color, depth, None, Transform(),
+        Detections(color, [raw, neighbor]), color, depth, None, Transform(),
         prompt_free=True, verify_weak_detection=True,
     )
 
     assert bool(candidates) is expected
+    if expected and not valid_shell:
+        # A non-round detection still owns its rays on the current frame.
+        assert candidates[0][3].mask is not None
+        assert candidates[0][3].mask.sum() == 99
+        assert not candidates[0][3].mask[5, 5]
 
 
 @pytest.mark.parametrize("mode", ["warm", "broad_failed", "focused_failed", "foreground", "shutdown"])
@@ -369,6 +437,9 @@ def test_clear_invalidates_a_scan_during_detector_inference(monkeypatch, label):
             self.image = image
             self.detections = detections
 
+        def __len__(self):
+            return len(self.detections)
+
         def __iter__(self):
             return iter(self.detections)
 
@@ -531,7 +602,7 @@ def test_focused_scan_retry_waits_for_a_different_synchronized_pair(monkeypatch)
         assert module._scan.__func__(owner, ["apple"], workbench=True) == []
     owner._scan_frames.assert_called_once_with()
     wait.assert_called_once_with(first_depth.ts, .5)
-    assert [call.args[0] for call in detector.predict_image.call_args_list] == [first, latest]
+    assert [call.args[0] for call in detector.predict_image.call_args_list] == [first, first, latest, latest]
 
 
 def test_pickup_wait_uses_the_first_synchronized_pair_after_motion():
@@ -729,6 +800,92 @@ def test_placement_envelope_covers_camera_and_bench(world_x, visible, expected):
     assert (error is None) if expected is None else expected in error
 
 
+@pytest.mark.parametrize(("points", "missing", "floor_z", "expected"), [
+    ({}, 0, 0., "clear"),
+    ({0: (.16, 0, .20)}, 0, 0., "clear"),
+    ({0: (.16, 0, .20)}, 20, 0., "occluded"),
+    ({0: (0, 0, .035)}, 0, 0., "occupied"),
+    ({}, 20, 0., "unknown"),
+    ({0: (-.03, 0, .0138), 1: (-.08, 0, .059)}, 1, .0073, "clear"),
+    ({0: (-.03, 0, .025), 1: (-.08, 0, .059)}, 1, .0073, "occupied"),
+])
+def test_placement_support_distinguishes_occlusion_from_destination_occupancy(
+    points, missing, floor_z, expected,
+):
+    module = DenseObjectSceneRegistrationModule(
+        support_plane_z_m=0.0, bench_center_m=(0., 0., -.05), bench_size_m=(1., 1., .1),
+    )
+    camera = np.eye(4)
+    camera[2, 3] = -1.
+    module._live_depth_snapshot = Mock(return_value=(
+        SimpleNamespace(ts=12.), SimpleNamespace(to_matrix=lambda: camera),
+        SimpleNamespace(width=100, height=100, K=[100, 0, 50, 0, 100, 50, 0, 0, 1]),
+    ))
+    cloud = np.zeros((49, 3))
+    cloud[:, 2] = floor_z
+    cloud[49 - missing:] = np.nan
+    for index, value in points.items():
+        cloud[index] = value
+    module._support_patch_points = Mock(return_value=cloud)
+    pose = np.eye(4)
+    pose[2, 3] = .04
+
+    evidence = module.placement_support(
+        rigid_matrix(pose), (.08, .08, .08), .015, after_ts=11.,
+    )
+
+    assert evidence.state.value == expected
+    assert evidence.depth_ts == 12.
+    module._live_depth_snapshot.assert_called_once_with(11.)
+
+
+def test_carried_observation_rejects_pair_from_before_attainment():
+    module = DenseObjectSceneRegistrationModule(support_plane_z_m=0.0)
+    observed, = module.registry.replace_labels(
+        None, [("cup", (0., 0., .02), 10., SimpleNamespace())],
+    )
+    module.registry.set_state(observed.object_id, "held")
+    module._scan_frames = Mock(side_effect=RuntimeError("Waiting for synchronized RGB-D frames"))
+    module._scan_detector = Mock()
+
+    assert module.observe_carried_object(
+        observed.object_id, rigid_matrix(np.eye(4)), (.04, .04, .04), after_ts=12.,
+    ) is None
+    module._scan_frames.assert_called_once_with(12.)
+    module._scan_detector.assert_not_called()
+
+
+@pytest.mark.parametrize(("second_height", "expected"), [
+    (.0055, "clear"),
+    (.019, "occupied"),
+    (np.nan, "occupied"),
+])
+def test_initial_shallow_foreground_requires_a_fresh_floor_return(second_height, expected):
+    module = DenseObjectSceneRegistrationModule(
+        support_plane_z_m=0.0, bench_center_m=(0., 0., -.05), bench_size_m=(1., 1., .1),
+    )
+    camera = np.eye(4)
+    camera[2, 3] = -1.
+    optical = SimpleNamespace(to_matrix=lambda: camera)
+    info = SimpleNamespace(width=100, height=100, K=[100, 0, 50, 0, 100, 50, 0, 0, 1])
+    first, second = np.zeros((49, 3)), np.zeros((49, 3))
+    first[:, 2] = second[:, 2] = .0055
+    first[4, 2] = .019
+    second[4, 2] = second_height
+    module._placement_depth_after = Mock(side_effect=[
+        (SimpleNamespace(ts=11.), optical, info), (SimpleNamespace(ts=11.2), optical, info), None,
+    ])
+    module._support_patch_points = Mock(side_effect=[first, second])
+    pose = np.eye(4)
+    pose[2, 3] = .04
+
+    evidence = module.placement_support(rigid_matrix(pose), (.08,) * 3, .015, timeout_s=.5)
+
+    assert evidence.state.value == expected
+    assert evidence.occupied_indices == (() if expected == "clear" else (4,))
+    assert module._placement_depth_after.call_args_list[1].args[0] == 11.
+
+
 @pytest.mark.parametrize(("centers", "capture_ts", "matches_instance", "verified"), [
     ([(.01, -.01, .04)], 12.0, True, True),
     ([(.01, -.01, .04)], 12.0, False, False),
@@ -755,6 +912,10 @@ def test_resting_verification_requires_a_unique_recent_target_observation(
     ])
 
     object_id = observed[0].object_id if matches_instance else "another-instance"
-    assert module.verify_resting_placement(
+    result = module.verify_resting_placement(
         object_id, "object", rigid_matrix(target), (.06, .07, .08), 10.0,
-    ) is verified
+    )
+    if verified:
+        assert result == {"object_id": object_id, "observation_revision": observed[0].revision}
+    else:
+        assert result is None

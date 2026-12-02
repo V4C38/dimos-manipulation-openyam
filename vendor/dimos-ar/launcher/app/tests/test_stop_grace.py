@@ -2,12 +2,96 @@
 
 import asyncio
 import signal
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from app import lifespan
 from armodule import Phase, ProcessManager
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("openyam_live", [False, True])
+async def test_launcher_exit_preserves_only_the_live_openyam_session(openyam_live: bool) -> None:
+    manager = SimpleNamespace(
+        runtime=SimpleNamespace(preserve_openyam_runtime=openyam_live),
+        ensure_check=AsyncMock(), stop_armodule=AsyncMock(),
+    )
+    instance = SimpleNamespace(state=SimpleNamespace(launcher=SimpleNamespace(manager=manager)))
+    async with lifespan(instance):
+        pass
+    assert manager.stop_armodule.await_count == (0 if openyam_live else 1)
+
+
+@pytest.mark.asyncio
+async def test_live_runtime_output_survives_its_launcher_process(tmp_path: Path) -> None:
+    child_script = "import time; time.sleep(.15); print('still available', flush=True)"
+    launcher_script = (
+        "import sys; from pathlib import Path; from process_groups import DetachedRuntimeProcess; "
+        "process = DetachedRuntimeProcess([sys.executable, '-c', sys.argv[1]], "
+        "cwd=Path(sys.argv[2]), env=None); print(process.output, flush=True)"
+    )
+    launcher = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", launcher_script, child_script, str(tmp_path),
+        cwd=Path(__file__).resolve().parents[1], stdout=asyncio.subprocess.PIPE,
+    )
+    output, _ = await asyncio.wait_for(launcher.communicate(), 5)
+    assert launcher.returncode == 0
+    log = Path(output.decode().strip())
+    try:
+        async with asyncio.timeout(5):
+            while "still available" not in log.read_text():
+                await asyncio.sleep(.05)
+    finally:
+        log.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_exit_code", [0, 1])
+async def test_live_openyam_requires_native_reset_before_stopping_owned_runtime(
+    tmp_path: Path, native_exit_code: int,
+) -> None:
+    mgr = ProcessManager(root=tmp_path)
+    runtime = mgr.runtime
+    runtime.backend.process = Mock(pid=42, returncode=None)
+    runtime.backend.supported_reset_shutdown = True
+    runtime.update_status(phase=Phase.RUNNING, blueprint="openyam_intent")
+    mgr.dependencies.update_status(dimos_python="/bin/python")
+    mgr._pids_listening = AsyncMock(return_value=[43])
+    runtime._stop_children_unlocked = AsyncMock(return_value=True)
+    verifier = Mock(returncode=native_exit_code, communicate=AsyncMock(return_value=(b"", b"")))
+
+    assert runtime.preserve_openyam_runtime
+    with patch("armodule.os.getpgid", return_value=42), patch(
+        "armodule.asyncio.create_subprocess_exec", AsyncMock(return_value=verifier),
+    ) as spawn:
+        if native_exit_code:
+            with pytest.raises(RuntimeError, match="Command WebXR Reset"):
+                await runtime.stop_armodule()
+            runtime._stop_children_unlocked.assert_not_awaited()
+            assert mgr.status.phase == Phase.RUNNING
+        else:
+            await runtime.stop_armodule()
+            runtime._stop_children_unlocked.assert_awaited_once()
+        assert spawn.call_args.args[-1] == "--supported-reset-shutdown"
+
+
+@pytest.mark.asyncio
+async def test_live_openyam_stop_never_queries_a_replacement_listener(tmp_path: Path) -> None:
+    mgr = ProcessManager(root=tmp_path)
+    runtime = mgr.runtime
+    runtime.backend.process = Mock(pid=42, returncode=None)
+    runtime.backend.supported_reset_shutdown = True
+    mgr.dependencies.update_status(dimos_python="/bin/python")
+    mgr._pids_listening = AsyncMock(return_value=[43])
+    with patch("armodule.os.getpgid", return_value=99), patch(
+        "armodule.asyncio.create_subprocess_exec", AsyncMock(),
+    ) as spawn, pytest.raises(RuntimeError, match="launcher-owned runtime"):
+        await runtime.stop_armodule()
+    spawn.assert_not_awaited()
 
 
 @pytest.mark.asyncio

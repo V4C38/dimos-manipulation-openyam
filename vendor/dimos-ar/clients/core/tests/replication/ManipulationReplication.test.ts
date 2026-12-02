@@ -521,37 +521,13 @@ it("waits for settings settlement then reacquires for an immediate gripper Execu
   expect(f.native().at(-1)).toMatchObject({ action: "gripper", value: 1 });
 });
 
-it("holds Reset busy through deferred acquisition, clears local intent, and ends without republishing a pose", () => {
+it("sends Reset without acquiring editing authority", () => {
   const f = fixture();
-  f.state.targets = [{ ...pose(.3), domain: "manipulation", group_id: "arm", speed_scale: .5, gripper: 1, revision: 1, phase: "draft", sample_ts: 100, sequence: 1 }];
-  f.state.revision++; f.collaboration.apply({ ...f.state }); f.tick();
   f.core.resetJoints();
-  expect(f.core.snapshot().resetting).toBe(true); expect(f.core.target).toBeNull();
-  const acquisition = f.sent.at(-1); expect(acquisition).toMatchObject({ action: "acquire" });
-  expect(acquisition.position).toBeUndefined();
-  f.core.setGripper(1); f.core.resetJoints(); expect(f.sent.at(-1)).toEqual(acquisition);
-  f.grant(); f.tick();
-  const reset = f.native().at(-1); expect(reset).toMatchObject({ action: "reset_joints" });
-  expect(f.core.target).toBeNull(); expect(f.core.desiredGripper).toBeNull();
-  f.state.targets = []; f.state.revision++; f.collaboration.apply({ ...f.state });
-  f.reply(reset, { status: "completed" });
-  expect(f.sent.at(-1)).toMatchObject({ type: "interaction_request", action: "cancel" });
-  expect(f.sent.filter(c => c.action === "release")).toEqual([]);
-  f.state.authority = null; f.state.revision++; f.collaboration.apply({ ...f.state }); f.tick();
-  expect(f.core.target).toBeNull(); expect(f.core.snapshot().resetting).toBe(false);
-  f.core.resetJoints(); expect(f.core.snapshot().resetting).toBe(true);
-});
-
-it.each(["epoch", "owner", "episode"])("ignores Reset completion after its %s changes", reason => {
-  const f = fixture(); f.core.resetJoints(); f.grant(); f.tick();
-  const reset = f.native().at(-1);
-  if (reason === "epoch") f.collaboration.apply({ ...f.state, epoch: "new", revision: 0, authority: null });
-  if (reason === "owner") f.collaboration.apply({ ...f.state, revision: f.state.revision + 1,
-    authority: { ...f.state.authority!, client_id: "other", lease_id: "other" } });
-  if (reason === "episode") f.core.discard("superseded");
-  const before = f.sent.length;
-  f.reply(reset, { status: "completed" });
-  expect(f.sent).toHaveLength(before); expect(f.core.target).toBeNull();
+  expect(f.core.snapshot().resetting).toBe(true);
+  expect(f.core.target).toBeNull();
+  expect(f.native().at(-1)).toMatchObject({ action: "reset_joints" });
+  expect(f.sent.filter(c => c.action === "acquire")).toEqual([]);
 });
 
 it("retires a full plan whose editing lease expired before its result arrived", () => {

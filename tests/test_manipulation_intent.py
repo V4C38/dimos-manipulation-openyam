@@ -94,7 +94,7 @@ def test_publication_compensates_reservation_without_reusing_revision():
     assert admit(ledger, target(2)).status == "accepted"
 
 
-def test_uncertain_delivery_keeps_robot_occupied():
+def test_uncertain_delivery_does_not_block_new_task_admission():
     ledger = IntentLedger()
 
     def uncertain(_):
@@ -103,8 +103,9 @@ def test_uncertain_delivery_keeps_robot_occupied():
     first = admit(ledger, publish=uncertain)
     assert ledger.snapshot()[0].uncertain
     other = replace(target(2), object_id="bowl")
-    assert admit(ledger, other).task_id == first.task_id
-    assert admit(ledger, other).status == "busy"
+    second = admit(ledger, other)
+    assert second.status == "accepted"
+    assert second.task_id != first.task_id
 
 
 def test_duplicate_cannot_cross_actor_identity():

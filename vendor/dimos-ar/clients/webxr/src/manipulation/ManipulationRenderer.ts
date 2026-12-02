@@ -232,7 +232,7 @@ export class ManipulationRenderer {
       this.controlsView.baseLabel.setFeedback(robotTitle,"No feedback",intent.resetBlocker ?? `Movement speed ${Math.round(input.speedScale * 100)}%`,0xff9f0a);
       return;
     }
-    this.object.visible = !!origin && (!!state?.available || this.modelRenderer.model !== null);
+    this.object.visible = intent.canReset || (!!origin && (!!state?.available || this.modelRenderer.model !== null));
     if (!state?.available || !state.model || !origin) {
       this.framePresenter.reset();
       this.previewRequested = false;

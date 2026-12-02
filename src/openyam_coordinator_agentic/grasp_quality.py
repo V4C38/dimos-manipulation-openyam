@@ -6,7 +6,7 @@ from itertools import product
 from typing import Any
 
 import numpy as np
-from pydantic import AliasChoices, Field
+from pydantic import Field
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
@@ -53,10 +53,7 @@ class GraspQualityConfig(BaseConfig):
     max_candidates: int = Field(default=100, gt=0)
     tracking_error_samples: tuple[
         tuple[tuple[float, float, float], tuple[float, float, float]], ...
-    ] = Field(
-        default=(), max_length=5,
-        validation_alias=AliasChoices("tracking_error_samples", "apple_tracking_samples"),
-    )
+    ] = Field(default=(), max_length=5)
 
 
 def pose_matrix(candidate: GraspCandidate | Pose) -> np.ndarray:
@@ -235,7 +232,14 @@ def fit_round_shell(
     shell_error = float(np.quantile(np.abs(fit.fun), 0.9))
     if not fit.success or shell_error > 0.006:
         return None
-    return center, np.r_[fit.x, height], shell_error, center[:2] - np.median(points[:, :2], axis=0)
+    radii = np.r_[fit.x, height]
+    low, high = np.quantile(points, [0.05, 0.95], axis=0)
+    observed_top = np.quantile(points[:, 2], 0.98)
+    # A narrow patch can fit a shell even on a straight wall. Require enough
+    # horizontal coverage and evidence for the modeled crown before using it.
+    if np.any((high - low)[:2] < 0.7 * radii[:2]) or abs(observed_top - center[2] - height) > 0.008:
+        return None
+    return center, radii, shell_error, center[:2] - np.median(points[:, :2], axis=0)
 
 
 def level_closing_axis(axes: np.ndarray) -> np.ndarray | None:
@@ -516,6 +520,7 @@ class GraspQualityFilter:
         approach_distance: float,
         failed_grasps: list[np.ndarray] | None = None,
         fitted_shell: RoundShell | None = None,
+        mixed_axes_only: bool = False,
     ) -> tuple[GraspCandidateArray, dict[str, Any]]:
         """Find a few fitted round-shell contacts before requesting sampled proposals."""
         header = Header(float(cloud.ts), cloud.frame_id)
@@ -571,7 +576,12 @@ class GraspQualityFilter:
                     (0.038, 0.044), (-27, 27), (-12, 12), (-50, -35, 35, 50)
                 )
             )
-            for bite, axes_order, tilts, turns in (*upright, *wider_search, *mixed_axes):
+            # The long pad face can reach an off-centre chord when points
+            # around the crown block approaches through the fitted centre.
+            lateral = (0.040, "ZY", (-25, 25), (-90, 90))
+            search = mixed_axes if mixed_axes_only else (*upright, *wider_search, lateral)
+            for family in search:
+                bite, axes_order, tilts, turns = family
                 options = []
                 for turn, tilt in product(turns, tilts):
                     angles = (yaw + turn, *tilt) if isinstance(tilt, tuple) else (yaw + turn, tilt)
@@ -580,13 +590,17 @@ class GraspQualityFilter:
                     tcp = np.eye(4)
                     tcp[:3, :3] = axes
                     nominal = center + axes[:, 2] * bite
-                    shifts = offsets if bite == 0.038 else [centered]
-                    if axes_order in ("ZY", "ZYX") or tilt == 5:
-                        across = axes[:2, 0] / np.linalg.norm(axes[:2, 0])
-                        shifts = [*shifts, *(shift * across for shift in (-0.004, 0.004, -0.008, 0.008))]
-                    for offset in shifts:
-                        tcp[:3, 3] = nominal
-                        tcp[:2, 3] += offset
+                    if family is lateral:
+                        offset = 0.5 * min(radii[:2]) * axes[:, 0]
+                        positions = [nominal - offset, nominal + offset]
+                    else:
+                        shifts = offsets if bite == 0.038 else [centered]
+                        if axes_order in ("ZY", "ZYX") or tilt == 5:
+                            across = axes[:2, 0] / np.linalg.norm(axes[:2, 0])
+                            shifts = [*shifts, *(d * across for d in (-.004, .004, -.008, .008))]
+                        positions = [nominal + np.array([*shift, 0.0]) for shift in shifts]
+                    for point in positions:
+                        tcp[:3, 3] = point
                         contact = self.fitted_shell_contact(tcp, fit, approach_distance)
                         if contact is None:
                             continue

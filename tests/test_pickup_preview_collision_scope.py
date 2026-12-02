@@ -1,5 +1,7 @@
 """Pickup preview contact scope stays bound to the selected source."""
 
+from collections import OrderedDict
+from dataclasses import replace
 import pickle
 import time
 from types import SimpleNamespace
@@ -17,8 +19,9 @@ from dimos.msgs.trajectory_msgs.TrajectoryPoint import TrajectoryPoint
 from openyam_coordinator_agentic import placement_preview
 
 
-@pytest.mark.parametrize("at_contact", [False, True])
-@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize(("at_contact", "duplicate"), [
+    (False, False), (False, True), (True, False), (True, True),
+])
 def test_preview_only_allows_selected_fingers_on_selected_source_during_pickup(
     monkeypatch, at_contact, duplicate,
 ):
@@ -99,3 +102,29 @@ def test_preview_only_allows_selected_fingers_on_selected_source_during_pickup(
         }
         assert payload is None
     assert adapter.scene_snapshot() == original
+
+    if not at_contact:
+        cache = OrderedDict()
+        preview = placement_preview.preview_placement_path
+        native.reset_mock()
+        preview(adapter, "arm", [path], pickup_cache=cache, rest=adapter.feedback)
+        assert native.call_count == 8
+        native.reset_mock()
+        target = PoseStamped(frame_id="world", position=[.01, 0, .06])
+        other_bearing = replace(path, place=target)
+        preview(adapter, "arm", [other_bearing], pickup_cache=cache, rest=adapter.feedback)
+        assert [call.args[0] for call in native.call_args_list] == [
+            "plan_to_poses", "plan_absolute_cartesian", "plan_absolute_cartesian",
+            "check_configuration", "plan_to_joints",
+        ]
+        assert native.call_args_list[1].args[2] is target
+
+        native.reset_mock()
+        adapter.feedback = JointState(ts=time.time(), name=["joint"], position=[.001])
+        preview(adapter, "arm", [path], pickup_cache=cache, rest=adapter.feedback)
+        assert native.call_count == 8
+
+        native.reset_mock()
+        original = pickle.dumps(([*obstacles, obstacle("added")], None), protocol=5)
+        preview(adapter, "arm", [path], pickup_cache=cache, rest=adapter.feedback)
+        assert native.call_count == 8

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import Enum
 import math
 import threading
 import time
@@ -42,6 +43,12 @@ class TaskContext:
 trajectory_task_context: ContextVar[TaskContext | None] = ContextVar("trajectory_task_context", default=None)
 
 
+class TaskTermination(Enum):
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+    DISCONNECTED = "disconnected"
+
+
 class TaskFence:
     """Final synchronous command boundary. Never hold this lock during waits."""
 
@@ -52,8 +59,14 @@ class TaskFence:
 
     def reserve(self, context: TaskContext) -> None:
         with self.lock:
-            if context.identity in self.retired or context.deadline <= time.monotonic():
+            now = time.monotonic()
+            if context.identity in self.retired or context.deadline <= now:
                 raise ValueError("task retired")
+            if self.current is not None and self.current.deadline <= now:
+                self.retired.add(self.current.identity)
+                self.current = None
+                if context.identity in self.retired:
+                    raise ValueError("task retired")
             if self.current is not None and self.current.identity != context.identity:
                 raise ValueError("task busy")
             self.current = context

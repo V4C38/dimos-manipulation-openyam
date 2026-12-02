@@ -18,11 +18,11 @@ def lifecycle(message: str) -> None:
     print(f"Arm supervisor {datetime.now(UTC).isoformat()} pid={os.getpid()} {message}", flush=True)
 
 
-async def prepare_shutdown() -> None:
+async def prepare_shutdown(*, supported_reset_only: bool = False) -> bool:
     """Use compact v2 control facts; parking requires no visual model assets."""
     bulk_task: asyncio.Task[None] | None = None
     try:
-        async with asyncio.timeout(60):
+        async with asyncio.timeout(6 if supported_reset_only else 60):
             async with connect("ws://127.0.0.1:8787", max_size=64 * 1024) as ws:
                 await ws.send(
                     json.dumps({"type": "hello_request", "protocol_version": 2, "ts_client": time.time()})
@@ -68,19 +68,27 @@ async def prepare_shutdown() -> None:
                         if hello and state and arm and not sent:
                             if arm.get("stopped"):
                                 lifecycle("parking skipped: E-stop active")
-                                return
+                                return False
+                            if supported_reset_only and arm.get("supported_reset_shutdown") is not True:
+                                if arm.get("available") is not True:
+                                    continue
+                                lifecycle("shutdown not confirmed: expected the OpenYAM recovery runtime")
+                                return False
                             if (
                                 state.get("mode") != "manual"
                                 or state.get("authority") is not None
                                 or state.get("motion_busy")
                             ):
                                 lifecycle("parking skipped: motion or controls active")
-                                return
+                                return False
                             groups = arm.get("groups") or []
                             if not groups:
                                 continue
                             sent = True
-                            lifecycle("parking started (maximum 60 seconds)")
+                            if supported_reset_only:
+                                lifecycle("verifying the supported Reset position")
+                            else:
+                                lifecycle("parking started (maximum 60 seconds)")
                             await ws.send(
                                 json.dumps(
                                     {
@@ -99,7 +107,7 @@ async def prepare_shutdown() -> None:
                                 f"quiescent={message.get('quiescent') is True} "
                                 f"message={message.get('message')!r}"
                             )
-                            return
+                            return message.get("status") == "completed" and message.get("quiescent") is True
     except (OSError, TimeoutError, ValueError, TypeError, KeyError, ConnectionClosed) as exc:
         lifecycle(
             f"parking unconfirmed: {type(exc).__name__}: "
@@ -109,6 +117,7 @@ async def prepare_shutdown() -> None:
         if bulk_task is not None:
             bulk_task.cancel()
             await asyncio.gather(bulk_task, return_exceptions=True)
+    return False
 
 
 async def main(command: list[str]) -> int:
@@ -165,6 +174,8 @@ async def main(command: list[str]) -> int:
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args == ["--supported-reset-shutdown"]:
+        raise SystemExit(0 if asyncio.run(prepare_shutdown(supported_reset_only=True)) else 1)
     if args and args[0] == "--":
         args.pop(0)
     raise SystemExit(asyncio.run(main(args)))

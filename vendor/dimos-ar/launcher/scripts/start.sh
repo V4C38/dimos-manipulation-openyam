@@ -369,7 +369,8 @@ echo ""
 
 # Native dotenv loading uses the current launcher credential file.
 cd "${ROOT}/launcher"
-if [[ "${MANIPULATION}" == "1" && -z "${REPLAY_DB:-}" ]]; then
+if [[ "${MANIPULATION}" == "1" && -z "${REPLAY_DB:-}" ]] &&
+   [[ "${SELECTED_BLUEPRINT}" != "openyam_intent" || -n "${DIMOS_AR_SIMULATION:-}" ]]; then
   exec "${PYTHON}" "${SCRIPT_DIR}/supervise-arm.py" -- "${RUN_CMD[@]}" < /dev/null
 fi
 if [[ "${DIMOS_AR_LAUNCHER_KEEP_AWAKE:-}" == "1" && "$(uname -s)" == Darwin ]]; then

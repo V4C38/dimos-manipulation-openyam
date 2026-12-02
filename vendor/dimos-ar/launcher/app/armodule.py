@@ -40,8 +40,20 @@ from discovery import run_json_probe
 from launcher_events import LauncherEvents
 from owned_operation import OwnedOperation
 from playback import PLAYBACK_SOCKET_ENV, PlaybackAction, PlaybackSession, PlaybackStatus
-from process_groups import ProcessGroups, start_owned_process
+from process_groups import (
+    DetachedRuntimeProcess,
+    ManagedProcess,
+    ProcessGroups,
+    start_owned_process,
+)
 from robot_sources import BLUEPRINT_CLI, blueprint_definition
+from webxr_build_cache import (
+    build_environment,
+    build_fingerprint,
+    cache_path,
+    publish_build,
+    read_build,
+)
 
 ARMODULE_PORT = 8787
 WEBXR_PORT = 5173
@@ -66,6 +78,7 @@ _RE_DIMOS_PYTHON = re.compile(r"^DIMOS_PYTHON=(.+)$")
 _RE_DIMOS_VERSION = re.compile(r"^DIMOS_VERSION=(.+)$")
 _RE_DIMOS_REF = re.compile(r"^DIMOS_REF=(.+)$")
 _RE_WEBXR_URL = re.compile(r"\b(Local|Network):\s+(https?://\S+)")
+RuntimeProcess = asyncio.subprocess.Process | DetachedRuntimeProcess
 
 
 def _strip_ansi(text: str) -> str:
@@ -701,13 +714,36 @@ class ProcessManager:
         )
 
     async def _build_webxr(self, env: dict[str, str]) -> None:
+        dist = Path(env["DIMOS_WEBXR_RUN_DIST"])
+        build_env = build_environment(env)
+        cache = cache_path(self.root, build_env)
+        fingerprint = await asyncio.to_thread(build_fingerprint, self.root, build_env)
+        if fingerprint is not None:
+            assets = await asyncio.to_thread(read_build, cache, fingerprint)
+            if assets is not None:
+                current = await asyncio.to_thread(build_fingerprint, self.root, build_env)
+                if current == fingerprint:
+                    for relative, data in assets.items():
+                        destination = dist / relative
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        destination.write_bytes(data)
+                    self._append_log("Reusing verified WebXR production assets")
+                    return
+                fingerprint = current
         self._append_log("Building optimized WebXR client…")
         await self._run_webxr_command(
-            ["npm", "run", "build", "--", "--outDir", env["DIMOS_WEBXR_RUN_DIST"]],
+            ["npm", "run", "build", "--", "--outDir", str(dist), "--emptyOutDir"],
             "WebXR build",
             "WebXR production build failed; see launcher logs",
-            env=env,
+            env=build_env,
         )
+        if fingerprint is not None and fingerprint == await asyncio.to_thread(
+            build_fingerprint, self.root, build_env,
+        ):
+            try:
+                await asyncio.to_thread(publish_build, cache, dist, fingerprint)
+            except OSError:
+                self._append_log("Could not save WebXR assets for reuse")
 
     async def _run_webxr_command(
         self,
@@ -746,10 +782,27 @@ class ProcessManager:
 
     async def _drain_output(
         self,
-        proc: asyncio.subprocess.Process,
+        proc: RuntimeProcess,
         on_line: Callable[[str], Awaitable[None]] | None = None,
     ) -> int:
-        assert proc.stdout is not None
+        if isinstance(proc, DetachedRuntimeProcess):
+            with proc.output.open("rb") as stream:
+                async def read() -> bytes:
+                    while True:
+                        chunk = stream.read(4096)
+                        if chunk or proc.returncode is not None:
+                            return chunk
+                        await asyncio.sleep(0.05)
+
+                return await self._drain_lines(proc, read, on_line)
+        stream_reader = proc.stdout
+        assert stream_reader is not None
+        return await self._drain_lines(proc, lambda: stream_reader.read(4096), on_line)
+
+    async def _drain_lines(
+        self, proc: ManagedProcess, read: Callable[[], Awaitable[bytes]],
+        on_line: Callable[[str], Awaitable[None]] | None,
+    ) -> int:
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         pending = ""
         started = last_output = time.monotonic()
@@ -773,7 +826,7 @@ class ProcessManager:
                 elif now >= exit_drain_deadline:
                     break
             try:
-                raw = await asyncio.wait_for(proc.stdout.read(4096), timeout=0.1)
+                raw = await asyncio.wait_for(read(), timeout=0.1)
             except TimeoutError:
                 # A surviving child may retain the pipe after its leader exits.
                 if proc.returncode is not None:
@@ -884,15 +937,16 @@ class ProcessManager:
 
 @dataclass
 class ProcessSession:
-    process: asyncio.subprocess.Process | None = None
+    process: RuntimeProcess | None = None
     reader: asyncio.Task[None] | None = None
     config_path: Path | None = None
     playback: PlaybackSession | None = None
     webxr_dist: tempfile.TemporaryDirectory[str] | None = None
-    paired_backend: asyncio.subprocess.Process | None = None
+    paired_backend: RuntimeProcess | None = None
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     listener_ready: bool = False
     manipulation_ready: bool = False
+    supported_reset_shutdown: bool = False
     startup_error: str | None = None
 
 
@@ -995,6 +1049,40 @@ class RuntimeProcesses:
     def manipulation_required(self) -> bool:
         blueprint = self.host.status.blueprint
         return bool(blueprint and blueprint_definition(blueprint).manipulation)
+
+    @property
+    def preserve_openyam_runtime(self) -> bool:
+        process = self.backend.process
+        return self.backend.supported_reset_shutdown and process is not None and process.returncode is None
+
+    async def _confirm_supported_reset_shutdown(self) -> None:
+        if not self.preserve_openyam_runtime:
+            return
+        python = self.host.status.dimos_python
+        if python is None:
+            raise RuntimeError("Cannot verify supported Reset without the runtime Python")
+        # A listener outside the spawned native process group cannot authorize its shutdown.
+        process = self.backend.process
+        assert process is not None
+        listeners = await self.host._pids_listening(ARMODULE_PORT)
+        if not listeners or not all(self._owns_listener(process.pid, pid) for pid in listeners):
+            raise RuntimeError("Cannot verify Reset for this launcher-owned runtime")
+        verifier = await asyncio.create_subprocess_exec(
+            python, str(scripts_dir(self.host.root) / "supervise-arm.py"), "--supported-reset-shutdown",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        output, _ = await verifier.communicate()
+        for line in output.decode(errors="replace").splitlines():
+            self.host._append_log(line)
+        if verifier.returncode != 0:
+            raise RuntimeError("Command WebXR Reset and verify open jaws before launcher Stop")
+
+    @staticmethod
+    def _owns_listener(group: int, pid: int) -> bool:
+        try:
+            return os.getpgid(pid) == group
+        except ProcessLookupError:
+            return False
 
     def _parse_armodule_line(self, line: str) -> None:
         plain = _strip_ansi(line)
@@ -1106,11 +1194,11 @@ class RuntimeProcesses:
         ]
         self.host._append_log(f"$ {' '.join(argv)}")
 
-        def record(proc: asyncio.subprocess.Process) -> None:
+        def record(proc: RuntimeProcess) -> None:
             self.webxr.process = proc
 
         try:
-            proc = await _spawn_owned(argv, cwd=self.host._webxr_dir(), env=env, record=record)
+            proc = await self._spawn_runtime(argv, self.host._webxr_dir(), env, record)
         except asyncio.CancelledError:
             await self._stop_one(self.webxr.process, "WebXR")
             self.webxr.process = None
@@ -1207,7 +1295,9 @@ class RuntimeProcesses:
             if simulation:
                 env["DIMOS_AR_SIMULATION"] = "1"
             config, warning = _usable_localization(armodule_config or {}, env)
-            self.backend = ProcessSession()
+            self.backend = ProcessSession(
+                supported_reset_shutdown=blueprint == "openyam_intent" and not simulation and not replay,
+            )
             self.backend.config_path = write_runtime_config(
                 config,
                 use_go2_localization=(
@@ -1298,7 +1388,9 @@ class RuntimeProcesses:
             self.pending_webxr_start = asyncio.current_task()
             self.update_status(webxr_phase="starting", webxr_error=None)
         webxr_env = dict(env) if env is not None else self._webxr_environment()
-        dist = tempfile.TemporaryDirectory(prefix="dimos-webxr-")
+        dist = tempfile.TemporaryDirectory(
+            prefix="dimos-webxr-", delete=not self.preserve_openyam_runtime,
+        )
         webxr_env["DIMOS_WEBXR_RUN_DIST"] = dist.name
         try:
             prepare_at = time.monotonic()
@@ -1358,6 +1450,8 @@ class RuntimeProcesses:
             self.webxr.webxr_dist = None
         await self._cancel_task(self.webxr.reader)
         self.webxr.reader = None
+        if isinstance(proc, DetachedRuntimeProcess):
+            proc.output.unlink(missing_ok=True)
         self.update_status(
             webxr_phase="stopped",
             webxr_error=None,
@@ -1372,6 +1466,7 @@ class RuntimeProcesses:
 
     async def stop_backend(self) -> None:
         async with self.host._lock:
+            await self._confirm_supported_reset_shutdown()
             await self._stop_backend_unlocked()
             self.update_status(
                 phase=Phase.READY if self.host.status.check_ok else Phase.IDLE,
@@ -1398,11 +1493,13 @@ class RuntimeProcesses:
         self._clear_run_config()
         await self._cancel_task(self.backend.reader)
         self.backend.reader = None
+        if isinstance(proc, DetachedRuntimeProcess):
+            proc.output.unlink(missing_ok=True)
         self._update_connections(())
         return stopped
 
     async def _stop_one(
-        self, proc: asyncio.subprocess.Process | None, label: str,
+        self, proc: RuntimeProcess | None, label: str,
     ) -> bool:
         grace = STOP_GRACE_SECONDS
         if label == "ARModule":
@@ -1446,6 +1543,7 @@ class RuntimeProcesses:
         if self.host.status.phase == Phase.STOPPING and self.host._lock.locked():
             return
         async with self.host._lock:
+            await self._confirm_supported_reset_shutdown()
             self.update_status(phase=Phase.STOPPING)
             await self.host.cancel_dependencies()
             stopped_managed = await self._stop_children_unlocked()
@@ -1468,17 +1566,26 @@ class RuntimeProcesses:
         *,
         env: dict[str, str],
     ) -> None:
-        def record(proc: asyncio.subprocess.Process) -> None:
+        def record(proc: RuntimeProcess) -> None:
             self.backend.process = proc
 
-        proc = await _spawn_owned(argv, cwd=self.host.root, env=env, record=record)
+        proc = await self._spawn_runtime(argv, self.host.root, env, record)
         self.backend.reader = asyncio.create_task(
             self._read_stream(proc, ready=self.backend.ready)
         )
 
+    async def _spawn_runtime(
+        self, argv: list[str], cwd: Path, env: dict[str, str], record: Callable[[RuntimeProcess], None],
+    ) -> RuntimeProcess:
+        if self.backend.supported_reset_shutdown:
+            process = DetachedRuntimeProcess(argv, cwd=cwd, env=env)
+            record(process)
+            return process
+        return await _spawn_owned(argv, cwd=cwd, env=env, record=record)
+
     async def _read_stream(
         self,
-        proc: asyncio.subprocess.Process,
+        proc: RuntimeProcess,
         *,
         ready: asyncio.Event | None = None,
     ) -> None:
@@ -1496,7 +1603,7 @@ class RuntimeProcesses:
         try:
             code = await self.host._drain_output(proc, on_line)
         finally:
-            if proc.returncode is None:
+            if not isinstance(proc, DetachedRuntimeProcess) and proc.returncode is None:
                 await proc.wait()
 
         if self.backend.process is not proc or self.host.status.phase == Phase.STOPPING:
@@ -1506,7 +1613,7 @@ class RuntimeProcesses:
         )
         await self._finalize_exit(error, expected_proc=proc)
 
-    async def _read_webxr_stream(self, proc: asyncio.subprocess.Process) -> None:
+    async def _read_webxr_stream(self, proc: RuntimeProcess) -> None:
         async def on_line(line: str) -> None:
             if self.webxr.process is proc and self.host.status.phase != Phase.STOPPING:
                 self._parse_webxr_line(line)
@@ -1514,7 +1621,7 @@ class RuntimeProcesses:
         try:
             await self.host._drain_output(proc, on_line)
         finally:
-            if proc.returncode is None:
+            if not isinstance(proc, DetachedRuntimeProcess) and proc.returncode is None:
                 await proc.wait()
 
         if self.webxr.process is not proc or self.host.status.phase == Phase.STOPPING:
@@ -1528,6 +1635,8 @@ class RuntimeProcesses:
                     self.webxr.webxr_dist.cleanup()
                     self.webxr.webxr_dist = None
                 self.webxr.reader = None
+                if isinstance(proc, DetachedRuntimeProcess):
+                    proc.output.unlink(missing_ok=True)
                 self.host._append_log("WebXR exited; ARModule remains available")
                 self.update_status(
                     webxr_phase="error",
@@ -1540,7 +1649,7 @@ class RuntimeProcesses:
         self,
         error: str | None,
         *,
-        expected_proc: asyncio.subprocess.Process | None = None,
+        expected_proc: RuntimeProcess | None = None,
     ) -> None:
         async with self.host._lock:
             if self.host.status.phase == Phase.STOPPING or (

@@ -357,7 +357,7 @@ def test_spatial_progress_schedules_busy_union_on_event_loop():
         {"tasks": [{"task_id": "task", "outcome": "cancelled", "uncertain": True, "revision": 1}]}
     )
     callbacks.pop()()
-    assert owner.agent_busy
+    assert not owner.agent_busy
     app.ar_publish_spatial_task(
         {"tasks": [{"task_id": "task", "outcome": "done", "uncertain": False, "revision": 2}]}
     )
@@ -519,7 +519,7 @@ def test_stale_destination_cannot_cancel_a_running_pickup():
     assert sent[-1][1]["status"] == "stale"
 
 
-def test_physical_replacement_waits_for_fresh_native_safety_observation():
+def test_physical_replacement_waits_for_previous_task_retirement():
     app, owner, _, admitted, _ = bridge()
     first = SpatialIntentRequest("first", "cup", 1, 0, "map", "odom", owner.epoch, "pickup", "p1")
     latest = replace(first, request_id="latest", attempt_id="p2")
@@ -527,26 +527,22 @@ def test_physical_replacement_waits_for_fresh_native_safety_observation():
     async def simulate():
         app._loop = asyncio.get_running_loop()
         checking = asyncio.Event()
-        app._manipulation_service = SimpleNamespace(
-            has_fresh_safety_observation=False,
-            require_fresh_safety_observation=checking.set,
-        )
 
         def stopped():
             app._spatial_task_owners.clear()
             owner.set_agent_busy(False)
 
-        app._spatial_intent.ar_spatial_stop = lambda *_: app._loop.call_soon_threadsafe(stopped)
+        def stop(*_):
+            app._loop.call_soon_threadsafe(checking.set)
+
+        app._spatial_intent.ar_spatial_stop = stop
         app._spatial_intent.ar_spatial_quiescent = lambda: True
         app._on_spatial_intent_request(first, "a")
         app._on_spatial_intent_request(latest, "a")
         await asyncio.wait_for(checking.wait(), timeout=2)
         assert len(admitted) == 1
-        app._safety.stopped = True
-        app._manipulation_service.has_fresh_safety_observation = True
         assert not app._spatial_replacement_ready("a", advisory=False)
-        assert app._spatial_replacement_ready("a", advisory=True)
-        app._safety.stopped = False
+        stopped()
         await asyncio.wait_for(app._spatial_replacement_workers["a"], timeout=2)
 
     asyncio.run(simulate())

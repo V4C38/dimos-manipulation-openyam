@@ -12,7 +12,9 @@ from dimos.ar.manipulation.operation import (
     NativeAdmission,
     OperationOutcome,
 )
-from dimos.ar.manipulation.task import TaskContext
+from dimos.ar.manipulation.protocol import ManipulationError
+from dimos.ar.manipulation.task import TaskContext, TaskTermination
+from dimos.msgs.sensor_msgs.JointState import JointState
 from test_support.manipulation import command, runtime
 
 
@@ -35,6 +37,79 @@ def test_task_blocks_manual_commands_from_same_actor_between_legs():
     assert value.tasks.current == context
     value.retire_task(context)
     assert command(value, "acquire")["status"] == "acquired"
+
+
+def _execute_task_motion(value, context):
+    value.adapter.scene_snapshot = Mock(return_value=b"unchanged scene")
+    value.adapter.payload = None
+    value.operation.plan = {
+        "plan_id": "p", "group_id": context.group_id,
+        "task_id": context.task_id, "task_generation": context.task_generation,
+        "joint_names": ["joint"], "trajectory": [{"positions": [.2]}],
+        **value.plan_context(),
+    }
+    return value.task_command(context, "execute_retained_plan", {"plan_id": "p"})
+
+
+@pytest.mark.parametrize("position", [.2, 0.0])
+def test_terminal_motion_failure_queues_return_only_away_from_reset(position):
+    value = task_runtime()
+    value._clock = lambda: 10.0
+    value.adapter.module.idle_return_group = "arm"
+    observed = value.adapter.get_state.return_value.groups["arm"]
+    observed.joints = JointState(ts=time.time(), name=["joint"], position=[position], velocity=[0.0])
+    value.zero.target = Mock(return_value=JointState(name=["joint"], position=[0.0]))
+    value.adapter.gripper_measurements = {"arm": (time.time(), 1.0)}
+    context = task_context()
+    value.reserve_task(context)
+    assert _execute_task_motion(value, context)["status"] == "accepted"
+    value.operation.clear()
+
+    value.retire_task(context, TaskTermination.FAILED)
+
+    assert value.tasks.current is None
+    assert value._rest_deadline == (10.0 if position else None)
+    assert not value.session.stopped
+    value.adapter.cancel.assert_not_called()
+    value.adapter.set_estop.assert_not_called()
+
+
+def test_no_effect_failure_restores_the_original_holding_deadline():
+    value = task_runtime()
+    value._clock = lambda: 10.0
+    value.adapter.module.idle_return_group = "arm"
+    value._rest_phase, value._rest_deadline = "holding", 30.0
+    context = task_context()
+    value.reserve_task(context)
+    value.adapter.execute.return_value.status.name = "REJECTED"
+    assert _execute_task_motion(value, context)["status"] == "rejected"
+
+    value.retire_task(context, TaskTermination.FAILED)
+
+    assert value.tasks.current is None
+    assert (value._rest_phase, value._rest_deadline) == ("holding", 30.0)
+    assert not value.session.stopped
+    value.adapter.cancel.assert_not_called()
+
+
+@pytest.mark.parametrize("operator_stop", [False, True])
+def test_interrupted_task_recovery_respects_a_confirmed_operator_stop(operator_stop):
+    value = task_runtime()
+    value._clock = lambda: 10.0
+    value.adapter.module.idle_return_group = "arm"
+    context = task_context()
+    value.reserve_task(context)
+    assert _execute_task_motion(value, context)["status"] == "accepted"
+    if operator_stop:
+        value.cancel(context.actor_session)
+
+    value.retire_task(context, TaskTermination.INTERRUPTED)
+
+    assert value.tasks.current is None
+    assert value._rest_deadline == (40.0 if operator_stop else 10.0)
+    assert not value.session.stopped
+    value.adapter.cancel.assert_called_once()
+    value.adapter.set_estop.assert_not_called()
 
 
 def test_task_context_refresh_uses_authoritative_heartbeat_deadline():
@@ -181,7 +256,7 @@ def test_native_slot_stays_occupied_when_task_stopped_before_rpc_returns():
     value.emergency_stop()
     assert value.tasks.current is None
     assert value._pending_native == pending
-    value.adapter.module._control_coordinator.task_retire.assert_called_once_with()
+    value.adapter.module._control_coordinator.task_retire.assert_called_once_with(context, retire_all=True)
 
 
 @pytest.mark.parametrize("trigger", ["retire", "lease_expired"])
@@ -314,8 +389,12 @@ def test_release_keeps_strict_scene_and_scopes_finger_contact_to_exact_retreat(m
 
     assert value.adapter._plan.call_args.kwargs["retreat_contact"] == ("placed:apple", contacts)
     monitor.remove_obstacle.assert_not_called()
-    with pytest.raises(ValueError, match="contact permit"):
+    # No execution was dispatched: the same scoped contact may be used for
+    # another fully checked route after a planning failure.
+    with pytest.raises(ValueError, match="Obstacle blocks retreat"):
         value.task_command(context, "plan_retreat_after_release", target)
+    assert value.adapter._plan.call_count == 2
+    value.adapter.execute.assert_not_called()
 
 
 @pytest.mark.parametrize("prefer_extended,direct_planned", [(False, False), (True, False), (True, True)])
@@ -465,7 +544,7 @@ def test_priority_reset_retires_task_and_survives_disconnect(monkeypatch):
         assert speed_scale == .5
         assert value.tasks.current is None
         assert actor.startswith("reset:")
-        base.task_retire.assert_called_once_with()
+        base.task_retire.assert_called_once_with(context, retire_all=True)
         value.adapter.cancel.assert_called_once()
         entered.set()
         assert release.wait(2)
@@ -508,11 +587,11 @@ def test_priority_reset_waits_for_inflight_dispatch_before_controlled_stop():
     dispatched = threading.Event()
     retiring = threading.Event()
     events = []
-    value.adapter.module._control_coordinator.task_retire.side_effect = lambda *_: retiring.set()
+    value.adapter.module._control_coordinator.task_retire.side_effect = lambda *_, **_kw: retiring.set()
     value.adapter.cancel.side_effect = lambda: (
         events.append("controlled stop") or SimpleNamespace(status=SimpleNamespace(name="ABORTED"))
     )
-    value.adapter.module.prepare_routine_zero = Mock(return_value={"status": "completed"})
+    value.adapter.module.prepare_commanded_zero = Mock(return_value={"status": "completed"})
 
     def in_flight():
         entered.set()
@@ -542,6 +621,92 @@ def test_priority_reset_waits_for_inflight_dispatch_before_controlled_stop():
     delayed.assert_not_called()
 
 
+def test_last_disconnect_stop_confirms_after_inflight_manual_effect(monkeypatch):
+    import threading
+
+    value = _priority_runtime()
+    value.adapter.module.idle_return_group = "arm"
+    generation = value.session.generation
+    in_flight = threading.Event()
+    stop_started = threading.Event()
+    release = threading.Event()
+    responses = []
+    begin_cancel = value.session.begin_cancel
+
+    def started():
+        stop_started.set()
+        return begin_cancel()
+
+    monkeypatch.setattr(value.session, "begin_cancel", started)
+
+    def manual_effect():
+        in_flight.set()
+        assert release.wait(3)
+
+    dispatch = threading.Thread(target=lambda: value.dispatch_motion(generation, manual_effect))
+    stop = threading.Thread(target=lambda: responses.append(value.cancel(None, preserve_idle=True)))
+    dispatch.start()
+    try:
+        assert in_flight.wait(1)
+        stop.start()
+        assert stop_started.wait(1)
+        value.adapter.cancel.assert_not_called()
+        assert value._rest_deadline is None
+    finally:
+        release.set()
+        dispatch.join(3)
+        stop.join(3)
+    assert responses[0]["status"] == "aborted"
+    assert value._rest_deadline is not None
+    value.adapter.cancel.assert_called_once()
+
+
+def test_new_emergency_stop_owns_native_hold_after_inflight_resume(monkeypatch):
+    import threading
+
+    value = _priority_runtime()
+    value.session.stopped = True
+    in_flight = threading.Event()
+    stop_started = threading.Event()
+    release = threading.Event()
+    responses = []
+    hardware_writes = []
+    latch_stop = value.session.latch_stop
+
+    def started(**kwargs):
+        latch_stop(**kwargs)
+        stop_started.set()
+
+    monkeypatch.setattr(value.session, "latch_stop", started)
+
+    def set_estop(stopped):
+        if not stopped:
+            in_flight.set()
+            assert release.wait(3)
+        hardware_writes.append(stopped)
+        return True
+
+    value.adapter.set_estop.side_effect = set_estop
+    resume = threading.Thread(target=lambda: responses.append(value.dispatch(
+        "a", {"action": "resume", "group_id": "arm"},
+    )))
+    stop = threading.Thread(target=value.emergency_stop)
+    resume.start()
+    try:
+        assert in_flight.wait(1)
+        stop.start()
+        assert stop_started.wait(1)
+        assert value.session.stopped
+        assert not hardware_writes
+    finally:
+        release.set()
+        resume.join(3)
+        stop.join(3)
+    assert hardware_writes[0] is False and all(hardware_writes[1:])
+    assert value.session.stopped and value.session.stop_confirmed
+    assert responses[0]["code"] == "retired"
+
+
 def test_priority_reset_fences_jaw_command_after_admission_before_native_dispatch():
     import threading
 
@@ -561,7 +726,7 @@ def test_priority_reset_fences_jaw_command_after_admission_before_native_dispatc
         assert recovering.wait(1)
         return group
 
-    value.adapter.module.prepare_routine_zero = prepare
+    value.adapter.module.prepare_commanded_zero = prepare
     value.adapter.module._resolve_gripper_group = resolve_group
     value.adapter.module._group_gripper_task = Mock(return_value="gripper")
     try:
@@ -595,11 +760,13 @@ def test_prepared_release_rejects_jaw_dispatch_after_evidence_changes(monkeypatc
     )
     obstacle = Obstacle("placed:held", ObstacleType.BOX, PoseStamped(),
                         dimensions=(.06, .06, .06))
-    value.task_command(context, "prepare_payload_release", {"obstacle": obstacle})
+    value.task_command(context, "prepare_payload_release", {
+        "obstacle": obstacle,
+    })
     def resolve_group(group):
         if change == "scene":
             value.adapter.scene_snapshot.return_value = b"changed"
-        else:
+        elif change == "start":
             joints.position = [.3]
         return group
 
@@ -611,6 +778,30 @@ def test_prepared_release_rejects_jaw_dispatch_after_evidence_changes(monkeypatc
     assert result["code"] == f"release_{change}_changed"
     value.adapter.module._control_coordinator.task_gripper.assert_not_called()
     assert value.adapter.payload.object_id == "held"
+
+
+def test_payload_refinement_compares_current_scene_geometry():
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    held = SimpleNamespace(object_id="held", revision=3, xyz=(0., 0., 0.))
+    changed = SimpleNamespace(object_id="held", revision=3, xyz=(.01, 0., 0.))
+    value.adapter.payload = held
+    value.adapter.replace_payload = lambda payload: setattr(value.adapter, "payload", payload)
+    before = b"scene-with-held-geometry"
+    value.adapter.scene_snapshot = Mock(return_value=b"changed-scene")
+
+    rejected = value.task_command(context, "set_payload", {
+        "payload": changed, "expected_scene": before,
+    })
+    assert rejected["code"] == "payload_context_changed"
+    assert value.adapter.payload is held
+
+    value.adapter.scene_snapshot.return_value = before
+    assert value.task_command(context, "set_payload", {
+        "payload": changed, "expected_scene": before,
+    }) == {"status": "completed"}
+    assert value.adapter.payload is changed
 
 
 def test_priority_reset_preserves_release_contact_after_retirement(monkeypatch):
@@ -641,10 +832,16 @@ def test_priority_reset_preserves_release_contact_after_retirement(monkeypatch):
     value.adapter.module._resolve_gripper_group = Mock(return_value="arm")
     value.adapter.module._group_gripper_task = Mock(return_value="gripper")
     command_gripper = value.adapter.module._control_coordinator.task_gripper
-    command_gripper.side_effect = [False, True]
+    dispatched_at = time.time()
+    command_gripper.side_effect = [
+        {"accepted": False, "dispatched_at": dispatched_at},
+        {"accepted": True, "dispatched_at": dispatched_at},
+    ]
     assert value.task_command(context, "set_gripper_position", {"value": 1.0}) == {"status": "rejected"}
     assert value.task_command(context, "confirm_pending_release", {}) == {"status": "absent"}
-    assert value.task_command(context, "set_gripper_position", {"value": 1.0}) == {"status": "completed"}
+    assert value.task_command(context, "set_gripper_position", {"value": 1.0}) == {
+        "status": "completed", "dispatched_at": dispatched_at,
+    }
 
     def prepare(actor, group, epoch, reset, *, speed_scale):
         recovery = TaskContext("priority-reset", 0, actor, group, "runtime", time.monotonic() + 10)
@@ -659,7 +856,7 @@ def test_priority_reset_preserves_release_contact_after_retirement(monkeypatch):
             value.retire_task(recovery)
         return {"status": "completed"}
 
-    value.adapter.module.prepare_routine_zero = prepare
+    value.adapter.module.prepare_commanded_zero = prepare
     accepted = command(value, "reset_joints")
     worker = value._return_thread
     worker.join(2)
@@ -694,21 +891,37 @@ def test_repeated_priority_reset_retries_unchanged_evidence():
     assert value.adapter.module.prepare_commanded_zero.call_count == 2
 
 
-@pytest.mark.parametrize("stop", ["operator", "disconnect", "unconfirmed", "protection", "cooling"])
-def test_blocked_return_allows_manual_recovery_only_after_confirmed_operator_stop(monkeypatch, stop):
+@pytest.mark.parametrize(
+    "stop", ["operator", "disconnect", "unconfirmed", "protection", "protection_at_stop", "cooling"],
+)
+@pytest.mark.parametrize("phase", ["withdraw", "return"])
+def test_blocked_return_allows_manual_recovery_only_after_confirmed_operator_stop(
+    monkeypatch, stop, phase,
+):
     value = _priority_runtime()
-    value.adapter.module.prepare_commanded_zero = (
-        lambda actor, group, epoch, reset, *, speed_scale: reset()
-    )
-    monkeypatch.setattr(value.zero, "run", Mock(side_effect=ValueError("Path collision")))
+    if phase == "withdraw":
+        value.adapter.module.prepare_commanded_zero = Mock(
+            side_effect=ManipulationError("release_exit_blocked", "Withdrawal path collision"),
+        )
+    else:
+        value.adapter.module.prepare_commanded_zero = (
+            lambda actor, group, epoch, reset, *, speed_scale: reset()
+        )
+        monkeypatch.setattr(value.zero, "run", Mock(side_effect=ValueError("Home path collision")))
     first = command(value, "reset_joints")
     worker = value._return_thread
-    worker.join(2)
+    if worker is not None:
+        worker.join(2)
     assert value.snapshot()["reset_operation"]["stage"] == "blocked"
     if stop == "unconfirmed":
         value.adapter.cancel.return_value.status.name = "UNCERTAIN"
     if stop == "protection":
         value.adapter.protection = {"state": "paused", "reason": "Motor temperature"}
+    if stop == "protection_at_stop":
+        def stop_with_protection():
+            value.adapter.protection = {"state": "paused", "reason": "Motor temperature"}
+            return value.adapter.cancel.return_value
+        value.adapter.cancel.side_effect = stop_with_protection
     if stop == "cooling":
         value._cooling = True
 
@@ -717,18 +930,38 @@ def test_blocked_return_allows_manual_recovery_only_after_confirmed_operator_sto
     else:
         command(value, "cancel")
 
-    assert value.session.stopped
     if stop != "operator":
+        assert value.session.stopped
         assert value.snapshot()["reset_operation"]["id"] == first["operation_id"]
         return
+    assert not value.session.stopped
     assert "reset_operation" not in value.snapshot()
-    with pytest.raises(ValueError, match="stopped"):
-        command(value, "acquire")
-    assert command(value, "resume")["status"] == "resumed"
     assert command(value, "acquire")["status"] == "acquired"
 
 
-def test_operator_stop_of_inflight_reset_keeps_pending_operation(monkeypatch):
+@pytest.mark.parametrize("blocker", ["gripper_open_failed", "payload", "jaw_feedback"])
+def test_confirmed_stop_retires_blocked_reset_even_if_release_unconfirmed(blocker):
+    value = _priority_runtime()
+    code = blocker if blocker == "gripper_open_failed" else "release_exit_blocked"
+    value.adapter.module.prepare_commanded_zero = Mock(
+        side_effect=ManipulationError(code, "Recovery blocked"),
+    )
+    first = command(value, "reset_joints")
+    worker = value._return_thread
+    if worker is not None:
+        worker.join(2)
+    if blocker == "payload":
+        value.adapter.payload = object()
+    elif blocker == "jaw_feedback":
+        value.fresh_gripper.return_value = None
+        value.fresh_gripper.side_effect = None
+
+    assert command(value, "cancel")["status"] == "aborted"
+    assert not value.session.stopped
+    assert "reset_operation" not in value.snapshot()
+
+
+def test_operator_stop_retires_inflight_reset_without_resume(monkeypatch):
     import threading
 
     value = _priority_runtime()
@@ -752,17 +985,16 @@ def test_operator_stop_of_inflight_reset_keeps_pending_operation(monkeypatch):
     finally:
         stopped.set()
         worker.join(2)
-    assert value.session.stopped
-    assert value.snapshot()["reset_operation"] == {
-        "id": first["operation_id"], "stage": "blocked", "group_id": "arm",
-        "reason": "Reset waiting for explicit Resume",
-    }
+    assert not value.session.stopped
+    assert "reset_operation" not in value.snapshot()
+    assert value._rest_deadline == pytest.approx(value._clock() + 30.0, abs=.2)
+    assert command(value, "acquire")["status"] == "acquired"
 
 
 def test_priority_reset_waits_for_explicit_resume_and_reuses_operation():
     value = _priority_runtime()
     value.session.latch_stop(confirmed=True)
-    value.adapter.module.prepare_routine_zero = Mock(return_value={"status": "completed"})
+    value.adapter.module.prepare_commanded_zero = Mock(return_value={"status": "completed"})
     first = command(value, "reset_joints")
     value._return_thread.join(2)
     blocked = command(value, "reset_joints")
@@ -770,7 +1002,7 @@ def test_priority_reset_waits_for_explicit_resume_and_reuses_operation():
     assert blocked["reset_operation"]["stage"] == "blocked"
     assert blocked["code"] == "stopped"
     value.advance()
-    value.adapter.module.prepare_routine_zero.assert_not_called()
+    value.adapter.module.prepare_commanded_zero.assert_not_called()
     assert command(value, "resume")["status"] == "resumed"
     value.advance()
     worker = value._return_thread
@@ -778,6 +1010,17 @@ def test_priority_reset_waits_for_explicit_resume_and_reuses_operation():
         worker.join(2)
     assert value.snapshot()["reset_operation"]["id"] == first["operation_id"]
     assert value.snapshot()["reset_operation"]["stage"] == "completed"
+
+
+def test_ordinary_stop_does_not_clear_a_preexisting_estop_or_pending_reset():
+    value = _priority_runtime()
+    value.session.latch_stop(confirmed=True)
+    first = command(value, "reset_joints")
+    value._return_thread.join(2)
+    command(value, "cancel")
+    assert value.session.stopped
+    assert value.snapshot()["reset_operation"]["id"] == first["operation_id"]
+    value.adapter.set_estop.assert_not_called()
 
 
 @pytest.mark.parametrize("stopped", [False, True])
@@ -811,8 +1054,26 @@ def test_priority_reset_retains_exact_protection_blocker_until_protection_clears
     value._start_priority_reset.assert_called_once_with(request)
 
 
-@pytest.mark.parametrize("moving", [False, True])
-def test_priority_reset_checks_new_stationary_feedback_after_cancel(monkeypatch, moving):
+def test_priority_reset_retries_stationary_wait_when_same_position_has_new_feedback():
+    from dimos.ar.manipulation.runtime import PriorityReset
+
+    value = _priority_runtime()
+    request = PriorityReset("reset", "arm", .5, stage="blocked", code="stale_feedback")
+    value._priority_reset = request
+    joints = value.adapter.get_state().groups["arm"].joints
+    joints.ts = time.time() - .02
+    request.evidence = value._reset_evidence("arm", request.code)
+    value._start_priority_reset = Mock()
+    value._advance_priority_reset()
+    value._start_priority_reset.assert_not_called()
+
+    joints.ts = time.time()
+    value._advance_priority_reset()
+    value._start_priority_reset.assert_called_once_with(request)
+
+
+@pytest.mark.parametrize("mode", ["still", "idle_wrist", "moving", "excursion", "stale", "gaps"])
+def test_priority_reset_checks_new_stationary_feedback_after_cancel(monkeypatch, mode):
     import dimos.ar.manipulation.runtime as native
     from dimos.msgs.sensor_msgs.JointState import JointState
 
@@ -827,10 +1088,17 @@ def test_priority_reset_checks_new_stationary_feedback_after_cancel(monkeypatch,
         tick += delay
 
     def snapshot():
+        sample = round(tick / .02)
+        position = {
+            "moving": .1 * tick,
+            "excursion": (0., .003, -.003)[sample % 3],
+            "idle_wrist": (.008583, .010872)[sample % 2],
+        }.get(mode, .2)
+        ts = wall if mode == "stale" else wall + (int(tick * 5) / 5 if mode == "gaps" else tick)
         return SimpleNamespace(
             groups={"arm": SimpleNamespace(joints=JointState(
-                ts=wall + tick, name=["joint"], position=[0.1 * tick if moving else 0.2],
-                velocity=[0.1 if moving else 0.0],
+                ts=ts, name=["joint"], position=[position],
+                velocity=[(-.18315, .227106)[sample % 2] if mode == "idle_wrist" else 0.],
             ))},
             execution_status=SimpleNamespace(name="ABORTED"),
         )
@@ -839,7 +1107,7 @@ def test_priority_reset_checks_new_stationary_feedback_after_cancel(monkeypatch,
         monotonic=lambda: tick, time=lambda: wall + tick, sleep=advance,
     ))
     value.adapter.get_state = snapshot
-    if moving:
+    if mode in {"moving", "excursion", "stale", "gaps"}:
         with pytest.raises(ValueError, match="stationary feedback"):
             value._wait_for_reset_stop(request, wall)
     else:
@@ -912,3 +1180,253 @@ def test_pickup_scope_applies_to_one_observed_object_and_only_without_attachment
     with pytest.raises(ValueError, match="unladen selected observation"):
         value.task_command(context, "plan_absolute_cartesian", pose, pickup_geometry=source)
     value.adapter._plan.assert_called_once()
+
+
+def test_failed_retreat_plan_does_not_restore_retired_contact():
+    from dimos.ar.manipulation.runtime import ReleasedContact
+    from dimos.manipulation.planning.spec.enums import ObstacleType
+    from dimos.manipulation.planning.spec.models import Obstacle
+    from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
+
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    obstacle = Obstacle("placed:cup", ObstacleType.BOX, PoseStamped(), dimensions=(.06, .06, .06))
+    value._retreat_contact = ReleasedContact(context, obstacle, ("finger",))
+
+    def retired(*_args, **_kwargs):
+        value._retreat_contact = None
+        raise ValueError("retired during planning")
+
+    value.adapter._plan = Mock(side_effect=retired)
+    with pytest.raises(ValueError, match="retired during planning"):
+        value.task_command(context, "plan_retreat_after_release", {
+            "obstacle": obstacle.name, "position": [0, 0, .06], "orientation": [0, 0, 0, 1],
+        })
+    assert value._retreat_contact is None
+    value.adapter.execute.assert_not_called()
+
+
+def test_lost_reservation_reply_expires_at_coordinator_and_allows_new_task(monkeypatch):
+    from dimos.ar.manipulation.task import TaskContext, TaskFence
+
+    tick = [time.monotonic()]
+    monkeypatch.setattr("dimos.ar.manipulation.task.time.monotonic", lambda: tick[0])
+    value = task_runtime()
+    remote = TaskFence()
+    old = TaskContext("old", 0, "client", "arm", "epoch", tick[0] + 30)
+    new = TaskContext("new", 0, "client", "arm", "epoch", tick[0] + 90)
+    def applied_but_lost(context):
+        remote.reserve(context)
+        raise TimeoutError("reply lost")
+    coordinator = value.adapter.module._control_coordinator
+    coordinator.task_reserve.side_effect = applied_but_lost
+    with pytest.raises(TimeoutError, match="reply lost"):
+        value.reserve_task(old)
+    assert value.tasks.current is None
+    assert remote.current.identity == old.identity
+    with pytest.raises(ValueError, match="task busy"):
+        remote.reserve(new)
+    tick[0] += 31
+    remote.reserve(new)
+    assert remote.current.identity == new.identity
+    assert not remote.renew(replace(old, deadline=tick[0] + 30))
+    with pytest.raises(ValueError, match="task retired"):
+        remote.reserve(replace(old, deadline=tick[0] + 30))
+
+
+@pytest.mark.parametrize("stop_mode", ["estop", "priority_reset"])
+def test_stop_fences_reservation_rpc_that_arrives_after_stop(stop_mode):
+    import threading
+
+    from dimos.ar.manipulation.task import TaskFence
+
+    value = _priority_runtime() if stop_mode == "priority_reset" else task_runtime()
+    context = task_context()
+    remote = TaskFence()
+    entered, release = threading.Event(), threading.Event()
+    errors = []
+    coordinator = value.adapter.module._control_coordinator
+    def delayed_reserve(task):
+        entered.set()
+        assert release.wait(2)
+        remote.reserve(task)
+    def retire(task=None, *, retire_all=False):
+        with remote.lock:
+            remote.retire(task)
+            if retire_all and task is not None:
+                remote.retire()
+    coordinator.task_reserve.side_effect = delayed_reserve
+    coordinator.task_retire.side_effect = retire
+    def reserve():
+        try:
+            value.reserve_task(context)
+        except Exception as exc:
+            errors.append(exc)
+    worker = threading.Thread(target=reserve)
+    worker.start()
+    try:
+        assert entered.wait(1)
+        if stop_mode == "priority_reset":
+            value.adapter.module.prepare_commanded_zero = Mock(return_value={"status": "completed"})
+            assert command(value, "reset_joints")["status"] == "accepted"
+            reset_worker = value._return_thread
+            reset_worker.join(timeout=2)
+            assert not reset_worker.is_alive()
+        else:
+            value.emergency_stop()
+        release.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert len(errors) == 1 and "task retired" in str(errors[0])
+        assert remote.current is None
+        assert context.identity in remote.retired
+    finally:
+        release.set()
+        worker.join(timeout=2)
+
+
+def test_coordinator_retires_pending_identity_and_any_current_task_atomically():
+    from dimos.ar.manipulation.task import TaskFence
+    from dimos.ar.manipulation.task_coordinator import TaskOpenYamCoordinator
+
+    coordinator = object.__new__(TaskOpenYamCoordinator)
+    coordinator._task_fence = TaskFence()
+    pending = task_context()
+    existing = replace(pending, task_id="other")
+    coordinator._task_fence.reserve(existing)
+    assert coordinator.task_retire(pending, retire_all=True)
+    assert coordinator._task_fence.current is None
+    assert {pending.identity, existing.identity} <= coordinator._task_fence.retired
+    with pytest.raises(ValueError, match="task retired"):
+        coordinator._task_fence.reserve(pending)
+
+
+def test_failed_reserve_tombstones_delayed_rpc_without_retiring_new_task():
+    import threading
+
+    from dimos.ar.manipulation.task import TaskFence
+
+    value = task_runtime()
+    remote = TaskFence()
+    old = task_context()
+    new = replace(old, task_id="new")
+    release_late, cleanup_done = threading.Event(), threading.Event()
+    late_errors = []
+    coordinator = value.adapter.module._control_coordinator
+    def late_delivery():
+        assert release_late.wait(2)
+        try:
+            remote.reserve(old)
+        except Exception as exc:
+            late_errors.append(exc)
+    late = threading.Thread(target=late_delivery)
+    late.start()
+    def timeout(_context):
+        raise TimeoutError("reserve response timed out")
+    def retire(context):
+        remote.retire(context)
+        cleanup_done.set()
+    coordinator.task_reserve.side_effect = timeout
+    coordinator.task_retire.side_effect = retire
+    try:
+        with pytest.raises(TimeoutError):
+            value.reserve_task(old)
+        assert cleanup_done.wait(1)
+        remote.reserve(new)
+        release_late.set()
+        late.join(2)
+        assert len(late_errors) == 1 and "task retired" in str(late_errors[0])
+        assert remote.current.identity == new.identity
+    finally:
+        release_late.set()
+        late.join(2)
+
+
+def test_estop_asserted_before_retirement_even_if_retirement_fails():
+    value = task_runtime()
+    context = task_context()
+    value.reserve_task(context)
+    order = []
+    value.adapter.set_estop.side_effect = lambda _: (order.append("estop") or True)
+    def fail_retirement(*_args, **_kwargs):
+        order.append("retire")
+        raise TimeoutError("coordinator retirement unavailable")
+    value.adapter.module._control_coordinator.task_retire.side_effect = fail_retirement
+    value.emergency_stop()
+    assert order == ["estop", "retire"]
+    value.adapter.set_estop.assert_called_once_with(True)
+
+
+def test_coordinator_latches_estop_before_waiting_for_task_fence(monkeypatch):
+    import threading
+
+    from dimos.ar.manipulation.following import ARManipulationCoordinator
+    from dimos.ar.manipulation.task import TaskFence
+    from dimos.ar.manipulation.task_coordinator import TaskOpenYamCoordinator
+
+    coordinator = object.__new__(TaskOpenYamCoordinator)
+    coordinator._task_fence = TaskFence()
+    coordinator._task_estop_lock = threading.Lock()
+    coordinator._task_stop_requested = threading.Event()
+    context = task_context()
+    coordinator._task_fence.reserve(context)
+    latched, released, cleared = threading.Event(), threading.Event(), threading.Event()
+    def native_stop(_owner, value):
+        if value:
+            latched.set()
+        else:
+            cleared.set()
+        return True
+    monkeypatch.setattr(ARManipulationCoordinator, "set_estop", native_stop)
+    def hold_fence():
+        with coordinator._task_fence.lock:
+            released.wait(2)
+    holder = threading.Thread(target=hold_fence)
+    stop = threading.Thread(target=lambda: coordinator.set_estop(True))
+    resume = threading.Thread(target=lambda: coordinator.set_estop(False))
+    holder.start()
+    try:
+        # Synchronize with the holder before starting Stop.
+        for _ in range(100):
+            if not coordinator._task_fence.lock.acquire(blocking=False):
+                break
+            coordinator._task_fence.lock.release()
+            time.sleep(.001)
+        else:
+            pytest.fail("task fence was not acquired")
+        stop.start()
+        assert latched.wait(1), "native stop waited for the stalled task fence"
+        resume.start()
+        assert not cleared.wait(.05), "resume overtook task retirement"
+    finally:
+        released.set()
+        holder.join(2)
+        stop.join(2)
+        if resume.ident is not None:
+            resume.join(2)
+    assert cleared.is_set()
+    assert context.identity in coordinator._task_fence.retired
+
+
+def test_coordinator_rejects_task_effects_while_estop_is_pending(monkeypatch):
+    import threading
+
+    from dimos.ar.manipulation.following import ARManipulationCoordinator
+    from dimos.ar.manipulation.task import TaskFence
+    from dimos.ar.manipulation.task_coordinator import TaskOpenYamCoordinator
+
+    coordinator = object.__new__(TaskOpenYamCoordinator)
+    coordinator._task_fence = TaskFence()
+    coordinator._task_estop_lock = threading.Lock()
+    coordinator._task_stop_requested = threading.Event()
+    context = task_context()
+    coordinator._task_fence.reserve(context)
+    coordinator._task_stop_requested.set()
+    invoke = Mock()
+    monkeypatch.setattr(ARManipulationCoordinator, "task_invoke", invoke)
+    result = coordinator.task_trajectory(context, "move", {})
+    assert result.status.name == "START_STATE_UNAVAILABLE"
+    with pytest.raises(ValueError, match="Emergency stop"):
+        coordinator.task_gripper(context, "gripper", .5)
+    invoke.assert_not_called()

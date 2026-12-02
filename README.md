@@ -62,6 +62,8 @@ point cloud stay on the workbench. Release the duplicate and hover it for
 an unmoved box for **Pick Up** and its own **Preview**. Preview plans and animates
 the motion. Pick Up lifts the item 10 cm and holds it there. Place submits the
 staged pose once, releases the item there, and returns the arm to its home pose.
+Place checks the drop site in the planning RGB-D frame and uses that decision
+through transfer, descent, and release at the selected destination.
 A failed task attempts a checked return to home when the arm is able to move and
 the payload state is known. Robot motion requires checked native plans,
 presentation of each final trajectory, and native execution feedback.

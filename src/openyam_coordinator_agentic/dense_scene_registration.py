@@ -10,6 +10,7 @@ from pathlib import Path
 import threading
 import time
 from typing import Any, Literal
+from uuid import uuid4
 
 import numpy as np
 from pydantic import Field
@@ -38,7 +39,13 @@ from dimos.utils.logging_config import setup_logger
 from openyam_coordinator_agentic.grasp_quality import RoundShell, fit_round_shell
 from openyam_coordinator_agentic.manipulation_intent import Matrix, rigid_matrix
 from openyam_coordinator_agentic.observation_registry import Observation, ObservationRegistry
-from openyam_coordinator_agentic.placement_query import HorizontalDisplacement, PlacementDestination
+from openyam_coordinator_agentic.placement_query import (
+    HorizontalDisplacement,
+    PlacementDestination,
+    PlacementFootprint,
+    PlacementSupport,
+    PlacementSupportState,
+)
 
 logger = setup_logger()
 
@@ -47,8 +54,8 @@ ROBOT_BASE_HALF_WIDTH_M = 0.15
 WORKBENCH_MIN_OBJECT_HEIGHT_M = 0.015
 PICKUP_DEPTH_TOLERANCE_M = 0.012
 PICKUP_MIN_MATCH_FRACTION = 0.70
-PICKUP_RETRY_CONFIDENCE = 0.50
 PICKUP_SHAPE_CONFIDENCE = 0.45
+FOCUSED_SCAN_FALLBACK_CONFIDENCE = 0.25
 WORKBENCH_FRAME_MARGIN_PX = 2
 FOCUSED_SCAN_FRESH_PAIR_TIMEOUT_S = 0.5
 
@@ -71,6 +78,8 @@ class ObservedFootprint:
 class ReleasedFootprintEvidence:
     name: str
     observed: ObservedFootprint | None
+    depth_ts: float = 0.0
+    catalog_revision: int = -1
 
 
 def _remove_detached_depth_fragments(cloud: PointCloud2, voxel_m: float) -> PointCloud2:
@@ -96,6 +105,18 @@ def _remove_detached_depth_fragments(cloud: PointCloud2, voxel_m: float) -> Poin
     return PointCloud2(
         cloud.pointcloud.select_by_index(keep.tolist()), cloud.frame_id, cloud.ts,
     )
+
+
+def _observed_bounds(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute collision bounds from all points in the filtered cloud."""
+    return points.min(axis=0), points.max(axis=0)
+
+
+def _bounds_center_sensitivity(points: np.ndarray) -> float:
+    """Report how much the bounding-box center depends on the outer 5% of points."""
+    lower, upper = _observed_bounds(points)
+    inner_lower, inner_upper = np.quantile(points, (.05, .95), axis=0)
+    return float(np.linalg.norm(((lower + upper) - (inner_lower + inner_upper))[:2] / 2))
 
 
 def _restore_shell_mask_boundary(
@@ -311,6 +332,23 @@ def _record_scan_evidence(directory: Path, color, depth, info, world_from_optica
         mask_shape=np.asarray(depth.data.shape),
         raw_masks=np.asarray([np.packbits(np.asarray(d.mask, dtype=bool)) for d in detections]),
         eroded_masks=np.asarray([np.packbits(np.asarray(d.mask, dtype=bool)) for d in eroded]),
+    )
+
+
+def _record_pickup_scene_evidence(
+    directory: Path, object_id: str, revision: int, snapshot: tuple[Any, Any, Any],
+    cloud: PointCloud2, scene: PointCloud2, mask: np.ndarray | None,
+) -> None:
+    """Record the exact point clouds consumed by pickup and contact checks."""
+    depth, transform, info = snapshot
+    directory.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        directory / f"pickup-{round(depth.ts * 1e9)}-{uuid4().hex}.npz",
+        object_id=object_id, observation_revision=revision, timestamp=depth.ts,
+        frame_id=cloud.frame_id, points=cloud.points_f32(), scene=scene.points_f32(),
+        mask=np.asarray(mask, dtype=bool) if mask is not None else np.empty((0, 0), dtype=bool),
+        depth=depth.data, K=np.asarray(info.K).reshape(3, 3),
+        world_from_optical=transform.to_matrix(),
     )
 
 
@@ -553,8 +591,8 @@ class DenseObjectSceneRegistrationModule(Module):
     def verify_resting_placement(
         self, object_id: str, label: str, target: Matrix,
         size: tuple[float, float, float], released_after: float,
-    ) -> bool:
-        """Verify the released instance is uniquely observed on the target support."""
+    ) -> dict[str, Any] | None:
+        """Return the unique verified post-release observation identity, if present."""
         updates = self.scan_workbench(label=label)
         expected = np.asarray(target)
         center = expected[:3, 3]
@@ -574,8 +612,10 @@ class DenseObjectSceneRegistrationModule(Module):
                     continue
                 position = np.asarray(observation.center)
                 if abs(position[2] - center[2]) <= .025 and np.linalg.norm(position[:2] - center[:2]) <= .025:
-                    candidates.append(observation.object_id)
-        return candidates == [object_id]
+                    candidates.append((observation.object_id, observation.revision))
+        if len(candidates) != 1 or candidates[0][0] != object_id:
+            return None
+        return {"object_id": object_id, "observation_revision": candidates[0][1]}
 
     def _scan(
         self, names: list[str] | None, issued_at: float | None = None, *, workbench: bool = False,
@@ -769,12 +809,17 @@ class DenseObjectSceneRegistrationModule(Module):
                 raw_masks.get((det.name, det.track_id, tuple(det.bbox)))
                 if det.bbox is not None else None
             )
-            owned_mask = None
+            # Pixel ownership applies to every detected shape. Shell fitting
+            # only refines the boundary; it must not decide whether a fresh
+            # observation can exclude its own rays from the scene.
+            owned_mask = (
+                mask & (pixel_owners == 1)
+                if mask is not None and pixel_owners is not None else None
+            )
             round_shell = None
             if mask is not None:
                 round_shell = fit_round_shell(cloud, self.config.support_plane_z_m)
             if mask is not None and round_shell is not None and pixel_owners is not None:
-                owned_mask = mask & (pixel_owners == 1)
                 # Check only a narrow continuation of the detected edge.
                 # Points in another mask are never owned by that object.
                 boundary = cv2.dilate(
@@ -793,13 +838,15 @@ class DenseObjectSceneRegistrationModule(Module):
                     owned_mask, pixel_owners == 0, cloud, depth, info, -transform,
                     self.config.support_plane_z_m,
                 )
-            if (
-                verify_weak_detection and det.confidence < PICKUP_RETRY_CONFIDENCE and round_shell is None
-            ):
-                continue
             points = cloud.points_f32()
-            lower, upper = points.min(axis=0), points.max(axis=0)
+            lower, upper = _observed_bounds(points)
             center = (lower + upper) / 2
+            sensitivity = _bounds_center_sensitivity(points)
+            if sensitivity > .005:
+                logger.info(
+                    "OpenYAM observation center depends on outer points",
+                    label=det.name, center_m=center.tolist(), sensitivity_m=sensitivity,
+                )
             # The fixed OpenYAM base is at the world origin. Reject the detection
             # as a pickup target while retaining the same depth for collision checks.
             if upper[2] >= 0 and (np.abs(center[:2]) <= ROBOT_BASE_HALF_WIDTH_M).all():
@@ -1044,7 +1091,7 @@ class DenseObjectSceneRegistrationModule(Module):
     @rpc
     def observe_carried_object(
         self, object_id: str, expected_pose: Matrix,
-        size: tuple[float, float, float],
+        size: tuple[float, float, float], *, after_ts: float,
     ) -> tuple[float, float, float] | None:
         """Corroborate an attachment against a unique synchronized RGB-D surface."""
         from openyam_coordinator_agentic.grasp_quality import carried_surface_translation
@@ -1057,11 +1104,14 @@ class DenseObjectSceneRegistrationModule(Module):
             if observation.object_id != object_id or observation.state != "held":
                 return None
             geometry = observation.geometry
-        snapshot = self._live_depth_snapshot()
-        color = self._synchronized_color(snapshot) if snapshot is not None else None
-        if snapshot is None or color is None or not self._scan_lock.acquire(blocking=False):
+        try:
+            color, depth, info = self._scan_frames(after_ts)
+        except RuntimeError:
             return None
-        depth, world_from_optical, info = snapshot
+        transform_at_capture = self.tfbuffer.get(info.frame_id, self.config.target_frame, depth.ts)
+        if transform_at_capture is None or not self._scan_lock.acquire(blocking=False):
+            return None
+        world_from_optical = -transform_at_capture
         try:
             detections = self._scan_detector(prompt_free=True).predict_image(color)
         except (OSError, RuntimeError, TypeError, ValueError):
@@ -1089,7 +1139,9 @@ class DenseObjectSceneRegistrationModule(Module):
             translation = carried_surface_translation(reference, points[inside])
             if translation is not None:
                 candidates.append(tuple(float(v) for v in expected_center + translation))
-        if len(candidates) != 1 or not -0.1 <= time.time() - depth.ts <= self.config.max_frame_age_s:
+        if len(candidates) != 1 or not (
+            -0.1 <= time.time() - min(color.ts, depth.ts) <= self.config.max_frame_age_s
+        ):
             return None
         with self._scene_commit_lock:
             try:
@@ -1146,9 +1198,20 @@ class DenseObjectSceneRegistrationModule(Module):
                 object_id=object_id, depth_ts=snapshot[0].ts,
                 verified_points=len(verified.points_f32()), fresh_points=len(cloud.points_f32()),
             )
-            return cloud, self._project_owned_pickup_scene(snapshot, mask).voxel_downsample(0.003)
-        scene = self._project_scene_cloud(snapshot)
-        return verified, self._exclude_observed_geometry(scene, verified, observation).voxel_downsample(0.003)
+            scene = self._project_owned_pickup_scene(snapshot, mask).voxel_downsample(0.003)
+        else:
+            cloud, mask = verified, None
+            scene = self._project_scene_cloud(snapshot)
+            scene = self._exclude_observed_geometry(scene, verified, observation).voxel_downsample(0.003)
+        evidence_dir = os.environ.get("OPENYAM_SCAN_EVIDENCE_DIR")
+        if evidence_dir:
+            try:
+                _record_pickup_scene_evidence(
+                    Path(evidence_dir), object_id, observation.revision, snapshot, cloud, scene, mask,
+                )
+            except (OSError, ValueError, TypeError):
+                logger.warning("Could not record pickup scene evidence", exc_info=True)
+        return cloud, scene
 
     def _project_owned_pickup_scene(
         self, snapshot: tuple[Image, Any, CameraInfo], mask: np.ndarray,
@@ -1166,35 +1229,136 @@ class DenseObjectSceneRegistrationModule(Module):
         return self._project_scene_cloud((replace(depth, data=scene_depth), world_from_optical, info))
 
     @rpc
-    def source_support_clear(
-        self, source: Any, size: tuple[float, float, float], lateral_margin_m: float,
-        *, full_coverage_after: float | None = None,
-    ) -> bool:
-        """Check that the previously observed pickup footprint is still exposed."""
-        snapshot = self._live_depth_snapshot()
-        if snapshot is None:
-            return False
-        if full_coverage_after is not None:
-            if snapshot[0].ts <= full_coverage_after:
-                return False
-            residuals = self._support_patch_residuals(snapshot, source, size, lateral_margin_m)
-            return residuals is not None and bool(np.all(np.abs(residuals) <= PICKUP_DEPTH_TOLERANCE_M))
-        return self._support_patch_clear(snapshot, source, size, lateral_margin_m)
-
-    @rpc
     def placement_area_error(
         self, pose: Matrix, size: tuple[float, float, float], label: str, clearance_m: float,
         *, require_empty: bool = False, after_ts: float = 0.0,
     ) -> str | None:
         """Check the padded occupied volume against support and the live optical frame."""
+        if require_empty:
+            support = self.placement_support(pose, size, clearance_m, after_ts=after_ts, timeout_s=.5)
+            return None if support.state is PlacementSupportState.CLEAR else support.reason
         snapshot = self._live_depth_snapshot(after_ts)
+        return _placement_envelope_error(self.config, snapshot, pose, size, clearance_m)
+
+    @rpc
+    def placement_support(
+        self, pose: Matrix, size: tuple[float, float, float], clearance_m: float, *,
+        after_ts: float = 0.0, timeout_s: float = 0.0,
+    ) -> PlacementSupport:
+        """Check support, resolving shallow returns only with fresh floor depth."""
+        deadline = time.monotonic() + timeout_s
+        snapshot = self._placement_depth_after(after_ts, deadline)
+        if snapshot is None:
+            return PlacementSupport(
+                PlacementSupportState.UNAVAILABLE, "Placement requires fresh calibrated workbench coverage",
+            )
+        result = self._classify_placement_support(snapshot, pose, size, clearance_m)
+        if not result.shallow_occupancy or result.floor_offset_m is None:
+            return result
+        pending = set(result.occupied_indices)
+        observed_at = result.depth_ts
+        while time.monotonic() < deadline:
+            snapshot = self._placement_depth_after(observed_at, deadline)
+            if snapshot is None:
+                break
+            candidate = self._classify_placement_support(snapshot, pose, size, clearance_m)
+            if not candidate.matches(result):
+                break
+            pending.difference_update(candidate.floor_indices)
+            if candidate.state is PlacementSupportState.OCCUPIED:
+                pending.update(candidate.occupied_indices)
+                if not candidate.shallow_occupancy:
+                    return replace(candidate, occupied_indices=tuple(sorted(pending)))
+            elif not pending:
+                return candidate
+            observed_at = candidate.depth_ts
+        return replace(result, occupied_indices=tuple(sorted(pending)))
+
+    def _placement_depth_after(
+        self, after_ts: float, deadline: float,
+    ) -> tuple[Any, Any, Any] | None:
+        with self._frames_changed:
+            snapshot = self._live_depth_snapshot(after_ts)
+            while snapshot is None and (remaining := deadline - time.monotonic()) > 0:
+                self._frames_changed.wait(remaining)
+                snapshot = self._live_depth_snapshot(after_ts)
+        return snapshot
+
+    def _classify_placement_support(
+        self, snapshot: tuple[Any, Any, Any], pose: Matrix, size: tuple[float, float, float],
+        clearance_m: float,
+    ) -> PlacementSupport:
+        depth, world_from_optical, info = snapshot
         if reason := _placement_envelope_error(self.config, snapshot, pose, size, clearance_m):
-            return reason
-        if require_empty and snapshot is not None and not self._support_patch_clear(
-            snapshot, pose, size, clearance_m,
-        ):
-            return "Destination support is occupied or lacks clear depth evidence"
-        return None
+            return PlacementSupport(PlacementSupportState.OUTSIDE, reason, depth.ts)
+
+        with self._scene_commit_lock:
+            if depth.ts <= self._latest_release_ts:
+                return PlacementSupport(
+                    PlacementSupportState.UNAVAILABLE, "Placement evidence predates the latest release",
+                )
+            latest = self._latest_scene_snapshot
+            scene_key = (
+                max(0.0, self._cleared_at), self._latest_release_ts,
+                latest[0].ts if latest is not None else 0.0,
+                float(info.width), float(info.height),
+                *map(float, world_from_optical.to_matrix().ravel()),
+                *map(float, np.asarray(info.K).ravel()),
+            )
+        footprint = PlacementFootprint(rigid_matrix(pose), size, clearance_m)
+        points = self._support_patch_points(snapshot, pose, size, clearance_m)
+        if points is None:
+            return PlacementSupport(
+                PlacementSupportState.OUTSIDE, "Placement support would leave the calibrated camera view",
+                depth.ts, scene_key, footprint,
+            )
+        heights = points[:, 2] - self.config.support_plane_z_m
+        floor = np.abs(heights) <= PICKUP_DEPTH_TOLERANCE_M
+        minimum_floor_rays = PICKUP_MIN_MATCH_FRACTION * len(points)
+        floor_offset = None
+        if np.count_nonzero(floor) >= minimum_floor_rays:
+            # Use the local measured plane only when the calibrated plane
+            # already has broad corroboration. Keep the same obstacle band.
+            floor_offset = float(np.median(heights[floor]))
+        if floor_offset is not None:
+            heights = heights - floor_offset
+        foreground = heights > PICKUP_DEPTH_TOLERANCE_M
+        floor_indices = tuple(map(int, np.flatnonzero(np.abs(heights) <= PICKUP_DEPTH_TOLERANCE_M)))
+        floor_rays = len(floor_indices)
+        transform = np.asarray(pose)
+        half = np.abs(transform[:3, :3]) @ (np.asarray(size) / 2)
+        inside_xy = np.all(
+            np.abs(points[:, :2] - transform[:2, 3]) <= half[:2] + clearance_m, axis=1,
+        )
+        placement_top = max(
+            transform[2, 3] + half[2], self.config.support_plane_z_m + 2 * half[2],
+        )
+        occupied = foreground & inside_xy & (points[:, 2] <= placement_top + clearance_m)
+        if np.any(occupied):
+            return PlacementSupport(
+                PlacementSupportState.OCCUPIED, "Obstacle measured inside the destination volume",
+                depth.ts, scene_key, footprint,
+                floor_offset_m=floor_offset, floor_indices=floor_indices,
+                occupied_indices=tuple(map(int, np.flatnonzero(occupied))),
+                shallow_occupancy=bool(np.all(heights[occupied] <= 2 * PICKUP_DEPTH_TOLERANCE_M)),
+            )
+        if floor_rays >= minimum_floor_rays:
+            return PlacementSupport(
+                PlacementSupportState.CLEAR, "", depth.ts, scene_key, footprint,
+                floor_rays=floor_rays, floor_offset_m=floor_offset, floor_indices=floor_indices,
+            )
+        if np.any(foreground):
+            return PlacementSupport(
+                PlacementSupportState.OCCLUDED,
+                "Foreground obscures the destination support",
+                depth.ts, scene_key, footprint, floor_rays,
+                floor_offset_m=floor_offset, floor_indices=floor_indices,
+            )
+        return PlacementSupport(
+            PlacementSupportState.UNKNOWN, "Destination support lacks clear depth evidence",
+            depth.ts, scene_key, footprint,
+            floor_offset_m=floor_offset, floor_indices=floor_indices,
+        )
 
     @rpc
     def displacement_destinations(
@@ -1214,17 +1378,17 @@ class DenseObjectSceneRegistrationModule(Module):
         ):
             if displacement.region is not None and not displacement.region.contains(pose):
                 failures.add("Destination is outside the requested placement region")
-            elif reason := _placement_envelope_error(self.config, snapshot, pose, size, clearance_m):
-                failures.add(reason)
-            elif not self._support_patch_clear(snapshot, pose, size, clearance_m):
-                failures.add("Destination support is occupied or lacks clear depth evidence")
             else:
+                support = self._classify_placement_support(snapshot, pose, size, clearance_m)
+                if support.state is not PlacementSupportState.CLEAR:
+                    failures.add(support.reason)
+                    continue
                 extra_clearance = 0.0
                 for padding in (.01, .02, .04):
-                    margin = clearance_m + padding
-                    if _placement_envelope_error(self.config, snapshot, pose, size, margin) or not (
-                        self._support_patch_clear(snapshot, pose, size, margin)
-                    ):
+                    wider = self._classify_placement_support(
+                        snapshot, pose, size, clearance_m + padding,
+                    )
+                    if wider.state is not PlacementSupportState.CLEAR:
                         break
                     extra_clearance = padding
                 candidates.append(PlacementDestination(pose, error, clearance_m + extra_clearance))
@@ -1279,6 +1443,13 @@ class DenseObjectSceneRegistrationModule(Module):
         self, snapshot: tuple[Any, Any, Any], source: Any, size: tuple[float, float, float],
         lateral_margin_m: float,
     ) -> np.ndarray | None:
+        points = self._support_patch_points(snapshot, source, size, lateral_margin_m)
+        return None if points is None else points[:, 2] - self.config.support_plane_z_m
+
+    def _support_patch_points(
+        self, snapshot: tuple[Any, Any, Any], source: Any, size: tuple[float, float, float],
+        lateral_margin_m: float,
+    ) -> np.ndarray | None:
         depth, world_from_optical, info = snapshot
         pose = np.asarray(source)
         half = np.abs(pose[:2, :3]) @ (np.asarray(size) / 2) + lateral_margin_m
@@ -1298,10 +1469,9 @@ class DenseObjectSceneRegistrationModule(Module):
             return None
         readings = depth.data[rows, cols]
         valid = np.isfinite(readings) & (readings > 0)
-        heights = _measured_world_rays(depth, info, transform, rows[valid], cols[valid])[:, 2]
-        residuals = np.full(len(points), np.nan)
-        residuals[valid] = heights - self.config.support_plane_z_m
-        return residuals
+        measured = np.full((len(points), 3), np.nan)
+        measured[valid] = _measured_world_rays(depth, info, transform, rows[valid], cols[valid])
+        return measured
 
     @rpc
     def corroborate_released_footprints(
@@ -1321,7 +1491,6 @@ class DenseObjectSceneRegistrationModule(Module):
                 if o.state == "observed" and o.scene_snapshot is snapshot
             ]
         confirmed = []
-        empty = []
         for name, pose, size, released_at in proxies:
             if depth_ts <= released_at:
                 continue
@@ -1361,19 +1530,39 @@ class DenseObjectSceneRegistrationModule(Module):
                 confirmed.append(ReleasedFootprintEvidence(name, ObservedFootprint(
                     observation.object_id, observation.revision, rigid_matrix(center),
                     (length, width, height), observation.timestamp,
-                )))
+                ), depth_ts, revision))
             elif clear:
-                confirmed.append(ReleasedFootprintEvidence(name, None))
-                empty.append(name.removeprefix("placed:"))
+                confirmed.append(ReleasedFootprintEvidence(name, None, depth_ts, revision))
         with self._scene_commit_lock:
             if (
                 self._latest_scene_snapshot is not snapshot or self.registry.revision != revision
                 or depth_ts <= self._latest_release_ts
             ):
                 return []
-            for object_id in empty:
-                self.registry.forget_release(object_id)
             return confirmed
+
+    @rpc
+    def released_footprint_evidence_current(
+        self, evidence: list[ReleasedFootprintEvidence],
+    ) -> bool:
+        with self._scene_commit_lock:
+            snapshot = self._latest_scene_snapshot
+            return snapshot is not None and all(
+                item.depth_ts == snapshot[0].ts
+                and item.depth_ts > self._latest_release_ts
+                and item.catalog_revision == self.registry.revision
+                for item in evidence
+            )
+
+    @rpc
+    def confirm_reconciled_footprints(self, evidence: list[ReleasedFootprintEvidence]) -> None:
+        """Retire only registered release facts that native collision commit applied."""
+        with self._scene_commit_lock:
+            for item in evidence:
+                if item.name.startswith("placed:"):
+                    self.registry.forget_release(
+                        item.name.removeprefix("placed:"), before_ts=item.depth_ts,
+                    )
 
     def _refresh_live_object(
         self, verified: PointCloud2, snapshot: tuple[Any, Any, Any], label: str,
@@ -1414,7 +1603,7 @@ class DenseObjectSceneRegistrationModule(Module):
         finally:
             self._scan_lock.release()
         if clipped:
-            raise ValueError("Object is clipped by the RGB-D frame. Keep the object fully in view.")
+            return None
         if len(candidates) != 1:
             return None
         geometry = candidates[0][3]
@@ -1527,7 +1716,11 @@ class DenseObjectSceneRegistrationModule(Module):
         try:
             detector.conf = min(confidence, PICKUP_SHAPE_CONFIDENCE)
             detector.set_prompts(text=[label])
-            return detector.predict_image(color)
+            detections = detector.predict_image(color)
+            if len(detections) == 0 and detector.conf > FOCUSED_SCAN_FALLBACK_CONFIDENCE:
+                detector.conf = FOCUSED_SCAN_FALLBACK_CONFIDENCE
+                detections = detector.predict_image(color)
+            return detections
         finally:
             detector.conf = confidence
 
@@ -1550,7 +1743,14 @@ class DenseObjectSceneRegistrationModule(Module):
                 return None
             previous = self.registry.resolve(object_id)
             expected_state = "observed" if catalog_revision is None else "held"
-            if previous.revision != observation_revision or previous.state != expected_state:
+            # A newer scan of the same selected object supersedes the older
+            # observation. Reacquire from that revision rather than leaving a
+            # task unable to recover from a scene update during planning.
+            revision_valid = (
+                previous.revision == observation_revision or
+                (catalog_revision is None and previous.revision > observation_revision)
+            )
+            if previous.object_id != object_id or not revision_valid or previous.state != expected_state:
                 miss("source_changed", actual_revision=previous.revision, state=previous.state)
                 return None
         with self._scan_lock:

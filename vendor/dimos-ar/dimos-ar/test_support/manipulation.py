@@ -33,6 +33,7 @@ def runtime():
         feedback=SimpleNamespace(ts=time.time()),
         endpoint_status=(False, 0.0),
         gripper_target=None,
+        gripper_measurements={},
         following_status={},
         following_status_at=0.0,
         protection={"state": "normal", "effective_speed_scale": 1.0},

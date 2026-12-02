@@ -240,7 +240,7 @@ class ManipulationService:
         self._record_authority(
             request.payload.get("authority_epoch"), request.payload.get("authority_revision")
         )
-        priority_reset = request.action == "reset_joints" and self.priority_reset
+        priority_reset = request.action == "reset_joints"
         if self._quiescing and request.action not in {"cancel", "release"} and not (
             priority_reset and not self._quiescent
         ):
@@ -780,7 +780,7 @@ def admit_manipulation(
     priority_reset: bool = False,
 ) -> ManipulationRequest | dict[str, Any]:
     payload = request.payload
-    if priority_reset and request.action == "reset_joints" and not agent_turn:
+    if request.action == "reset_joints" and not agent_turn:
         if "epoch" in payload and payload["epoch"] != interaction.epoch:
             return {"status": "rejected", "code": "ownership", "message": "Control epoch changed"}
         interaction.begin_priority_reset(request.group_id, request.request_id)

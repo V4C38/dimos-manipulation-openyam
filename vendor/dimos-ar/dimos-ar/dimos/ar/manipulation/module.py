@@ -11,6 +11,7 @@ from dimos.ar.manipulation.adapter import DimOSManipulationAdapter
 from dimos.ar.manipulation.model import ReferencePose
 from dimos.ar.manipulation.planner_worker import PlanningWorkerSpec
 from dimos.ar.manipulation.runtime import ManipulationRuntime
+from dimos.ar.manipulation.task import TaskTermination
 from dimos.core.core import rpc
 from dimos.manipulation.manipulation_module import ManipulationModule, ManipulationModuleConfig
 from dimos.manipulation.planning.groups.models import PlanningGroup
@@ -169,8 +170,8 @@ class ARManipulationModule(ManipulationModule):  # type: ignore[misc]
         return self._runtime.heartbeat_task(context)
 
     @rpc
-    def ar_task_retire(self, context: Any) -> None:
-        self._runtime.retire_task(context)
+    def ar_task_retire(self, context: Any, termination: TaskTermination | None = None) -> None:
+        self._runtime.retire_task(context, termination)
 
     @rpc
     def ar_task_read(self, context: Any, action: str, body: dict[str, Any]) -> Any:

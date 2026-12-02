@@ -38,14 +38,17 @@ protection is normal.
 
 If the gripper closes fully during pickup and reopens successfully, make a
 checked upward move of up to 8 cm, capped by the configured lift distance,
-to clear the camera view. Capture fresh synchronized
+then make a checked horizontal move of up to 8 cm away from the
+camera-to-object sightline, without moving toward the camera. If that path
+cannot be planned, try 5 cm; continue scanning from the attained pose if
+neither plan moves. Capture fresh synchronized
 RGB-D, run object detection, and plan a new grasp. If the jaws close fully
 after the lift, rescan from the attained clearance. Move up only if more
 clearance is needed. Reacquire a unique fresh detection regardless of how
 far the dropped object rolled. Keep the original placement destination and
 apply the normal workspace and collision checks from the new source. If
 pregrasp planning exhausts its candidates from that clearance without
-moving, try one checked 5 cm retraction at the attained height and scan
+moving, try one checked 5 cm sightline-clearing move at the attained height and scan
 again within the remaining grasp attempt. The
 pickup workflow allows an initial grasp and two grasp retries per Place request.
 Pregrasp planning has its own two retries before each grasp attempt. If the first
@@ -56,17 +59,14 @@ A recoverable loaded-lift arrival miss retries the same lift target from the
 fresh attained pose while the grip remains established. Continue at
 the failed substep from fresh feedback and keep the original destination.
 After a substep exhausts its recoverable retries,
-record one failure and begin recovery. Before routine Reset, set any held
-object down at the nearest reachable, collision-checked workbench location
-that supports it. The WebXR **Reset** handler opens the gripper at support
-and confirms release and opening before it starts the return. If the gripper
-is empty, the handler opens it as needed and confirms opening before returning.
-Wait for fresh home feedback before advancing. Report
-blocked recovery immediately if a supported release cannot be executed and
-keep the WebXR recovery controls available. If interrupting a run triggers a controlled
-disconnect stop, reconnect and use **Resume** when the controller allows it,
-then continue the supported release and **Reset** sequence. WebXR Reset is
-the only arm reset command. Recovery is
+record one failure and begin recovery. When a run finishes or is stopped, immediately command WebXR **Reset**.
+Reset opens the gripper in place, verifies open jaws, and requests the native
+collision-checked return. An explicit Reset supersedes set-down planning.
+Wait for fresh settled home feedback before advancing or shutting down.
+Keep recovery controls available across disconnects and use **Resume** when
+permitted if a protective stop blocks the pending Reset. An ordinary confirmed
+Stop does not require Resume. WebXR Reset is the
+only arm reset command. Recovery is
 remote. No on-site operator is available. Keep the blueprint and WebXR
 recovery controls available until Reset completes.
 Start recovery immediately after an interruption away from Reset. A stationary powered hold lasting one minute or

@@ -1,5 +1,8 @@
 # Repository instructions
 
+Backward compatibility is not planned or supported. Remove legacy paths when
+replacing behavior rather than maintaining compatibility implementations.
+
 Read the relevant guides before starting work.
 
 - [Way of working](docs/way-of-working.md) covers delegation, architecture,

@@ -1,7 +1,9 @@
 """Build a non-executable pick/place preview in isolated planning workers."""
 
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import hashlib
 import pickle
 import time
 from typing import Any
@@ -30,6 +32,8 @@ from dimos.utils.logging_config import setup_logger
 from openyam_coordinator_agentic.grasp_quality import pose_matrix
 
 logger = setup_logger()
+
+PickupPreviewCache = OrderedDict[tuple[object, ...], PlanResult]
 
 
 class PreviewPregraspDeferred(ValueError):
@@ -64,6 +68,30 @@ def grasp_path_unreachable(reason: str) -> bool:
     )
 
 
+def collision_failure_context(scene: bytes, joints: dict[str, float]) -> dict[str, Any]:
+    """Record just the native scene and start needed to replay a collision rejection."""
+    obstacles, payload = pickle.loads(scene)
+    return {
+        "scene_sha256": hashlib.sha256(scene).hexdigest(),
+        "start_joints_rad": dict(joints),
+        "obstacles": [
+            {"name": item.name, "type": str(item.obstacle_type),
+             "frame_id": item.pose.frame_id, "position_m": item.pose.position.to_list(),
+             "quaternion_xyzw": item.pose.orientation.to_list(),
+             "dimensions_m": list(item.dimensions), "touch_links": list(item.touch_links)}
+            for item in obstacles
+        ],
+        "payload": None if payload is None else {
+            "object_id": payload.object_id, "revision": payload.revision,
+            "parent_link": payload.parent_link, "size_m": list(payload.size),
+            "xyz_m": list(payload.xyz), "rpy_rad": list(payload.rpy),
+            "finger_links": list(payload.finger_links),
+        },
+        # Native Pink discards the colliding IK configuration on failure.
+        "collision_pairs": None,
+    }
+
+
 @dataclass(frozen=True)
 class PlacementPath:
     pregrasp: PoseStamped | None
@@ -76,6 +104,7 @@ class PlacementPath:
     tcp_from_object: np.ndarray
     attachment_revision: int | None = None
     starts_at_contact: bool = False
+    observation_revision: int | None = None
 
 
 def released_box(object_id: str, size: tuple[float, float, float], frame: str,
@@ -210,6 +239,7 @@ def preview_placement_path(
     adapter: Any, group: str, paths: list[PlacementPath], *, fast_pregrasp: bool = False,
     retain_pickup: Callable[[PlanResult, JointState, bytes, bool], None] | None = None,
     rest: JointState | None = None,
+    pickup_cache: PickupPreviewCache | None = None,
 ) -> dict[str, Any]:
     if fast_pregrasp and (len(paths) != 1 or paths[0].attachment_revision is not None):
         raise ValueError("Fast pregrasp requires one unladen pickup candidate")
@@ -219,6 +249,7 @@ def preview_placement_path(
     scene = adapter.scene_snapshot()
     obstacles, payload = pickle.loads(scene)
     initial = dict(zip(feedback.name, feedback.position, strict=True))
+    initial_positions = tuple(initial.items())
     worker = adapter._get_worker(advisory=True)
     base_model = adapter.config.model
     current_model = base_model if payload is None else payload.model_config(base_model)
@@ -238,6 +269,8 @@ def preview_placement_path(
         insertion_plan = None
         insertion_scene = scene
         release_scene = scene
+        failure_scene = scene
+        failure_target = None
         withdrawal_margin = None
 
         def append_leg(name, result):
@@ -263,18 +296,39 @@ def preview_placement_path(
             completed_legs += 1
 
         def plan_leg(name, target, *, cartesian=False, snapshot=scene, model=current_model):
-            nonlocal stage
+            nonlocal stage, failure_scene, failure_target
             stage = name
+            failure_scene = snapshot
+            failure_target = target
             state = JointState(ts=time.time(), name=list(joints), position=list(joints.values()))
             options = {"scene": snapshot, "planning_model": model}
+            args: tuple[Any, ...]
             if cartesian:
                 if name == "grasp" and retain_pickup is not None:
                     options["verify_grasp_limits"] = True
-                result = worker.call("plan_absolute_cartesian", state, target, group, **options)
+                action = "plan_absolute_cartesian"
+                args = (target, group)
             else:
                 action = "plan_to_poses_fast" if fast_pregrasp and name == "pregrasp" else "plan_to_poses"
-                result = worker.call(action, state, {group: target}, **options)
+                args = ({group: target},)
+            if pickup_cache is None or name not in {"pregrasp", "grasp", "lift"}:
+                append_leg(name, worker.call(action, state, *args, **options))
+                return
+            # A different measured start, scoped scene, contact target, or
+            # search tier needs its own native check. Cache only advisory legs.
+            key = (
+                id(base_model), group, action, name, scene, snapshot, initial_positions,
+                tuple(joints.items()), target.frame_id, tuple(target.position.to_list()),
+                tuple(target.orientation.to_list()), retain_pickup is not None,
+            )
+            result = pickup_cache.get(key)
+            if result is None:
+                result = worker.call(action, state, *args, **options)
             append_leg(name, result)
+            pickup_cache[key] = result
+            pickup_cache.move_to_end(key)
+            if len(pickup_cache) > 64:
+                pickup_cache.popitem(last=False)
 
         try:
             transform = candidate.tcp_from_object
@@ -341,6 +395,21 @@ def preview_placement_path(
                     append_leg("return", returning)
         except (RuntimeError, ValueError) as exc:
             reason = str(exc)
+            if "collision" in reason.casefold() and stage != "retreat":
+                try:
+                    context = collision_failure_context(failure_scene, joints)
+                except Exception:
+                    logger.warning("Could not capture collision failure context", exc_info=True)
+                else:
+                    logger.info(
+                        "OpenYAM collision failure context", object_id=candidate.object_id,
+                        stage=stage, reason=reason,
+                        target=(None if failure_target is None else {
+                            "frame_id": failure_target.frame_id,
+                            "position_m": failure_target.position.to_list(),
+                            "quaternion_xyzw": failure_target.orientation.to_list(),
+                        }), **context,
+                    )
             first_leg = "pregrasp" if candidate.attachment_revision is None else "preplace"
             if stage == first_leg and start_pose_in_collision(reason):
                 raise ValueError("Arm starts in collision") from exc

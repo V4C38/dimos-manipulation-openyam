@@ -10,8 +10,10 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from dimos.ar.manipulation.task import TaskTermination
 from openyam_coordinator_agentic.intent_module import ManipulationIntentModule
 from openyam_coordinator_agentic.manipulation_intent import HeldObject, PublicationNotStarted
+from openyam_coordinator_agentic.outcomes import WorkflowOutcome
 
 
 @pytest.fixture
@@ -83,10 +85,25 @@ def test_native_reset_open_retires_late_attachment_updates(intent_module):
     module.ar_record_held_object(task, held)
     assert module.ar_reset_held_object()[0] == held
 
-    module.ar_confirm_commanded_reset_open(time.monotonic())
+    module.ar_confirm_reset_open(time.monotonic())
     module.ar_record_held_object(task, held)
 
     assert module.ar_reset_held_object()[0] is None
+
+
+def test_retired_operation_cannot_replace_attachment_recorded_by_successor(intent_module):
+    module, _ = intent_module
+    staged, admission = _admission()
+    retired = module.ar_spatial_admit(staged, admission)["task_id"]
+    module.ar_spatial_stop("stop", "xr-a")
+    successor = module.ar_spatial_admit({**staged, "target_revision": 2}, admission)["task_id"]
+    current = HeldObject.after_closure(module.ledger.resolve(successor), np.eye(4), 2)
+    delayed = HeldObject.after_closure(module.ledger.resolve(retired), np.eye(4), 1)
+
+    module.ar_record_held_object(successor, current)
+    module.ar_record_held_object(retired, delayed)
+
+    assert module.ar_reset_held_object()[0] == current
 
 
 def test_admitted_preview_uses_exact_plan_without_blocking_on_presentation(intent_module):
@@ -270,7 +287,7 @@ def test_actual_failed_publication_releases_agent_and_native_but_does_not_recons
     module._task_runtime.ar_task_reserve.assert_called_once()
 
 
-def test_ambiguous_stream_failure_keeps_reservations_and_same_consumed_task(
+def test_ambiguous_stream_failure_keeps_replay_and_new_task_retires_old_reservation(
     intent_module,
     monkeypatch,
 ):
@@ -290,11 +307,10 @@ def test_ambiguous_stream_failure_keeps_reservations_and_same_consumed_task(
     state = module.ledger.snapshot()[0]
     assert state.outcome == "delivery_uncertain" and state.uncertain
     staged["target_revision"] = 2
-    assert module.ar_spatial_admit(staged, admission)["status"] == "busy"
+    assert module.ar_spatial_admit(staged, admission)["status"] == "accepted"
+    module._task_runtime.ar_task_retire.assert_called_once()
 
 def test_manual_execute_dispatches_the_fenced_workflow_once_without_agent_input(intent_module):
-    from openyam_coordinator_agentic.outcomes import WorkflowOutcome
-
     module, published = intent_module
     finished = threading.Event()
     module._task_runtime.ar_task_retire.side_effect = lambda context: finished.set()
@@ -315,6 +331,27 @@ def test_manual_execute_dispatches_the_fenced_workflow_once_without_agent_input(
     module._task_runtime.ar_task_reserve.assert_called_once()
     module._task_agent.ar_agent_reserve_task.assert_not_called()
     assert published == []
+
+
+def test_failed_task_requests_native_recovery_and_keeps_verified_release(intent_module):
+    module, _ = intent_module
+    task = module.ar_spatial_admit(*_admission())["task_id"]
+    outcome = WorkflowOutcome.fail("RESET_FAILED", "Object released. Reset incomplete.")
+    outcome.metadata.update(object_release_verified=True, placement_verified=True,
+                            arm_recovery_verified=False,
+                            resting_observation={"object_id": "observed-a", "observation_revision": 7})
+    module._task_workflow = SimpleNamespace(run_accepted_intent=Mock(return_value=(outcome, None)))
+
+    module.execute_manipulation_task(task)
+
+    module._task_runtime.ar_task_retire.assert_called_once_with(
+        module._gateways[task].context, TaskTermination.FAILED,
+    )
+    progress = module.ledger.snapshot()[0]
+    assert progress.outcome == "failed"
+    assert progress.object_release_verified and progress.placement_verified
+    assert progress.arm_recovery_verified is False
+    assert progress.resting_observation == {"object_id": "observed-a", "observation_revision": 7}
 
 
 def test_agent_displacement_checks_the_selected_instance_without_reserving_motion(intent_module):

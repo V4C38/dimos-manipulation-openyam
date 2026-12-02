@@ -32,6 +32,29 @@ def _blueprint(monkeypatch):
     return blueprint
 
 
+def test_planning_model_respects_native_controller_joint_limits(monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    from dimos.robot.assets.model import RobotModel
+    from dimos.utils.data import LfsPath
+    blueprint = _blueprint(monkeypatch)
+    from openyam_coordinator_agentic.blueprints.ar import ARCheckedManipulationModule
+
+    owner = next(atom for atom in blueprint.active_blueprints
+                 if atom.module is ARCheckedManipulationModule)
+    planning = ET.fromstring(owner.kwargs["model"].model.load().xml)
+    hardware = ET.fromstring(RobotModel.from_file(
+        LfsPath("yam_description") / "urdf/yam_gripper_gravity.urdf"
+    ).load().xml)
+    for n in range(1, 7):
+        planning_limit = planning.find(f"./joint[@name='arm/yam_joint{n}']/limit")
+        hardware_limit = hardware.find(f"./joint[@name='yam_joint{n}']/limit")
+        assert planning_limit is not None and hardware_limit is not None
+        assert float(planning_limit.get("lower")) >= float(hardware_limit.get("lower"))
+        assert float(planning_limit.get("upper")) <= float(hardware_limit.get("upper"))
+    assert float(planning.find("./joint[@name='arm/yam_joint6']/limit").get("upper")) == pytest.approx(1.8326)
+
+
 def _atoms(monkeypatch):
     return _blueprint(monkeypatch).active_blueprints
 
@@ -67,6 +90,8 @@ def test_ar_composition_has_one_native_execution_and_hardware_owner(monkeypatch)
     worker = options["planning_worker_spec"]
     assert worker.execution_payload_overlay
     assert worker.resolve().__module__.startswith("openyam_coordinator_agentic.")
+    assert worker.configuration["approach_speed_m_s"] == options["approach_speed_m_s"]
+    assert worker.configuration["approach_acceleration_m_s2"] == options["approach_acceleration_m_s2"]
     # The selected class is planning policy only, never another blueprint owner.
     assert all(atom.module is not worker.resolve() for atom in atoms)
 
@@ -83,14 +108,13 @@ def test_cached_connection_read_cannot_certify_empty_clear_or_hold(monkeypatch, 
 
     owner = next(atom for atom in blueprint.active_blueprints if atom.module is ar.ARCheckedManipulationModule)
     connection = next(atom for atom in blueprint.active_blueprints if issubclass(atom.module, OpenYamConnection))
-    assert blueprint.remapping_map[owner.name, "gripper_feedback_joint_state"] == "joint_state"
+    assert blueprint.remapping_map[owner.name, "coordinator_joint_state"] == "joint_state"
     publisher_names = [
         atom.name for atom in blueprint.active_blueprints for port in atom.streams
         if port.direction == "out" and port.type is JointState
         and blueprint.remapping_map.get((atom.name, port.name), port.name) == "joint_state"
     ]
     assert publisher_names == [connection.name]
-    assert (owner.name, "coordinator_joint_state") not in blueprint.remapping_map
     config = ar.ARCheckedManipulationConfig(**owner.kwargs)
     travel = connection.kwargs["robot_definition"].gripper_travel()
     assert config.gripper_feedback_travel == travel[OPENYAM_GRIPPER_JOINT.split("/", 1)[1]]
@@ -163,6 +187,38 @@ def test_cached_connection_read_cannot_certify_empty_clear_or_hold(monkeypatch, 
             engine, "manipulator", opening,
         )
         assert result.error_code == "HOLD_VERIFICATION_FAILED"
+
+
+def test_raw_arm_acquisition_ignores_out_of_order_and_incomplete_samples(monkeypatch):
+    from dimos.msgs.sensor_msgs.JointState import JointState
+    from dimos.robot.manipulators.openyam.joints import OPENYAM_GRIPPER_JOINT
+    from openyam_coordinator_agentic.blueprints import ar
+
+    atom = next(atom for atom in _atoms(monkeypatch) if atom.module is ar.ARCheckedManipulationModule)
+    owner = atom.module(**atom.kwargs)
+    names = list(owner.config.model.joint_names)
+    positions = [0.2] * len(names)
+    clock = SimpleNamespace(now=100.0)
+    wall = SimpleNamespace(time=lambda: clock.now)
+    monkeypatch.setattr(ar, "time", wall)
+
+    def feedback(stamp, positions=positions, names=names):
+        return JointState(
+            ts=stamp,
+            name=[*names, OPENYAM_GRIPPER_JOINT],
+            position=[*positions, float("nan")],
+            velocity=[0.0] * (len(names) + 1),
+        )
+
+    original = feedback(clock.now)
+    owner._on_joint_state(original)
+    assert dict(zip(owner._measured_feedback[-1].name, owner._measured_feedback[-1].position, strict=True)) == dict(zip(names, positions, strict=True))
+    clock.now += .1
+    owner._on_joint_state(feedback(clock.now))
+    owner._on_joint_state(original)
+    owner._on_joint_state(feedback(clock.now + .01, positions[:-1], names[:-1]))
+    owner._on_joint_state(feedback(clock.now + .02, [float("nan"), *positions[1:]]))
+    assert [sample.ts for sample in owner._measured_feedback] == [original.ts, clock.now]
 
 
 def test_calibrated_display_and_planner_apply_the_same_encoder_offsets(monkeypatch):

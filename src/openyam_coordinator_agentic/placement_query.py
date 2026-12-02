@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 import math
 from typing import Iterator
 
@@ -13,6 +14,38 @@ from openyam_coordinator_agentic.manipulation_intent import Matrix, rigid_matrix
 _BEARING_STEP_DEG = 5
 _DISTANCE_STEP_M = 0.02
 
+
+class PlacementSupportState(str, Enum):
+    CLEAR = "clear"
+    OCCUPIED = "occupied"
+    OCCLUDED = "occluded"
+    UNKNOWN = "unknown"
+    UNAVAILABLE = "unavailable"
+    OUTSIDE = "outside"
+
+
+@dataclass(frozen=True)
+class PlacementFootprint:
+    pose: Matrix
+    size: tuple[float, float, float]
+    clearance_m: float
+
+
+@dataclass(frozen=True)
+class PlacementSupport:
+    state: PlacementSupportState
+    reason: str
+    depth_ts: float = 0.0
+    scene_key: tuple[float, ...] = ()
+    footprint: PlacementFootprint | None = None
+    floor_rays: int = 0
+    floor_offset_m: float | None = None
+    floor_indices: tuple[int, ...] = ()
+    occupied_indices: tuple[int, ...] = ()
+    shallow_occupancy: bool = False
+
+    def matches(self, previous: PlacementSupport) -> bool:
+        return self.scene_key == previous.scene_key and self.footprint == previous.footprint
 
 @dataclass(frozen=True)
 class PlacementDestination:

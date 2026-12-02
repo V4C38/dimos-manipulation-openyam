@@ -116,7 +116,8 @@ def measure_cycles(batch):
     checkpoint = batch / "summary.json"
     if not checkpoint.is_file():
         return None
-    results = json.loads(checkpoint.read_text()).get("results", [])
+    summary = json.loads(checkpoint.read_text())
+    results = summary.get("results", [])
     by_id = {}
     events = batch / "batch.jsonl"
     if events.is_file():
@@ -125,7 +126,7 @@ def measure_cycles(batch):
                 by_id.setdefault(attempt_id, []).append(event)
     cycles = []
     for result in results:
-        if result["outcome"] not in {"completed", "failed", "rejected", "previewed"}:
+        if result["outcome"] == "not_started":
             continue
         duration = result.get("cycle_s")
         if duration is None:
@@ -135,23 +136,36 @@ def measure_cycles(batch):
             end = next((
                 record["at"] for record in reversed(records) if record["type"] == "thermal-check"
             ), None)
-            if start is None or end is None:
-                continue
-            duration = (end - start) / 1000
+            if start is not None and end is not None and result["outcome"] in {"completed", "failed", "rejected"}:
+                duration = (end - start) / 1000
         cycles.append({
             "id": result["id"],
             "cycle_s": duration,
-            "verified": bool((result.get("placement") or {}).get("verified")),
+            "verified": bool(
+                result["outcome"] == "completed" and result.get("arm_moved")
+                and (result.get("home_verified") or result.get("ready_verified"))
+                and (result.get("placement") or {}).get("verified") and not result.get("uncertain")
+            ),
         })
-    if not cycles:
-        return None
-    verified = [cycle["cycle_s"] for cycle in cycles if cycle["verified"]]
+    durations = [cycle["cycle_s"] for cycle in cycles if cycle["cycle_s"] is not None]
+    verified = [cycle for cycle in cycles if cycle["verified"]]
+    successful_times = [cycle["cycle_s"] for cycle in verified if cycle["cycle_s"] is not None]
+    supervisor = batch.parent / "supervisor.jsonl"
+    suite_s = None
+    if supervisor.is_file():
+        records = list(read(supervisor))
+        if (records and records[0]["type"] == "supervisor-started"
+                and records[-1]["type"] == "supervisor-finished" and records[-1].get("shutdown")):
+            suite_s = (records[-1]["at"] - records[0]["at"]) / 1000
     return {
         "batch": str(batch),
+        "suite_s": suite_s,
+        "planned_attempts": summary.get("planned_attempts"),
+        "batch_error": summary.get("reason"),
         "count": len(cycles),
         "verified_count": len(verified),
-        "median_cycle_s": median(cycle["cycle_s"] for cycle in cycles),
-        "median_verified_cycle_s": median(verified) if verified else None,
+        "median_cycle_s": median(durations) if durations else None,
+        "median_verified_cycle_s": median(successful_times) if successful_times and len(successful_times) == len(verified) else None,
         "cycles": cycles,
     }
 
@@ -165,8 +179,7 @@ def main():
     )]
     attempts = [measure(path) for path in paths
                 if (path / "control.jsonl").exists() and (path / "backend.jsonl").exists()]
-    if not attempts:
-        parser.error("No formatted attempt logs found")
+
     by_outcome = {}
     for outcome in sorted({attempt["outcome"] for attempt in attempts}):
         rows = [attempt for attempt in attempts if attempt["outcome"] == outcome]
@@ -180,6 +193,8 @@ def main():
             values = [row[field] for row in rows if row[field] is not None]
             by_outcome[outcome][field] = median(values) if values else None
     cycles = [cycle for path in args.paths if (cycle := measure_cycles(path))]
+    if not attempts and not cycles:
+        parser.error("No batch or formatted attempt logs found")
     print(json.dumps({
         "attempts": attempts, "medians_by_outcome": by_outcome, "batches": cycles,
     }, indent=2))

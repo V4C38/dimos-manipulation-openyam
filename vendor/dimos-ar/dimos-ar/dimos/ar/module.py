@@ -29,6 +29,7 @@ from dimos.ar.localization.vps.robot_observation_buffer import RobotObservationB
 from dimos.ar.manipulation.model import ReferencePose
 from dimos.ar.manipulation.protocol import ARManipulationSpec, ManipulationRequest, decode_request
 from dimos.ar.manipulation.service import ManipulationService
+from dimos.ar.manipulation.task import TaskTermination
 from dimos.ar.navigation.control import (
     ARNavigationControlSpec,
     NavGoalCoordinator,
@@ -775,7 +776,11 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
 
     def _on_client_suspend(self, client_id: str, deadline: float) -> None:
         self._drop_workbench_depth_subscription(client_id)
-        self._retire_spatial_task("client suspended", client_id)
+        termination = (
+            TaskTermination.DISCONNECTED if self._ws_server.connection_count == 0
+            else TaskTermination.INTERRUPTED
+        )
+        self._retire_spatial_task("client suspended", client_id, termination=termination)
         self._publish_launcher_connections()
         if (
             self._interaction_controller.state.suspend(client_id, deadline)
@@ -785,7 +790,9 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
 
     def _on_client_disconnect(self, _websocket: ws_server.ServerConnection, client_id: str) -> None:
         self._drop_workbench_depth_subscription(client_id)
-        self._retire_spatial_task("client disconnected", client_id)
+        last_client = self._ws_server.logical_session_count == 0
+        termination = TaskTermination.DISCONNECTED if last_client else TaskTermination.INTERRUPTED
+        self._retire_spatial_task("client disconnected", client_id, termination=termination)
         self._previews.cancel(client_id)
         self._interaction_controller.state.disconnect(client_id)
         self._lidar_subscriptions.pop(client_id, None)
@@ -796,7 +803,7 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
         self._agent_service.disconnect(client_id)
         self._broadcast_interaction()
         self._localization.disconnect(client_id)
-        if self._ws_server.logical_session_count == 0:
+        if last_client:
             self._interaction_controller.state.stop("last_disconnect")
             self._interaction_controller.stop_agent()
             if self._manipulation_service is not None:
@@ -1247,7 +1254,9 @@ class ARModule(SpatialIntentBridge, Module):  # type: ignore[misc]
                     client_id, self._interaction_controller.state.epoch, time.monotonic() + 5.0
                 )
             else:
-                self._retire_spatial_task("XR tracking inactive", client_id)
+                self._retire_spatial_task(
+                    "XR tracking inactive", client_id, termination=TaskTermination.INTERRUPTED,
+                )
 
     def _on_localization_start_request(
         self, _msg: LocalizationStartRequest, client_id: str

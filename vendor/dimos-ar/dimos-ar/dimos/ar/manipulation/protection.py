@@ -223,13 +223,13 @@ def apply_trajectory_protection(task: Any, guard: ProtectionSpeed | MotorProtect
         if pending is not None and pending.positions is not None:
             arrived = all(
                 (actual := state.joints.get_position(name)) is not None
-                and abs(actual - value) <= 0.02
+                and abs(actual - value) <= 0.04
                 for name, value in zip(pending.joint_names, pending.positions, strict=True)
             )
             settled_at = (
                 (settled_at if settled_at is not None else state.t_now) if arrived else None
             )
-            if settled_at is not None and state.t_now - settled_at >= 0.5:
+            if settled_at is not None and state.t_now - settled_at >= 0.2:
                 pending = None
         # The motor boundary may rate-limit the final sample. Keep sending it
         # until measured arrival instead of abandoning a partially applied goal.

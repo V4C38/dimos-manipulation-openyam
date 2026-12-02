@@ -9,6 +9,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# Use the integration checkout's dimOS runtime when launched from its vendored fork.
+if [[ -f "${ROOT}/../../integration/ar-upstream.json" ]]; then
+  export XDG_DATA_HOME="${XDG_DATA_HOME:-$(cd "${ROOT}/../.." && pwd)/.cache/data}"
+  echo "dimOS data directory: ${XDG_DATA_HOME}/dimos"
+fi
 LAUNCHER_DIR="${ROOT}/launcher/app"
 VENV_DIR="${LAUNCHER_DIR}/.venv"
 VENV_PYTHON="${VENV_DIR}/bin/python"

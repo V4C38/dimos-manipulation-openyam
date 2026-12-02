@@ -1362,6 +1362,104 @@ def test_old_disconnect_does_not_stop_a_valid_suspended_successor():
     service.emergency_stop.assert_not_called()
 
 
+@pytest.mark.parametrize(("other_client", "reset_pending"), [
+    (False, False), (True, False), (False, True),
+])
+def test_disconnect_retires_active_spatial_task_before_scheduling_return(other_client, reset_pending):
+    from dimos.ar.manipulation.task import TaskContext
+    from test_support.manipulation import runtime
+
+    module = _module_with_localization([])
+    module._ws_server.connection_count = int(other_client)
+    state = module._interaction_controller.state
+    state.connect("departing")
+    if other_client:
+        state.connect("remaining")
+    arm = runtime()
+    arm._control_epoch = state.epoch
+    arm.adapter.module = SimpleNamespace(idle_return_group="arm", _control_coordinator=Mock())
+    context = TaskContext("task", 1, "departing", "arm", state.epoch, time.monotonic() + 5)
+    arm.reserve_task(context)
+    arm.operation.begin("active-leg", "executing")
+    if reset_pending:
+        arm.adapter.list_planning_groups = lambda: [SimpleNamespace(id="arm")]
+        # Keep the accepted operation at its dispatch boundary during disconnect.
+        arm._start_priority_reset = Mock()
+        arm._request_priority_reset("departing", "arm", .75, state.epoch, state.revision)
+    reset = arm._priority_reset
+    clock = 10.0
+    arm._clock = lambda: clock
+    cancelled = arm.adapter.cancel.return_value
+
+    def cancel():
+        nonlocal clock
+        assert arm.tasks.current is None and arm.session.cancelling
+        clock = 12.0
+        return cancelled
+
+    arm.adapter.cancel.side_effect = cancel
+    module._spatial_intent = SimpleNamespace(
+        ar_spatial_stop=lambda _reason, _actor, termination: arm.retire_task(context, termination),
+    )
+    controlled_stop = Mock(side_effect=lambda epoch, revision, _request: arm.cancel(
+        None, epoch=epoch, revision=revision, preserve_idle=True,
+    ))
+    module._manipulation_service = Mock(
+        priority_reset=True, disconnect=arm.disconnect, controlled_stop=controlled_stop,
+    )
+
+    module._on_client_disconnect(None, "departing")
+
+    assert not arm.session.stopped
+    assert arm._priority_reset is reset
+    assert arm._rest_deadline == (None if reset_pending else 10.0 if other_client else 42.0)
+    arm.adapter.set_estop.assert_not_called()
+    assert arm.adapter.cancel.call_count == int(not reset_pending)
+    assert controlled_stop.call_count == int(not other_client)
+
+
+@pytest.mark.asyncio
+async def test_webxr_stop_cancels_native_spatial_task_without_estop_or_resume():
+    from dimos.ar.manipulation.service import ManipulationService
+    from dimos.ar.manipulation.task import TaskContext
+    from test_support.manipulation import command, runtime
+
+    module = _module_with_localization([])
+    module._loop = asyncio.get_running_loop()
+    arm = runtime()
+    arm.adapter.module = SimpleNamespace(idle_return_group="arm", _control_coordinator=Mock())
+    context = TaskContext("task", 1, "wearer", "arm", "robot-reference", time.monotonic() + 5)
+    arm.reserve_task(context)
+    arm.operation.begin("active-leg", "executing")
+    retired = threading.Event()
+    spatial_stop = Mock(side_effect=lambda *_: retired.set())
+    module._spatial_intent = SimpleNamespace(ar_spatial_stop=spatial_stop)
+
+    class Native:
+        def ar_manipulation_command(self, client_id, request):
+            return arm.command(client_id, request)
+
+    service = ManipulationService(
+        Native(), lambda *_: None, lambda _: None,
+        on_cancel_confirmed=module._on_manipulation_cancel_confirmed,
+    )
+    module._manipulation_service = service
+    service._quiescent = True
+    service.connect("wearer")
+    try:
+        result = await service.submit_and_wait(
+            ManipulationRequest("stop", "cancel", "arm", {}), "wearer",
+        )
+        assert result["status"] == "aborted"
+        assert await asyncio.to_thread(retired.wait, 1)
+        spatial_stop.assert_called_once_with("stop", "wearer")
+        assert arm.tasks.current is None and not arm.session.stopped
+        arm.adapter.set_estop.assert_not_called()
+        assert command(arm, "acquire", client="wearer")["status"] == "acquired"
+    finally:
+        await service.close()
+
+
 @pytest.mark.parametrize(
     ("replay", "simulation", "ip", "recorded", "hardware"),
     [

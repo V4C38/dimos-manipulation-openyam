@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dimos.ar.manipulation.model_config import safe_openyam_model
 from dimos.control.coordinator import TaskConfig
 from dimos.control.tasks.trajectory_task.trajectory_task import joint_trajectory_task
 from dimos.core.coordination.blueprints import Blueprint, autoconnect
@@ -31,6 +32,16 @@ from openyam_coordinator_agentic.workspace_module import (
 )
 
 
+def scaled_approach_config(config: OpenYamWorkspaceConfig) -> dict:
+    """Apply the bench speed scale once for both the owner and planning worker."""
+    return config.approach_planning.model_dump() | {
+        "approach_speed_m_s": config.approach_planning.approach_speed_m_s * config.arm_speed_scale,
+        "approach_acceleration_m_s2": (
+            config.approach_planning.approach_acceleration_m_s2 * config.arm_speed_scale**2
+        ),
+    }
+
+
 def make_openyam_grasp_graspgenx(
     config: OpenYamWorkspaceConfig,
     *,
@@ -58,6 +69,9 @@ def make_openyam_grasp_graspgenx(
         }
     )
     model.model = config.planning_model(model.model)
+    # Plan within the same native command limits enforced by the controller.
+    # The calibrated collision URDF can otherwise advertise a wider interval.
+    model = safe_openyam_model(model)
     if following:
         from dimos.ar.manipulation.payload import split_finger_sweeps
 
@@ -90,12 +104,7 @@ def make_openyam_grasp_graspgenx(
         "grasp_verification": config.grasp_execution.grasp_verification.model_dump()
         | {"empty_epsilon": config.empty_epsilon},
     }
-    approach = config.approach_planning.model_dump() | {
-        "approach_speed_m_s": config.approach_planning.approach_speed_m_s * config.arm_speed_scale,
-        "approach_acceleration_m_s2": (
-            config.approach_planning.approach_acceleration_m_s2 * config.arm_speed_scale**2
-        ),
-    }
+    approach = scaled_approach_config(config)
     runtime_env = (
         {}
         if config.runtime_environment is None
@@ -128,6 +137,7 @@ def make_openyam_grasp_graspgenx(
             gripper=config.gripper,
             grasp_frame_to_tcp=config.grasp_frame_to_tcp,
             support_plane_z_m=config.bench_top_z_m,
+            camera_position_m=config.camera_translation_m,
             max_scene_skew_s=config.perception.max_rgb_depth_skew_s,
             quality=config.grasp_quality,
             **execution,

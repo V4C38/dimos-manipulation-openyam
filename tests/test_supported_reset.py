@@ -28,6 +28,149 @@ def bench():
     )
 
 
+@pytest.mark.parametrize("existing", [True, False])
+def test_pickup_updates_selected_proxy_from_fresh_observation(monkeypatch, existing):
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from openyam_coordinator_agentic.blueprints.ar import ARCheckedManipulationModule
+    from openyam_coordinator_agentic.placement_preview import PlacementPath
+
+    source = np.eye(4)
+    source[:3, 3] = [.1, -.25, .03]
+    grasp = PoseStamped(frame_id="world", position=[.1, -.25, .08])
+    path = PlacementPath(grasp, grasp, grasp, None, None, "object", (.04, .05, .06),
+                         np.linalg.inv(pose_matrix(grasp)) @ source)
+    old = released_box("object", path.box_size, "world", np.eye(4))
+    old.name = "observed:object"
+    placed = released_box("object", path.box_size, "world", np.eye(4))
+    other = released_box("other", path.box_size, "world", np.eye(4))
+    monitor = Mock()
+    original = ([old] if existing else []) + [placed, other]
+    monitor.world.get_obstacles.side_effect = lambda: (
+        [monitor.update_obstacle.call_args.args[0] if existing else monitor.add_obstacle.call_args.args[0], other]
+        if (monitor.update_obstacle.called if existing else monitor.add_obstacle.called) else original
+    )
+    monitor.update_obstacle.return_value = True
+    monitor.add_obstacle.return_value = "observed:object"
+    monitor.remove_obstacle.return_value = True
+    context = SimpleNamespace(identity=("task", 1), group_id="arm")
+    runtime = SimpleNamespace(lock=threading.RLock(), tasks=SimpleNamespace(lock=threading.RLock()),
+                              task_read=Mock(return_value=context),
+                              task_command=Mock(return_value={"plan_id": "new"}))
+    owner = SimpleNamespace(_world_monitor=monitor, _runtime=runtime,
+                            _adapter=SimpleNamespace(scene_update_lock=threading.RLock()),
+                            _pickup_contact=None)
+
+    ARCheckedManipulationModule.ar_prepare_pick_transit(owner, context, path)
+
+    update = monitor.update_obstacle if existing else monitor.add_obstacle
+    fresh = update.call_args.args[0]
+    assert fresh.name == "observed:object"
+    assert fresh.pose.position.to_list() == pytest.approx(source[:3, 3])
+    assert fresh.dimensions == path.box_size
+    monitor.remove_obstacle.assert_called_once_with("placed:object")
+    assert runtime.task_command.call_args.kwargs["pickup_geometry"] is fresh
+    assert owner._pickup_contact == (context, fresh)
+
+
+def test_pickup_does_not_change_scene_for_retired_task(monkeypatch):
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from openyam_coordinator_agentic.blueprints.ar import ARCheckedManipulationModule
+    from openyam_coordinator_agentic.placement_preview import PlacementPath
+
+    pose = PoseStamped(frame_id="world")
+    path = PlacementPath(pose, pose, pose, None, None, "object", (.04, .05, .06), np.eye(4))
+    monitor = Mock()
+    runtime = SimpleNamespace(lock=threading.RLock(), tasks=SimpleNamespace(lock=threading.RLock()),
+                              task_read=Mock(side_effect=ValueError("retired")))
+    owner = SimpleNamespace(_world_monitor=monitor, _runtime=runtime,
+                            _adapter=SimpleNamespace(scene_update_lock=threading.RLock()))
+    with pytest.raises(ValueError, match="retired"):
+        ARCheckedManipulationModule.ar_prepare_pick_transit(owner, object(), path)
+    monitor.add_obstacle.assert_not_called()
+    monitor.update_obstacle.assert_not_called()
+    monitor.remove_obstacle.assert_not_called()
+
+
+def test_retired_pickup_does_not_reinstall_contact_after_planning(monkeypatch):
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from openyam_coordinator_agentic.blueprints.ar import ARCheckedManipulationModule
+    from openyam_coordinator_agentic.placement_preview import PlacementPath
+
+    pose = PoseStamped(frame_id="world")
+    path = PlacementPath(pose, pose, pose, None, None, "object", (.04, .05, .06), np.eye(4))
+    monitor = Mock()
+    monitor.world.get_obstacles.return_value = []
+    monitor.add_obstacle.return_value = "observed:object"
+    context = SimpleNamespace(identity=("task", 1), group_id="arm")
+    runtime = SimpleNamespace(lock=threading.RLock(), tasks=SimpleNamespace(lock=threading.RLock()),
+                              task_read=Mock(side_effect=[context, ValueError("retired")]),
+                              task_command=Mock(return_value={"plan_id": "new"}))
+    owner = SimpleNamespace(_world_monitor=monitor, _runtime=runtime,
+                            _adapter=SimpleNamespace(scene_update_lock=threading.RLock()),
+                            _pickup_contact=None)
+    ARCheckedManipulationModule.ar_prepare_pick_transit(owner, context, path)
+    assert owner._pickup_contact is None
+
+
+def test_pickup_older_than_native_scene_requests_reacquisition(monkeypatch):
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from openyam_coordinator_agentic.blueprints.ar import ARCheckedManipulationModule
+    from openyam_coordinator_agentic.placement_preview import (
+        PlacementPath,
+        PreviewCandidatesExhausted,
+    )
+
+    pose = PoseStamped(frame_id="world")
+    path = PlacementPath(pose, pose, pose, None, None, "object", (.04, .05, .06), np.eye(4),
+                         observation_revision=3)
+    monitor = Mock()
+    context = SimpleNamespace(identity=("task", 1), group_id="arm")
+    runtime = SimpleNamespace(lock=threading.RLock(), tasks=SimpleNamespace(lock=threading.RLock()),
+                              task_read=Mock(return_value=context), task_command=Mock())
+    owner = SimpleNamespace(_world_monitor=monitor, _runtime=runtime,
+                            _adapter=SimpleNamespace(scene_update_lock=threading.RLock()),
+                            _pickup_scene_revisions={"object": 4}, _pickup_contact=None)
+    with pytest.raises(PreviewCandidatesExhausted, match="superseded"):
+        ARCheckedManipulationModule.ar_prepare_pick_transit(owner, context, path)
+    monitor.update_obstacle.assert_not_called()
+    monitor.add_obstacle.assert_not_called()
+    runtime.task_command.assert_not_called()
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("rollback_ok", [True, False])
+def test_pickup_scene_failure_rolls_back_or_clears_contact(monkeypatch, existing, rollback_ok):
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from openyam_coordinator_agentic.blueprints.ar import ARCheckedManipulationModule
+    from openyam_coordinator_agentic.placement_preview import PlacementPath
+
+    pose = PoseStamped(frame_id="world", position=[.1, 0, .03])
+    path = PlacementPath(pose, pose, pose, None, None, "object", (.04, .05, .06), np.eye(4))
+    old = released_box("object", path.box_size, "world", np.eye(4))
+    old.name = "observed:object"
+    placed = released_box("object", path.box_size, "world", np.eye(4))
+    monitor = Mock()
+    monitor.world.get_obstacles.return_value = ([old] if existing else []) + [placed]
+    monitor.add_obstacle.return_value = "observed:object"
+    monitor.update_obstacle.side_effect = [True, rollback_ok] if existing else None
+    monitor.remove_obstacle.side_effect = [False] if existing else [False, rollback_ok]
+    context = SimpleNamespace(identity=("task", 1), group_id="arm")
+    old_contact = (context, old)
+    runtime = SimpleNamespace(lock=threading.RLock(), tasks=SimpleNamespace(lock=threading.RLock()),
+                              task_read=Mock(return_value=context), task_command=Mock())
+    owner = SimpleNamespace(_world_monitor=monitor, _runtime=runtime,
+                            _adapter=SimpleNamespace(scene_update_lock=threading.RLock()),
+                            _pickup_contact=old_contact)
+    with pytest.raises(RuntimeError, match="released collision"):
+        ARCheckedManipulationModule.ar_prepare_pick_transit(owner, context, path)
+    assert owner._pickup_contact == (old_contact if rollback_ok else None)
+    if existing:
+        assert monitor.update_obstacle.call_args_list[-1].args[0] is old
+    else:
+        assert monitor.remove_obstacle.call_args_list[-1].args[0] == "observed:object"
+    runtime.task_command.assert_not_called()
+
+
 def test_reset_candidates_start_at_nearest_in_bounds_and_preserve_box_rotation():
     carried = np.eye(4)
     carried[:3, 3] = [.4, .11, .13]
@@ -48,15 +191,23 @@ def test_native_commanded_reset_does_not_wait_for_retired_application(monkeypatc
 
     actions = Mock()
     runtime = actions.runtime
-    runtime.fresh_gripper.side_effect = lambda _: (time.time(), 1.0)
-    runtime.task_command.side_effect = [{"status": "completed"}, {"status": "absent"}, {"status": "completed"}]
-    runtime.task_read.side_effect = [None, contact]
+    dispatched_at = time.time()
+    runtime.fresh_gripper.side_effect = [(dispatched_at - .001, 1.0), (dispatched_at + .001, 1.0)]
+    runtime.task_command.side_effect = [
+        {"status": "completed", "dispatched_at": dispatched_at},
+        {"status": "absent"},
+        {"status": "completed"},
+    ]
+    runtime.task_read.side_effect = lambda context, action, _body: (
+        context if action == "task_context" else contact
+    )
     actions.zero.return_value = {"status": "completed"}
     owner = SimpleNamespace(
         _runtime=runtime, _adapter=SimpleNamespace(payload=object()),
         _recover_open_pickup_contact=actions.pickup_contact, require_reset_release=actions.verify,
         _withdraw_commanded_reset_contact=actions.withdraw,
-        _publish_commanded_reset_open=actions.publish,
+        _publish_reset_open=actions.publish,
+        _reset_release_speeds={},
         reset_recovery_ready=Mock(side_effect=AssertionError("retired application gate")),
     )
 
@@ -66,9 +217,11 @@ def test_native_commanded_reset_does_not_wait_for_retired_application(monkeypatc
 
     names = [entry[0] for entry in actions.mock_calls]
     assert names == [
-        "runtime.reserve_task", "runtime.task_command", "runtime.task_read", "runtime.fresh_gripper",
+        "runtime.reserve_task", "runtime.task_command",
+        "runtime.task_read", "runtime.fresh_gripper", "runtime.task_read", "runtime.fresh_gripper",
         "publish",
-        "runtime.task_command", "runtime.task_command", "pickup_contact", "runtime.task_read",
+        "runtime.task_command", "runtime.task_command",
+        "pickup_contact", "runtime.task_read", "runtime.task_read",
         *(["withdraw"] if contact else []),
         "runtime.retire_task", "zero", "verify",
     ]
@@ -229,6 +382,44 @@ def test_fresh_open_jaws_reconcile_an_uncertain_attachment_without_motion():
     engine._set_down_for_reset.assert_not_called()
 
 
+def test_automatic_recovery_uses_refined_native_geometry_with_the_same_attachment_revision(monkeypatch):
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from openyam_coordinator_agentic.blueprints.ar import ARCheckedManipulationModule
+
+    source = rigid_matrix(np.eye(4))
+    held = HeldObject("apple", 1, source, (.06, .06, .06), 2)
+    native = SimpleNamespace(
+        object_id=held.object_id, revision=held.attachment_revision,
+        xyz=(.012, -.003, .005), rpy=(0., 0., .4), size=(.07, .06, .05),
+    )
+    attachment = Mock()
+    attachment.ar_reset_held_object.return_value = (held, source)
+    prepare = Mock(return_value=(WorkflowOutcome.ok("Jaws clear"), None))
+    owner = SimpleNamespace(
+        config=SimpleNamespace(obstacles=[bench()]),
+        _runtime=Mock(),
+        _adapter=SimpleNamespace(payload=native),
+        _reset_attachment=attachment,
+        _reset_workflow=SimpleNamespace(prepare_supported_reset=prepare),
+        _publish_reset_open=Mock(),
+        _reset_release_speeds={},
+        reset_recovery_ready=Mock(side_effect=AssertionError("retired application gate")),
+        require_reset_release=Mock(),
+    )
+    done = ARCheckedManipulationModule.prepare_routine_zero(
+        owner, "operator", "arm", "epoch", lambda: {"status": "completed"}, speed_scale=.4,
+    )
+
+    assert done["status"] == "completed"
+    _, geometry, _, actual_source = prepare.call_args.args
+    assert actual_source == source
+    assert geometry.attachment_revision == held.attachment_revision
+    assert geometry.box_size == native.size
+    assert np.asarray(geometry.tcp_from_object)[:3, 3] == pytest.approx(native.xyz)
+    assert geometry.tcp_from_object[0][:2] == pytest.approx((np.cos(.4), -np.sin(.4)))
+    assert owner._reset_release_speeds == {}
+
+
 def test_released_obstacle_is_kept_through_reset_until_camera_corroboration(monkeypatch):
     from pathlib import Path
 
@@ -244,6 +435,7 @@ def test_released_obstacle_is_kept_through_reset_until_camera_corroboration(monk
     runtime.lock = threading.RLock()
     runtime.operation.id = runtime.session.token = runtime.following_tail = None
     runtime._pending_native = runtime._return_thread = runtime._retreat_contact = None
+    runtime.adapter.payload = None
     runtime.tasks.current = None
     runtime.planning.locked.return_value = False
     attachment = Mock()
@@ -259,25 +451,31 @@ def test_released_obstacle_is_kept_through_reset_until_camera_corroboration(monk
     ]
     evidence = Mock()
     empty = ReleasedFootprintEvidence("placed:apple", None)
-    evidence.corroborate_released_footprints.side_effect = [[], [empty], [empty]]
+    evidence.corroborate_released_footprints.side_effect = [[], [empty]]
     owner = SimpleNamespace(
         config=SimpleNamespace(obstacles=[bench()]),
         _runtime=runtime,
         _adapter=SimpleNamespace(payload=None, scene_update_lock=threading.RLock()),
         _world_monitor=world_monitor,
         _reset_workflow=SimpleNamespace(prepare_supported_reset=prepare),
+        _publish_reset_open=Mock(),
         _recover_open_pickup_contact=Mock(),
         _reset_attachment=attachment,
+        _reset_release_speeds={},
         reset_recovery_ready=attachment.ar_spatial_quiescent,
         _released_footprint_evidence=evidence,
         require_reset_release=Mock(),
+        _released_scene_lock=threading.Lock(),
+        _released_scene_wake=threading.Event(),
     )
+    owner._reconcile_released_scene = lambda: ARCheckedManipulationModule._reconcile_released_scene(owner)
+    owner._released_scene_idle = lambda: ARCheckedManipulationModule._released_scene_idle(owner)
     method = ARCheckedManipulationModule.prepare_routine_zero
     first_zero = Mock(side_effect=ValueError("Could not reach Reset"))
     with pytest.raises(ValueError, match="Could not reach Reset"):
         method(owner, "operator", "arm", "epoch", first_zero, speed_scale=.4)
     owner._world_monitor.remove_obstacle.assert_not_called()
-    attachment.ar_record_reset_release.assert_called_once_with(held)
+    owner._publish_reset_open.assert_called_once()
     assert evidence.record_released_object.call_args.args[:3] == (
         "apple", (0.0, 0.0, 0.0), held.box_size,
     )
@@ -290,12 +488,15 @@ def test_released_obstacle_is_kept_through_reset_until_camera_corroboration(monk
     reconcile = ARCheckedManipulationModule.ar_reconcile_released_scene
     reconcile(owner)
     owner._world_monitor.remove_obstacle.assert_not_called()
+    evidence.confirm_reconciled_footprints.assert_not_called()
     runtime.operation.id = "competing-motion"
     reconcile(owner)
     owner._world_monitor.remove_obstacle.assert_not_called()
+    assert owner._released_scene_wake.is_set()
     runtime.operation.id = None
     reconcile(owner)
     owner._world_monitor.remove_obstacle.assert_called_once_with("placed:apple")
+    evidence.confirm_reconciled_footprints.assert_called_once_with([empty])
 
 
 @pytest.mark.parametrize("changed", [None, "scene", "arm", "ownership"])
@@ -303,13 +504,12 @@ def test_released_obstacle_is_kept_through_reset_until_camera_corroboration(monk
 def test_checked_release_prepares_only_from_the_attained_snapshot(monkeypatch, changed, home_only):
     monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
     from openyam_coordinator_agentic.blueprints import ar
-
     context = SimpleNamespace(group_id="arm", identity=("release", 1))
-    pose = PoseStamped(frame_id="world")
+    pose = PoseStamped(ts=10., frame_id="world")
     target = PoseStamped(frame_id="world", position=[0, 0, .06])
     obstacle = released_box("object", (.04, .05, .06), "world", np.eye(4))
     arm = [
-        SimpleNamespace(joints=SimpleNamespace(name=["j1"], position=[angle]))
+        SimpleNamespace(joints=SimpleNamespace(ts=11., name=["j1"], position=[angle]))
         for angle in (.25, .28 if changed == "arm" else .25)
     ]
     reset_target = SimpleNamespace(name=["j1"], position=[.6])
@@ -331,7 +531,10 @@ def test_checked_release_prepares_only_from_the_attained_snapshot(monkeypatch, c
     owner = SimpleNamespace(
         _runtime=runtime, _adapter=adapter, config=SimpleNamespace(model=object()),
         _placement_rest=Mock(return_value=ready_target),
-        _reset_release_speed=(context, .55),
+        _reset_release_speeds={context.identity: .55},
+        _released_footprint_evidence=SimpleNamespace(
+            placement_support=Mock(side_effect=AssertionError("Late destination RGB-D request")),
+        ),
     )
     def checked_plan(_worker, _model, feedback, *_args, retain, retain_return, return_speed_scale, rest, **_kwargs):
         assert return_speed_scale == (.55 if home_only else .35)
@@ -355,9 +558,8 @@ def test_checked_release_prepares_only_from_the_attained_snapshot(monkeypatch, c
         assert check() is target
         assert owner._checked_rest.context is context
         assert owner._checked_rest.evidence[2] == b"unloaded"
-        runtime.task_command.assert_called_once_with(
-            context, "prepare_payload_release", {"obstacle": obstacle, "release_start": {"j1": .25}},
-        )
+        body = {"obstacle": obstacle, "release_start": {"j1": .25}}
+        runtime.task_command.assert_called_once_with(context, "prepare_payload_release", body)
 
         result = ar.ARCheckedManipulationModule.ar_task_command(
             owner, context, "plan_to_joints", {"joints": {"j1": .6 if home_only else .4}, "speed_scale": .55 if home_only else .35},
@@ -398,7 +600,8 @@ def test_checked_withdrawal_is_single_use_and_bound_to_its_target(monkeypatch):
     assert owner._runtime.task_command.call_args.kwargs == {}
 
 
-def test_occupied_release_installs_observed_collision_box_before_retiring_proxy(monkeypatch):
+@pytest.mark.parametrize("newer_scene", [False, True])
+def test_occupied_release_installs_observed_collision_box_before_retiring_proxy(monkeypatch, newer_scene):
     monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
     from openyam_coordinator_agentic.blueprints.ar import ARCheckedManipulationModule
     from openyam_coordinator_agentic.dense_scene_registration import (
@@ -417,18 +620,30 @@ def test_occupied_release_installs_observed_collision_box_before_retiring_proxy(
     runtime.lock = threading.RLock()
     runtime.tasks.current = runtime.operation.id = runtime.session.token = None
     runtime.following_tail = runtime._pending_native = runtime._return_thread = runtime._retreat_contact = None
+    runtime.adapter.payload = None
     runtime.planning.locked.return_value = False
     owner = SimpleNamespace(
         _runtime=runtime, _world_monitor=monitor,
         _adapter=SimpleNamespace(scene_update_lock=threading.RLock()),
         _released_footprint_evidence=SimpleNamespace(
             corroborate_released_footprints=lambda _: [ReleasedFootprintEvidence(release.name, proof)],
+            released_footprint_evidence_current=lambda _: True,
+            confirm_reconciled_footprints=Mock(),
         ),
+        _released_scene_lock=threading.Lock(),
+        _pickup_scene_revisions={"object": 6} if newer_scene else {},
     )
+    owner._reconcile_released_scene = lambda: ARCheckedManipulationModule._reconcile_released_scene(owner)
+    owner._released_scene_idle = lambda: ARCheckedManipulationModule._released_scene_idle(owner)
     ARCheckedManipulationModule.ar_reconcile_released_scene(owner)
 
     actions = [item for item in monitor.mock_calls if item[0] in {"add_obstacle", "remove_obstacle"}]
+    if newer_scene:
+        assert actions == []
+        assert owner._pickup_scene_revisions["object"] == 6
+        return
     assert [item[0] for item in actions] == ["add_obstacle", "remove_obstacle"]
+    assert owner._pickup_scene_revisions["object"] == 5
     replacement = actions[0].args[0]
     assert replacement.name == "observed:object"
     assert replacement.pose.x == pytest.approx(.015)
@@ -503,8 +718,8 @@ def test_reset_inherits_only_confirmed_open_pickup_contact(monkeypatch, unrelate
     assert scoped[0].touch_links == ("finger",)
 
 
-@pytest.mark.parametrize("covered", [False, True])
-def test_lift_retires_source_box_only_with_covered_empty_evidence(monkeypatch, covered):
+@pytest.mark.parametrize("state", ["verified", "changed", "other_payload", "other_owner", "no_payload"])
+def test_verified_lift_retires_only_the_exact_source_box(monkeypatch, state):
     import time
 
     monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
@@ -514,27 +729,190 @@ def test_lift_retires_source_box_only_with_covered_empty_evidence(monkeypatch, c
     context = TaskContext("task", 4, "actor", "arm", "epoch", time.monotonic() + 1)
     source = released_box("object", (.04, .05, .06), "world", np.eye(4))
     source.name = "observed:object"
-    after = source.pose.ts + 1
+    other = released_box("other", (.04, .05, .06), "world", np.eye(4))
+    current_source = source
+    if state == "changed":
+        current_source = released_box("object", (.04, .05, .06), "world", np.eye(4))
+        current_source.name = source.name
+        current_source.pose.position.x = .1
     monitor = Mock()
-    monitor.world.get_obstacles.return_value = [source]
+    monitor.world.get_obstacles.return_value = [current_source, other]
+    owner_context = context if state != "other_owner" else TaskContext(
+        "other", 4, "actor", "arm", "epoch", time.monotonic() + 1,
+    )
+    payload = None if state == "no_payload" else SimpleNamespace(
+        object_id="other" if state == "other_payload" else "object",
+    )
     owner = SimpleNamespace(
-        _pickup_contact=(context, source), _world_monitor=monitor,
-        _released_footprint_evidence=SimpleNamespace(
-            source_support_clear=Mock(return_value=covered),
-        ),
-        _runtime=SimpleNamespace(lock=threading.RLock(), task_read=Mock(return_value=context)),
+        _pickup_contact=(owner_context, source), _world_monitor=monitor,
+        _runtime=SimpleNamespace(lock=threading.RLock(), tasks=SimpleNamespace(lock=threading.RLock()),
+                                 task_read=Mock(return_value=context)),
         _adapter=SimpleNamespace(
             scene_update_lock=threading.RLock(),
-            payload=SimpleNamespace(object_id="object"),
+            payload=payload,
         ),
     )
-    ARCheckedManipulationModule._retire_observed_source(owner, context, after)
-    assert owner._released_footprint_evidence.source_support_clear.call_args.kwargs == {
-        "full_coverage_after": after,
-    }
-    if covered:
+    ARCheckedManipulationModule._retire_observed_source(owner, context)
+    if state == "verified":
         monitor.remove_obstacle.assert_called_once_with("observed:object")
         assert owner._pickup_contact is None
     else:
         monitor.remove_obstacle.assert_not_called()
-        assert owner._pickup_contact == (context, source)
+        assert owner._pickup_contact == (owner_context, source)
+
+
+def test_reset_contact_tries_checked_diagonal_after_straight_exits_fail(monkeypatch):
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from openyam_coordinator_agentic.blueprints import ar
+
+    pose = PoseStamped(frame_id="world", position=[0, 0, .1], orientation=[0, 0, 0, 1])
+    context = SimpleNamespace(group_id="manipulator")
+    gateway = SimpleNamespace(
+        context=context, current=Mock(return_value=True),
+        move_to_contact=Mock(return_value=SimpleNamespace(success=True)),
+    )
+    gateway.read = Mock(side_effect=lambda *_: gateway.move_to_contact.called)
+    monkeypatch.setattr(ar, "WorkflowGateway", lambda *_: gateway)
+    checked = Mock(side_effect=[ValueError("tool blocked"), ValueError("vertical blocked"), None])
+
+    def check(_context, obstacle, target, reached, *, home_only):
+        assert obstacle == "selected" and reached is pose and home_only
+        checked()
+        return target
+    owner = SimpleNamespace(
+        config=SimpleNamespace(reset_withdrawal_m=.06),
+        _runtime=SimpleNamespace(config=SimpleNamespace(feedback_max_age_s=1)),
+        measured_group_samples=Mock(return_value=[(0, pose)]),
+        ar_check_release_exit=Mock(side_effect=check),
+    )
+    ar.ARCheckedManipulationModule._withdraw_commanded_reset_contact(owner, context, "selected")
+    assert owner.ar_check_release_exit.call_count == 3
+    goal = gateway.move_to_contact.call_args.args[0]
+    assert goal.position.to_list() == pytest.approx([.09, .09, .1])
+    assert gateway.move_to_contact.call_args.kwargs["retreat_obstacle"] == "selected"
+
+
+def test_reset_contact_does_not_try_another_route_after_failed_motion(monkeypatch):
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from openyam_coordinator_agentic.blueprints import ar
+
+    pose = PoseStamped(frame_id="world", position=[0, 0, .1], orientation=[0, 0, 0, 1])
+    gateway = SimpleNamespace(context=SimpleNamespace(group_id="manipulator"),
+        current=Mock(return_value=True), read=Mock(return_value=False), move_to_contact=Mock(
+        return_value=SimpleNamespace(success=False, message="preempted", error_code="EXECUTION_FAILED")))
+    monkeypatch.setattr(ar, "WorkflowGateway", lambda *_: gateway)
+    owner = SimpleNamespace(
+        config=SimpleNamespace(reset_withdrawal_m=.06),
+        _runtime=SimpleNamespace(config=SimpleNamespace(feedback_max_age_s=1)),
+        measured_group_samples=Mock(return_value=[(0, pose)]),
+        ar_check_release_exit=Mock(side_effect=lambda _c, _o, target, _r, **_kw: target),
+    )
+    with pytest.raises(ar.ManipulationError, match="preempted"):
+        ar.ARCheckedManipulationModule._withdraw_commanded_reset_contact(
+            owner, SimpleNamespace(group_id="manipulator"), "selected",
+        )
+    assert owner.ar_check_release_exit.call_count == 1
+    assert gateway.move_to_contact.call_count == 1
+
+
+def test_reset_contact_rechecks_fresh_pose_after_undispatched_planning_failure(monkeypatch):
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from openyam_coordinator_agentic.blueprints import ar
+
+    poses = [PoseStamped(frame_id="world", position=[x, 0, .1], orientation=[0, 0, 0, 1])
+             for x in (0, .003)]
+    context = SimpleNamespace(group_id="manipulator")
+    gateway = SimpleNamespace(context=context, current=Mock(return_value=True),
+        move_to_contact=Mock(side_effect=[
+            SimpleNamespace(success=False, error_code="PLANNING_FAILED", message="no path"),
+            SimpleNamespace(success=True),
+        ]))
+    gateway.read = Mock(side_effect=lambda *_: gateway.move_to_contact.call_count == 2)
+    monkeypatch.setattr(ar, "WorkflowGateway", lambda *_: gateway)
+    owner = SimpleNamespace(
+        config=SimpleNamespace(reset_withdrawal_m=.06),
+        _runtime=SimpleNamespace(config=SimpleNamespace(feedback_max_age_s=1)),
+        measured_group_samples=Mock(side_effect=[[(0, poses[0])], [(1, poses[1])]]),
+        ar_check_release_exit=Mock(side_effect=lambda _c, _o, target, _r, **_kw: target),
+    )
+    ar.ARCheckedManipulationModule._withdraw_commanded_reset_contact(owner, context, "selected")
+    assert owner.measured_group_samples.call_count == 2
+    assert owner.ar_check_release_exit.call_args_list[1].args[3] is poses[1]
+    assert gateway.move_to_contact.call_count == 2
+
+
+def test_reset_rechecks_pickup_contact_when_feedback_changes_during_collision_check(monkeypatch):
+    import pickle
+
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from dimos.ar.manipulation.task import TaskContext
+    from openyam_coordinator_agentic.blueprints import ar
+
+    deadline = time.monotonic() + 10
+    old = TaskContext("pickup", 1, "old", "arm", "epoch", deadline)
+    reset = TaskContext("reset", 2, "native", "arm", "epoch", deadline)
+    source = released_box("object", (.04, .05, .06), "world", np.eye(4))
+    source.name = "observed:object"
+    scene = pickle.dumps(([source], None), protocol=5)
+    worker = Mock()
+    worker.call.side_effect = [False, True, False, True]
+    states = [SimpleNamespace(joints=SimpleNamespace(name=["j1"], position=[q]))
+              for q in (.2, .23, .23, .23)]
+    runtime = SimpleNamespace(
+        lock=threading.RLock(), _retreat_contact=None,
+        fresh_gripper=Mock(return_value=(time.time(), .99)),
+        fresh=Mock(side_effect=states), task_read=Mock(return_value=reset),
+    )
+    owner = SimpleNamespace(
+        _pickup_contact=(old, source), _runtime=runtime,
+        _adapter=SimpleNamespace(payload=None, scene_snapshot=Mock(return_value=scene),
+                                 _get_worker=Mock(return_value=worker)),
+        config=SimpleNamespace(model=object()),
+    )
+    monkeypatch.setattr(ar, "split_finger_sweeps", lambda model: (model, ("finger",)))
+    ar.ARCheckedManipulationModule._recover_open_pickup_contact(owner, reset)
+    assert worker.call.call_count == 4
+    assert worker.call.call_args_list[2].args[1].position == [.23]
+    assert runtime._retreat_contact.geometry is source
+
+
+
+
+def test_reset_renews_until_retired_without_waiting_for_stalled_renewal(monkeypatch):
+    monkeypatch.setenv("OPENYAM_WORKSPACE_CONFIG", "docs/workspace/openyam_bench.json")
+    from openyam_coordinator_agentic.blueprints import ar
+
+    monkeypatch.setattr(ar, "_RESET_HEARTBEAT_INTERVAL_S", .01)
+    entered, unblock = threading.Event(), threading.Event()
+    runtime = Mock()
+    def renew(_context):
+        entered.set()
+        unblock.wait(2)
+        return False
+    runtime.heartbeat_task.side_effect = renew
+    runtime.task_read.side_effect = lambda context, action, _body: (
+        context if action == "task_context" else "placed:object"
+    )
+    dispatched = time.time()
+    runtime.fresh_gripper.return_value = (dispatched + .001, 1.0)
+    runtime.task_command.side_effect = [
+        {"status": "completed", "dispatched_at": dispatched}, {"status": "absent"},
+    ]
+    def withdraw(*_args):
+        assert entered.wait(1)
+    owner = SimpleNamespace(
+        _runtime=runtime, _adapter=SimpleNamespace(payload=None),
+        _recover_open_pickup_contact=Mock(), require_reset_release=Mock(),
+        _withdraw_commanded_reset_contact=withdraw, _publish_reset_open=Mock(),
+        _reset_release_speeds={},
+    )
+    try:
+        started = time.monotonic()
+        ar.ARCheckedManipulationModule.prepare_commanded_zero(
+            owner, "operator", "arm", None, lambda: {"status": "completed"}, speed_scale=.75,
+        )
+        assert time.monotonic() - started < 1
+        runtime.retire_task.assert_called_once()
+        assert runtime.heartbeat_task.call_args.args[0].identity == runtime.reserve_task.call_args.args[0].identity
+    finally:
+        unblock.set()

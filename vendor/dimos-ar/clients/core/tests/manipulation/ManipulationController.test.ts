@@ -57,6 +57,21 @@ it("defers selected gripper intent and uses the injected stop owner", () => {
   f.core.action("estop"); expect(f.stop).toHaveBeenCalledOnce();
 });
 
+it("routes the Stop button to ordinary cancel and accepts a new interaction", () => {
+  const f = fixture();
+  f.core.setSelected(true);
+  expect(f.core.interaction.begin()).toBe(true);
+  f.core.action("stop");
+  const cancel = f.sent.at(-1);
+  expect(cancel.action).toBe("cancel");
+  expect(f.stop).not.toHaveBeenCalled();
+  f.reply(cancel, { status: "aborted" });
+  f.core.tick();
+  expect(f.core.interaction.snapshot().stopped).not.toBe(true);
+  expect(f.core.interaction.begin()).toBe(true);
+  expect(f.sent.some(command => command.action === "resume")).toBe(false);
+});
+
 it("keeps preview playing across identical target snapshots", () => {
   const f = fixture();
   const pose = { position: [0, 0, .3], orientation: [0, 0, 0, 1] } as any;

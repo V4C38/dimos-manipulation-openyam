@@ -1,5 +1,6 @@
 """Collision geometry in TCP coordinates for grasp and insertion filtering."""
 
+from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -9,6 +10,7 @@ import numpy as np
 from scipy.spatial import ConvexHull, cKDTree
 import trimesh
 
+from dimos.manipulation.grasp_verification import GraspVerificationConfig
 from openyam_coordinator_agentic.collision_model import STROKE_M, origin_matrix
 
 _SHELL_HEIGHT = np.linspace(-1, 1, 1900)
@@ -56,7 +58,9 @@ class _PadPlanes:
 
 
 class GripperGeometry:
-    def __init__(self, model_path: Path) -> None:
+    def __init__(
+        self, model_path: Path, verification: GraspVerificationConfig | None = None,
+    ) -> None:
         root = ET.parse(model_path).getroot()
         tip_joint = root.find("joint[@name='gripper_tip_joint']")
         gripper_link = root.find("link[@name='gripper']")
@@ -111,18 +115,44 @@ class GripperGeometry:
             raise ValueError("OpenYAM manufacturer finger meshes are missing")
 
         self.parts: list[tuple[str, np.ndarray, np.ndarray]] = []
+        minimum_opening = (
+            max(0.0, verification.open_position - verification.open_tolerance)
+            if verification is not None and verification.enabled else 0.0
+        )
+        self._insertion_parts: list[tuple[str, np.ndarray, np.ndarray]] = []
         housing = False
         for collision in gripper_link.findall("collision"):
             name = collision.get("name", "")
             part = convex_part(name, np.asarray(mesh_in_tcp(collision).vertices))
             self.parts.append(part)
+            # Authored jaw hulls cover open geometry plus a full inward stroke.
+            # Remove only the part of that stroke the verified opening excludes.
+            # Translating a convex hull by d adds n·d to its support along n.
+            if name.startswith(("tip_left_sweep_", "tip_right_sweep_")):
+                inward = STROKE_M if name.startswith("tip_left_") else -STROKE_M
+                planes = part[2].copy()
+                planes[:, 3] += minimum_opening * np.maximum(0, inward * planes[:, 1])
+                self._insertion_parts.append((name, part[1], planes))
+            else:
+                self._insertion_parts.append(part)
             if name == "gripper_cad":
                 housing = True
                 self._stationary_parts.append(part)
         if not housing:
             raise ValueError("Gripper housing collision geometry is missing")
+        # At contact the physical fingers can sweep their complete stroke.
+        self._insertion_contact_parts = self._insertion_parts + [
+            part for part in self._stationary_parts if part[0] != "gripper_cad"
+        ]
         self.vertices = np.concatenate([part[1] for part in self.parts])
         self._stationary_vertices = np.concatenate([part[1] for part in self._stationary_parts])
+
+    def with_unverified_opening(self) -> "GripperGeometry":
+        """Share the CAD with advisory queries whose jaw aperture is unknown."""
+        geometry = copy(self)
+        geometry._insertion_parts = geometry.parts
+        geometry._insertion_contact_parts = geometry.parts
+        return geometry
 
     def validate_capture(self, gripper: dict, grasp_frame_to_tcp: list) -> None:
         grasp_from_gripper = np.asarray(grasp_frame_to_tcp) @ np.linalg.inv(self.gripper_from_tcp)
@@ -289,13 +319,18 @@ class GripperGeometry:
         # object exclusion removed its depth pixels.
         if self.support_clearance(tcp_pose, support_z, stationary_close=stationary_close) < clearance:
             return "support_plane_collision"
-        parts = self._stationary_parts if stationary_close else self.parts
         for distance in np.linspace(
             0, approach_distance, int(np.ceil(approach_distance / step)) + 1
         ):
             if sample_checks is not None and distance in sample_checks:
                 reason = sample_checks[distance]
             else:
+                if stationary_close:
+                    parts = self._stationary_parts
+                elif approach_distance == 0:
+                    parts = self.parts
+                else:
+                    parts = self._insertion_parts if distance else self._insertion_contact_parts
                 position = tcp_pose[:3, 3] + rotation[:, 2] * distance
                 reason = self._obstruction_at_position(
                     position, rotation, parts, scene, scene_tree, object_points, clearance,

@@ -14,6 +14,8 @@ from uuid import uuid4
 
 import numpy as np
 
+from dimos.ar.manipulation.task import TaskTermination
+
 Matrix = tuple[tuple[float, ...], ...]
 
 
@@ -102,6 +104,7 @@ class TaskProgress:
     object_release_verified: bool | None = None
     placement_verified: bool | None = None
     arm_recovery_verified: bool | None = None
+    resting_observation: dict[str, Any] | None = None
 
 
 class PublicationNotStarted(RuntimeError):
@@ -160,12 +163,6 @@ class IntentLedger:
                 return AdmissionResult("stale", reason="observation or frame reference changed")
             if self._active is not None:
                 return AdmissionResult("busy", self._active, "a task owns the robot")
-            if any(
-                item.object_id == staged.object_id
-                and (self._progress[task_id].outcome is None or self._progress[task_id].uncertain)
-                for task_id, item in self._accepted.items()
-            ):
-                return AdmissionResult("busy", reason="previous object outcome remains uncertain")
             self._generation += 1
             intent = AcceptedIntent(
                 task_id=uuid4().hex,
@@ -249,6 +246,7 @@ class IntentLedger:
         self, task_id: str, outcome: str, reason: str = "", *, uncertain: bool = False,
         object_release_verified: bool | None = None, placement_verified: bool | None = None,
         arm_recovery_verified: bool | None = None,
+        resting_observation: dict[str, Any] | None = None,
     ) -> TaskProgress:
         with self._lock:
             previous = self._progress[task_id]
@@ -279,9 +277,10 @@ class IntentLedger:
                 object_release_verified=object_release_verified,
                 placement_verified=placement_verified,
                 arm_recovery_verified=arm_recovery_verified,
+                resting_observation=resting_observation,
             )
             self._progress[task_id] = current
-            if self._active == task_id and not uncertain:
+            if self._active == task_id:
                 self._active = None
             return current
 
@@ -367,7 +366,7 @@ class PreviewIdentity:
 class TaskRuntime(Protocol):
     def ar_task_reserve(self, context: Any) -> Any: ...
     def ar_task_heartbeat(self, context: Any) -> Any: ...
-    def ar_task_retire(self, context: Any) -> Any: ...
+    def ar_task_retire(self, context: Any, termination: TaskTermination | None = None) -> Any: ...
     def ar_task_command(self, context: Any, action: str, body: dict[str, Any]) -> Any: ...
 
 
@@ -403,9 +402,11 @@ class TaskManipulationGateway:
         # Runtime and coordinator repeat the check at adoption/final dispatch.
         return self.runtime.ar_task_command(self.context, action, body)
 
-    def retire(self) -> Any:
+    def retire(self, termination: TaskTermination | None = None) -> Any:
         self._retired.set()
-        return self.runtime.ar_task_retire(self.context)
+        if termination is None:
+            return self.runtime.ar_task_retire(self.context)
+        return self.runtime.ar_task_retire(self.context, termination)
 
     def cancel(self) -> Any:
         return self.retire()

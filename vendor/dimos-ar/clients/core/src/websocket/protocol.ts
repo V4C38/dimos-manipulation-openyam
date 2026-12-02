@@ -1099,7 +1099,7 @@ function decodeInteractionResult(data: Record<string, unknown>): InteractionResu
 
 // Revision-bound manipulation_state.evaluation supplies observational IK previews;
 // only a checked plan can authorize execution.
-// Manipulation observations optionally carry joint_velocities and gripper_target;
+// Manipulation observations optionally carry joint_velocities, gripper_measured_at, and gripper_target;
 // execution_phase (motion/gripper) resolves before the single terminal outcome.
 // See dimos-ar/PROTOCOL.md and ManipulationProtocol.ts for validation.
 function interactionSequence(data: Record<string, unknown>): number { const n = requireInteger(data, "sequence"); if (n < -1) throw new Error("Invalid interaction sequence"); return n; }

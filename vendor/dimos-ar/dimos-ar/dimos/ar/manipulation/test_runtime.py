@@ -111,7 +111,7 @@ def test_controlled_stop_cancels_execution_without_estop_and_rejects_late_author
     module.adapter.cancel.assert_not_called()
 
 
-def test_explicit_spatial_stop_retires_task_and_requires_resume_without_estop():
+def test_explicit_spatial_stop_retires_task_and_allows_next_command_without_resume():
     module = runtime()
     coordinator = Mock()
     module.adapter.module = SimpleNamespace(_control_coordinator=coordinator)
@@ -123,10 +123,11 @@ def test_explicit_spatial_stop_retires_task_and_requires_resume_without_estop():
 
     assert result["status"] == "aborted"
     assert module.tasks.current is None and module.operation.id is None
-    assert module.session.stopped and module.session.stop_confirmed
+    assert not module.session.stopped and module.session.stop_confirmed
     coordinator.task_retire.assert_called_once_with(task)
     module.adapter.cancel.assert_called_once()
     module.adapter.set_estop.assert_not_called()
+    assert command(module, "acquire")["status"] == "acquired"
 
 
 def test_late_disconnect_generation_cannot_retire_a_new_grab(monkeypatch):
@@ -448,12 +449,15 @@ def test_nonresumable_fault_keeps_cached_pose_visible_without_a_fresh_measuremen
     observed = module.adapter.get_state().groups["arm"]
     observed.joints.name, observed.joints.position = ["joint"], [.2]
     observed.gripper_position = .96
+    jaw_ts = time.time() - .1
+    module.adapter.gripper_measurements["arm"] = (jaw_ts, .96)
     module.adapter.get_state().error = None
     module.adapter.protection = {"state": "fault", "reason": "CAN feedback failed", "resumable": False}
 
     state = module.snapshot()
     assert state["observations"]["arm"]["joints"] == {"joint": .2}
     assert state["observations"]["arm"]["measured_at"] is None
+    assert state["observations"]["arm"]["gripper_measured_at"] is None
     assert state["priority_reset"] is True
     assert state["protection"]["reason"] == "CAN feedback failed"
     with pytest.raises(ValueError, match="joint feedback is stale or unavailable"):
@@ -461,7 +465,62 @@ def test_nonresumable_fault_keeps_cached_pose_visible_without_a_fresh_measuremen
 
     module.adapter.protection = {"state": "normal"}
     assert module.fresh("arm") is observed
-    assert module.snapshot()["observations"]["arm"]["measured_at"] is not None
+    feedback = module.snapshot()["observations"]["arm"]
+    assert feedback["measured_at"] is not None
+    assert feedback["gripper_measured_at"] == jaw_ts
+    assert feedback["gripper"] == .96
+
+
+@pytest.mark.parametrize("position, velocity, open_jaws, succeeds", [
+    (0.01, 0.0, True, True),
+    (0.2, 0.0, True, False),
+    (0.01, 0.05, True, False),
+    (0.01, "j6_dither", True, True),
+    (0.01, "moving", True, False),
+    (0.01, 0.0, False, False),
+])
+def test_openyam_launcher_shutdown_quiesces_only_from_supported_reset(
+    position, velocity, open_jaws, succeeds
+):
+    module = runtime()
+    release = Mock(side_effect=None if open_jaws else ValueError("Gripper not clear"))
+    module.adapter.module = SimpleNamespace(
+        priority_reset=True, require_reset_release=release
+    )
+    module.adapter.list_planning_groups = Mock(
+        return_value=[SimpleNamespace(id="arm", joint_names=["joint"])]
+    )
+    state = module.adapter.get_state()
+    state.groups["arm"].joints = SimpleNamespace(
+        name=["joint"], position=[position], velocity=[velocity], ts=0.0,
+    )
+
+    samples = 0
+
+    def feedback():
+        nonlocal samples
+        samples += 1
+        joints = state.groups["arm"].joints
+        joints.ts = time.time()
+        if velocity in ("j6_dither", "moving"):
+            # Logged idle wrist extrema. Apply to a supported pose to replay shutdown.
+            joints.position = [[.00858, .01087][samples % 2]]
+            joints.velocity = [[-.21245, .22711][samples % 2]]
+            if velocity == "moving":
+                joints.position[0] += .001 * samples
+        return state
+
+    module.adapter.get_state.side_effect = feedback
+    if succeeds:
+        assert command(module, "prepare_shutdown", speed_scale=.2)["quiescent"] is True
+        module.adapter.quiesce.assert_called_once()
+    else:
+        with pytest.raises(ValueError, match="WebXR Reset|Gripper not clear"):
+            command(module, "prepare_shutdown", speed_scale=.2)
+        module.adapter.quiesce.assert_not_called()
+        assert not module.session.shutdown
+    module.adapter.execute.assert_not_called()
+    module.adapter.reset.assert_not_called()
 
 
 def zero_fixture(monkeypatch, *, position=0.015, duration=0.2, refresh=True):
@@ -1938,6 +1997,45 @@ def test_blocked_supported_release_leaves_explicit_reset_available():
     assert command(module, "reset_joints")["status"] == "completed"
     assert module._rest_phase == "resting"
     assert events == ["prepare", "prepare", "supported release", "Reset settled"]
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+def test_blocked_idle_return_retries_without_blocking_manual_takeover(takeover):
+    module, ticks, events, entered, allowed = idle_return_fixture()
+    arm_test_return(module, "holding")
+    module.adapter.payload = "blocked"
+    ticks[0] = 130
+    allowed.set()
+    module.advance()
+    worker = module._return_thread
+    assert entered.wait(1)
+    if worker is not None:
+        worker.join(3)
+
+    assert module._return_failure == "No reachable support"
+    assert module._rest_deadline is None
+    assert module._return_retry_at == 135
+    module.adapter.payload = None
+    ticks[0] = 134.999
+    module.advance()
+    assert events == ["prepare"]
+    ticks[0] = 135
+    if takeover:
+        token = command(module, "acquire", client="b")["token"]
+        command(module, "release", client="b", token=token)
+    module.advance()
+    worker = module._return_thread
+    if worker is not None:
+        worker.join(3)
+
+    assert module._return_retry_at is None
+    assert module._return_failure is None
+    if takeover:
+        assert events == ["prepare"]
+        module.zero.run.assert_not_called()
+    else:
+        assert events == ["prepare", "prepare", "Reset settled"]
+        assert module._rest_phase == "resting"
 
 
 @pytest.mark.parametrize("emergency", [False, True])

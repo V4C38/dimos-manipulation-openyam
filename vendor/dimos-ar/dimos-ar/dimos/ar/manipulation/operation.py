@@ -760,6 +760,53 @@ def limit_clamped_zero_target(model_xml: str, joints: list[str]) -> JointState:
     return JointState(name=joints, position=positions)
 
 
+class StationaryJointWindow:
+    """Continuous, distinct acquisitions with bounded travel for every encoder."""
+
+    def __init__(self) -> None:
+        self.first = self.latest = -math.inf
+        self.names: tuple[str, ...] = ()
+        self.lower: list[float] = []
+        self.upper: list[float] = []
+        self.min_speeds: list[float] = []
+        self.max_speeds: list[float] = []
+
+    def observe(self, sample: JointState, *, check_velocity: bool = False) -> bool:
+        names = tuple(sample.name)
+        positions = sample.position
+        speeds = sample.velocity if check_velocity else []
+        if (
+            not names or len(positions) != len(names)
+            or (check_velocity and len(speeds) != len(names))
+            or not math.isfinite(sample.ts)
+            or not all(math.isfinite(value) for value in (*positions, *speeds))
+        ):
+            self.names = ()
+            return False
+        if names == self.names and sample.ts == self.latest:
+            return False
+        if names == self.names and 0 < sample.ts - self.latest <= .1:
+            self.lower = list(map(min, self.lower, positions))
+            self.upper = list(map(max, self.upper, positions))
+            self.min_speeds = list(map(min, self.min_speeds, speeds))
+            self.max_speeds = list(map(max, self.max_speeds, speeds))
+            self.latest = sample.ts
+            if all(high - low <= .004 for low, high in zip(self.lower, self.upper, strict=True)):
+                # A wrist holding one encoder band can report alternating rates.
+                # Sustained one-way speed remains evidence of actual motion.
+                return sample.ts - self.first >= .2 and all(
+                    low < .04 and high > -.04
+                    for low, high in zip(self.min_speeds, self.max_speeds, strict=True)
+                )
+        self.names = names
+        self.first = self.latest = sample.ts
+        self.lower = list(positions)
+        self.upper = list(positions)
+        self.min_speeds = list(speeds)
+        self.max_speeds = list(speeds)
+        return False
+
+
 class JointZeroOperation:
     def __init__(self, runtime: ManipulationRuntime) -> None:
         self.runtime = runtime
@@ -769,6 +816,52 @@ class JointZeroOperation:
         definition = next(g for g in runtime.adapter.list_planning_groups() if g.id == group)
         joints = list(definition.joint_names)
         return limit_clamped_zero_target(runtime.config.model.model.load().xml, joints)
+
+    def stop_at_supported_reset(self, client_id: str, group: str) -> dict[str, Any]:
+        """Quiesce a supported arm in place. WebXR Reset owns recovery motion."""
+        runtime = self.runtime
+        if runtime.quiesced:
+            return {"status": "completed", "message": "Arm already quiescent", "quiescent": True}
+        target = self.target(group)
+        expected = dict(zip(target.name, target.position, strict=True))
+        generation = runtime.begin_zero(client_id, group, True)
+        try:
+            started = time.monotonic()
+            window = StationaryJointWindow()
+            while time.monotonic() - started < 1:
+                runtime.require_zero_current(generation)
+                protection = runtime.adapter.protection
+                if protection.get("state") in {"paused", "fault"}:
+                    raise ManipulationError(
+                        "protection", str(protection.get("reason") or "Controller protection active"),
+                    )
+                state = runtime.adapter.get_state()
+                observed = runtime.fresh(group, state=state).joints
+                assert observed is not None
+                runtime.adapter.module.require_reset_release(group)
+                positions = dict(zip(observed.name, observed.position, strict=True))
+                if (
+                    state.execution_status.name not in {
+                        "IDLE", "COMPLETED", "ABORTED", "REJECTED", "NO_PLAN", "NO_EXECUTION",
+                    }
+                    or not all(
+                        abs(positions.get(name, float("inf")) - angle)
+                        <= runtime.config.joint_arrival_tolerance_rad
+                        for name, angle in expected.items()
+                    )
+                ):
+                    break
+                if window.observe(observed, check_velocity=True):
+                    with runtime._effect_dispatch:
+                        runtime.quiesce_zero(generation)
+                    return {
+                        "status": "completed", "message": "Arm quiescent at supported Reset",
+                        "quiescent": True,
+                    }
+                time.sleep(0.025)
+            raise ManipulationError("reset_required", "Command WebXR Reset before launcher Stop")
+        finally:
+            runtime.finish_zero(generation)
 
     def run(self, client_id: str, group: str, speed: float, shutdown: bool) -> dict[str, Any]:
         runtime = self.runtime

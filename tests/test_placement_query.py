@@ -62,6 +62,7 @@ def test_destination_query_checks_all_candidates_against_one_depth_snapshot():
     from openyam_coordinator_agentic.dense_scene_registration import (
         DenseObjectSceneRegistrationModule,
     )
+    from openyam_coordinator_agentic.placement_query import PlacementSupport, PlacementSupportState
 
     camera = np.eye(4)
     camera[2, 3] = -1
@@ -70,9 +71,11 @@ def test_destination_query_checks_all_candidates_against_one_depth_snapshot():
         SimpleNamespace(width=100, height=100, K=[100, 0, 50, 0, 100, 50, 0, 0, 1]),
     )
 
-    def support_clear(frame, pose, size, margin):
+    def support(frame, pose, size, margin):
         assert frame is snapshot
-        return pose[0][3] < 0
+        if pose[0][3] < 0:
+            return PlacementSupport(PlacementSupportState.CLEAR, "")
+        return PlacementSupport(PlacementSupportState.OCCUPIED, "Obstacle measured")
 
     scene = SimpleNamespace(
         config=SimpleNamespace(
@@ -80,7 +83,7 @@ def test_destination_query_checks_all_candidates_against_one_depth_snapshot():
             bench_quaternion_xyzw=(0, 0, 0, 1), support_plane_z_m=0,
         ),
         _live_depth_snapshot=Mock(return_value=snapshot),
-        _support_patch_clear=support_clear,
+        _classify_placement_support=support,
     )
     query = DenseObjectSceneRegistrationModule.displacement_destinations
     result, reason = query(
@@ -95,7 +98,7 @@ def test_destination_query_checks_all_candidates_against_one_depth_snapshot():
         scene, rigid_matrix(np.eye(4)), (.04, .04, .04), HorizontalDisplacement(.2, 0), .01,
     )
     assert not failed
-    assert reason == "Destination support is occupied or lacks clear depth evidence"
+    assert reason == "Obstacle measured"
 
     # A translated, rotated WebXR frame limits the search to one side of the bench.
     shared_from_world = rigid_matrix(((0, -1, 0, .3), (1, 0, 0, -.2), (0, 0, 1, 0), (0, 0, 0, 1)))
@@ -130,6 +133,7 @@ def test_infeasible_exact_distance_returns_checked_alternative_for_review_only()
     workflow = SimpleNamespace(
         _scene=SimpleNamespace(displacement_destinations=allowed),
         _preview_staged_placement=planner,
+        _placement_preview=SimpleNamespace(ar_clear_pickup_preview_cache=Mock()),
     )
 
     result = TaskBoundPickAndPlaceModule.preview_displacement(
@@ -145,6 +149,10 @@ def test_infeasible_exact_distance_returns_checked_alternative_for_review_only()
     assert allowed.call_args_list[1].kwargs == {"review": True}
     planner.assert_called_once_with(
         "instance", 2, "arm", source, destination, (.04, .04, .04), label="", proposals=ANY,
+        pickup_cache_id=ANY,
+    )
+    workflow._placement_preview.ar_clear_pickup_preview_cache.assert_called_once_with(
+        planner.call_args.kwargs["pickup_cache_id"],
     )
 
 
@@ -179,6 +187,7 @@ def test_destination_ranking_resolves_geometry_before_withdrawal_and_travel():
     workflow = SimpleNamespace(
         _scene=SimpleNamespace(displacement_destinations=Mock(return_value=(candidates, None))),
         _preview_staged_placement=planner,
+        _placement_preview=SimpleNamespace(ar_clear_pickup_preview_cache=Mock()),
     )
 
     result = TaskBoundPickAndPlaceModule.preview_displacement(
@@ -189,6 +198,9 @@ def test_destination_ranking_resolves_geometry_before_withdrawal_and_travel():
     assert result["plan_id"] == "wide and faster"
     assert result["destination"] == candidates[3].pose
     assert planner.call_count == 4
+    cache_id = planner.call_args.kwargs["pickup_cache_id"]
+    assert all(call.kwargs["pickup_cache_id"] == cache_id for call in planner.call_args_list)
+    workflow._placement_preview.ar_clear_pickup_preview_cache.assert_called_once_with(cache_id)
 
 
 def test_rejected_displacement_reports_the_deepest_requested_route_blocker():
@@ -211,6 +223,7 @@ def test_rejected_displacement_reports_the_deepest_requested_route_blocker():
             PreviewCandidatesExhausted("Loaded lift blocked at the first bearing", 2),
             PreviewCandidatesExhausted("Release withdrawal is blocked", 5),
         ]),
+        _placement_preview=SimpleNamespace(ar_clear_pickup_preview_cache=Mock()),
     )
     result = TaskBoundPickAndPlaceModule.preview_displacement(
         workflow, "instance", 2, "arm", source, HorizontalDisplacement(.10), (.04, .04, .04),
@@ -243,6 +256,7 @@ def test_query_stops_after_shared_pickup_options_exhausted(exact_has_support, co
     workflow = SimpleNamespace(
         _scene=SimpleNamespace(displacement_destinations=checked),
         _preview_staged_placement=planner,
+        _placement_preview=SimpleNamespace(ar_clear_pickup_preview_cache=Mock()),
     )
 
     result = TaskBoundPickAndPlaceModule.preview_displacement(

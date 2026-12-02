@@ -23,16 +23,15 @@
 - Ship the backend and clients as one version. Update the [protocol specification](../vendor/dimos-ar/dimos-ar/PROTOCOL.md), Python `websocket/protocol.py`, and Core `src/websocket/protocol.ts` together. Keep one protocol and remove superseded paths with the change.
 - Follow the fork's [contribution guide](../vendor/dimos-ar/CONTRIBUTING.md) for architecture and scene wiring. Use four-space Python indentation, type annotations, Ruff's 100-character configuration, and strict mypy. Use two-space TypeScript indentation, double quotes, and semicolons. Keep host types and files in PascalCase, properties in camelCase, and protocol field names unchanged.
 
-## ClientCore and Lens Studio
+## ClientCore
 
-- Author portable Core only in [clients/core/src](../vendor/dimos-ar/clients/core/src). WebXR imports it directly. Keep platform APIs out of Core.
-- Before any Lens Studio preparation or editor action, read the [Specs instructions](../vendor/dimos-ar/clients/specs/AGENTS.md) and acquire the Specs idle-lock guard immediately when the work is requested. Edit Lens scenes through Lens Studio MCP tools and keep Lens tests outside `Assets/`.
-- After a Core change, run `python3 clients/specs/tools/core_package.py sync` from `vendor/dimos-ar` before validating Specs. Follow the [package workflow](../vendor/dimos-ar/clients/specs/AGENTS.md#specs-core-package-updates). The installed archive is generated and the read-only `check` command needs no editor.
+- Author portable Core in [clients/core/src](../vendor/dimos-ar/clients/core/src). WebXR imports it directly. Keep platform APIs out of Core.
+- Specs is outside the supported product scope.
 
 ## Commit and review
 
 - During implementation, run a few focused tests that cover the behavior you changed. Broaden testing when the scope, risk, or results warrant it. A full suite can wait until the conversation's implementation work is complete, and small changes may need only focused checks.
-- When final validation warrants the full suite, use [the integration gate](../tools/run-integration-ci.sh) with Python 3.12 and Node 22. The [fork gate](../vendor/dimos-ar/launcher/scripts/run-ci.sh) supplies the shared checks, including Specs when applicable. One final checkpoint covers committing and pushing the same changes. If a required gate fails, is interrupted, or is unavailable, hold the code commit and push unless the user explicitly instructs otherwise. Report any omitted or unavailable checks.
+- When final validation warrants the full suite, use [the integration gate](../tools/run-integration-ci.sh) with Python 3.12 and Node 22. The [fork gate](../vendor/dimos-ar/launcher/scripts/run-ci.sh) supplies the shared checks, for the supported components. One final checkpoint covers committing and pushing the same changes. If a required gate fails, is interrupted, or is unavailable, hold the code commit and push unless the user explicitly instructs otherwise. Report any omitted or unavailable checks.
 - Use short descriptive commit subjects. Describe behavior, verification, and relevant issues in PRs. Inspect GitHub Actions for the exact pushed commit and wait for every required job. If a job fails, diagnose it from its logs and verify the correction. If asked to amend pushed history, use `--force-with-lease`. Verify dependency-fetch changes with a cold cache and simulated transient failures.
 - Keep native planning setup in the backend and WebXR CI jobs. Core runs its
   Node gate and the launcher builds its own Python environment. Each still

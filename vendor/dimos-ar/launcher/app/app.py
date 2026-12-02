@@ -120,11 +120,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 await check_task
             except asyncio.CancelledError:
                 pass
-        try:
-            logger.info("Launcher lifespan stopping owned runtime")
-            await manager.stop_armodule()
-        except Exception:
-            logger.exception("ARModule stop during launcher shutdown failed")
+        if manager.runtime.preserve_openyam_runtime:
+            logger.info("Launcher exit leaves the OpenYAM runtime and WebXR available for recovery")
+        else:
+            try:
+                logger.info("Launcher lifespan stopping owned runtime")
+                await manager.stop_armodule()
+            except Exception:
+                logger.exception("ARModule stop during launcher shutdown failed")
 
 
 
@@ -582,7 +585,10 @@ async def prepare_and_start(body: StartBody, context: LauncherContext) -> dict[s
 
 @runtime_routes.post("/api/armodule/stop")
 async def api_armodule_stop(force: bool = False, *, context: ContextDependency) -> dict[str, Any]:
-    await context.manager.stop_armodule(force=force, include_previous=True)
+    try:
+        await context.manager.stop_armodule(force=force, include_previous=True)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return context.manager.snapshot()
 
 
@@ -603,7 +609,10 @@ async def api_webxr_stop(context: ContextDependency) -> dict[str, Any]:
 
 @runtime_routes.post("/api/backend/stop")
 async def api_backend_stop(context: ContextDependency) -> dict[str, Any]:
-    await context.manager.stop_backend()
+    try:
+        await context.manager.stop_backend()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return context.manager.snapshot()
 
 
